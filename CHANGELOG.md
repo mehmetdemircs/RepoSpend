@@ -2,7 +2,19 @@
 
 All notable changes to RepoSpend will be documented in this file.
 
-## Unreleased
+## 0.2.0
+
+- Import Gemini CLI, Antigravity, and OpenCode usage automatically (source ids `gemini-cli`, `antigravity`, `opencode`). SQLite sources are opened read-only without journal or WAL sidecars; malformed, missing, or old-schema files warn instead of stopping the scan. Cursor stays opt-in.
+- Add the Cost lab view (`/cost-lab`) and a local `/api/analysis` endpoint. Cost lab follows the dashboard filters and shows a what-if simulator that reprices your actual recorded requests on another rate card (per-request long-context tiers kept), cache insights (hit rate, read savings, write premium, writes of unknown duration), cost per task, estimated cost per commit from local `git log` with unmatched spend kept visible, weekly change drivers by model, repo, and source, and pricing coverage.
+- Add optional historical pricing ("Rates on request date") as a local recalculation that never changes settings. Current rates remain the default.
+- Add the GPT-6.3 Astra card ($8/$0.40/$10 30-minute write/$20 12-hour write/$40; whole request above 272K input at $16/$0.80/$20/$40/$60). End GPT-5.6 Sol promotional rates on November 30 and Gemini 4 Argon and Carbon introductory rates on December 1.
+- Publish the reviewed pricing dataset `docs/pricing-data.json` (source links, review date, effective intervals), shared with the RepoSpend website. Runtime rates still come from the bundled table in `packages/core/src/pricing.ts`; a parity test keeps the two identical, CI checks consistency on every push, and a weekly job flags stale reviews and provider drift. Label pricing coverage as exact, inherited, override, partial, or unknown.
+- Fix GitHub Copilot reasoning so OTEL output that already includes reasoning is split once, while legacy records are not subtracted twice. Keep per-model slices for mixed-model Copilot sessions.
+- Keep Claude transcript events without a timestamp in session totals (dated by the neighbouring event and flagged). Price cache writes without a recorded TTL at the 5-minute rate and flag them instead of inventing a split.
+- Fix a Codex double count when a session's per-turn deltas and a cumulative checkpoint at an offset both cover the same turns.
+- Make date filters and daily/hourly charts request-aware when every request is timed: a session that spans the window boundary keeps one row but contributes only the requests inside the window, repriced with your current rates. Sessions with partial timing still use their start time.
+- Add `pnpm test:e2e`, an end-to-end check of the packaged CLI, local API, and dashboard (desktop and mobile) against a disposable home directory.
+- Update the pinned pnpm toolchain to 10.34.9 and Vite to 6.4.6; allow install build scripts only for native SQLite and esbuild.
 
 ## 0.1.9
 

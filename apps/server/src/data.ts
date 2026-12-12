@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildDashboardSnapshot, clearRepoSpendCache, configPath, defaultPricing, loadConfig, loadConfigWithWarnings, loadPricingTable, lowerBound, pricingContextRules, pricingOverrides, repospendHome, resolvePricingPath, saveConfig, savePricingTable, scanUsageSources, toCsv, upperBound, type PricingTable } from "@repospend/core";
-import type { DashboardSnapshot, NormalizedUsage, UsageFilters } from "@repospend/types";
+import { buildCostAnalysis, buildDashboardSnapshot, clearRepoSpendCache, commitScanTargets, configPath, defaultPricing, filterUsage, isDashboardVisibleSession, loadConfig, loadConfigWithWarnings, loadPricingTable, lowerBound, pricingContextRules, pricingOverrides, repospendHome, resolvePricingPath, saveConfig, savePricingTable, scanUsageSources, toCsv, upperBound, type CommitInput, type PricingTable } from "@repospend/core";
+import type { AnalysisPricingMode, CostAnalysisResponse, DashboardSnapshot, NormalizedUsage, UsageFilters } from "@repospend/types";
+import { readCommitInput } from "./git-commits.js";
 
 export type DashboardData = DashboardSnapshot;
 
@@ -15,10 +16,24 @@ interface RawUsageData {
   sources: ReturnType<typeof scanUsageSources>["sources"];
   sourceStats: ReturnType<typeof scanUsageSources>["sourceStats"];
   sessions: NormalizedUsage[];
+  /** Table the scan priced with; reused when date filters reprice partial sessions. */
+  pricing: PricingTable;
+}
+
+export interface AnalysisReadOptions extends DashboardReadOptions {
+  pricingMode: AnalysisPricingMode;
+  whatIfModel?: string | undefined;
+  whatIfFrom?: string[] | undefined;
 }
 
 const scanCacheTtlMs = 10_000;
-let scanCache: { key: string; expiresAt: number; data: RawUsageData } | undefined;
+// A few entries so the dashboard and analysis (two-week lookback) windows don't evict each other.
+const scanCacheLimit = 4;
+const scanCache = new Map<string, { expiresAt: number; data: RawUsageData }>();
+const commitCacheTtlMs = 60_000;
+let commitCache: { key: string; expiresAt: number; data: CommitInput } | undefined;
+const commitWindowHours = 24;
+const weekMs = 7 * 24 * 60 * 60 * 1000;
 let warmScanInFlight = false;
 let warmScanChild: ChildProcess | undefined;
 const warmedScanKeys = new Set<string>();
@@ -28,8 +43,52 @@ export function readDashboardData(filters: UsageFilters = {}, options: Dashboard
   return buildDashboardSnapshot({ ...raw, sessions: displaySessions(raw.sessions, options), filters });
 }
 
+/** Local recalculation for the Cost lab view. Never writes; git is read only for repos found in scanned sessions. */
+export async function readCostAnalysis(filters: UsageFilters = {}, options: AnalysisReadOptions = { pricingMode: "current" }, now = new Date()): Promise<CostAnalysisResponse> {
+  const weekEndMs = (filters.to ? upperBound(filters.to) : undefined) ?? now.getTime();
+  const lookbackFrom = new Date(weekEndMs - 2 * weekMs).toISOString();
+  const filterFromMs = filters.from ? lowerBound(filters.from) : undefined;
+  const scanFilters: UsageFilters = { ...filters };
+  if (filters.from && filterFromMs !== undefined && filterFromMs > weekEndMs - 2 * weekMs) scanFilters.from = lookbackFrom;
+  const raw = readRawUsageData(scanFilters);
+  const pricing = loadPricingTable(resolvePricingPath(loadConfig()));
+  // Same app labels as the dashboard, so a selected surface (e.g. "Codex on Terminal") matches here too.
+  const displayed = displaySessions(raw.sessions, options);
+  const sessions = filterUsage(displayed, filters, pricing).filter(isDashboardVisibleSession);
+  const weeklySessions = filterUsage(displayed, { ...filters, from: lookbackFrom, to: new Date(weekEndMs).toISOString() }, pricing).filter(isDashboardVisibleSession);
+  return buildCostAnalysis({
+    sessions,
+    weeklySessions,
+    pricing,
+    pricingMode: options.pricingMode,
+    ...(options.whatIfModel ? { whatIf: { targetModel: options.whatIfModel, replayModels: options.whatIfFrom ?? [] } } : {}),
+    weekEndMs,
+    commits: await readCommitsCached(sessions),
+    now,
+  });
+}
+
+async function readCommitsCached(sessions: NormalizedUsage[]): Promise<CommitInput> {
+  const targets = commitScanTargets(sessions);
+  const key = JSON.stringify([targets.repos.map((repo) => repo.repoRoot), targets.sinceMs, targets.untilMs]);
+  if (commitCache?.key === key && commitCache.expiresAt > Date.now()) return commitCache.data;
+  const data = await readCommitInput(targets, commitWindowHours);
+  commitCache = { key, data, expiresAt: Date.now() + commitCacheTtlMs };
+  return data;
+}
+
+export function parseAnalysisOptions(query: Record<string, unknown>): AnalysisReadOptions {
+  return {
+    pricingMode: query.pricing === "historical" ? "historical" : "current",
+    whatIfModel: stringQuery(query.whatIf)?.slice(0, 200),
+    whatIfFrom: listQuery(query.whatIfFrom)?.slice(0, 50),
+    ...parseDashboardOptions(query),
+  };
+}
+
 export function clearScanCache(): void {
-  scanCache = undefined;
+  scanCache.clear();
+  commitCache = undefined;
   warmScanInFlight = false;
   warmScanChild?.kill();
   warmScanChild = undefined;
@@ -40,8 +99,9 @@ function readRawUsageData(filters: UsageFilters = {}): RawUsageData {
   const cwd = runtimeCwd();
   const { config, warnings: configWarnings } = loadConfigWithWarnings();
   const cacheKey = scanCacheKey({ cwd, filters, cursorEnabled: config.experimentalSources?.cursor === true });
-  if (scanCache && scanCache.key === cacheKey && scanCache.expiresAt > Date.now()) {
-    return scanCache.data;
+  const cached = scanCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
   }
 
   const pricing = loadPricingTable(resolvePricingPath(config));
@@ -55,8 +115,11 @@ function readRawUsageData(filters: UsageFilters = {}): RawUsageData {
     sources: scan.sources.map((source) => ({ ...source, warnings: [...source.warnings, ...configWarnings] })),
     sourceStats: scan.sourceStats,
     sessions: scan.sessions,
+    pricing,
   };
-  scanCache = { key: cacheKey, data, expiresAt: Date.now() + scanCacheTtlMs };
+  scanCache.delete(cacheKey);
+  scanCache.set(cacheKey, { data, expiresAt: Date.now() + scanCacheTtlMs });
+  while (scanCache.size > scanCacheLimit) scanCache.delete(scanCache.keys().next().value as string);
   return data;
 }
 
@@ -64,7 +127,7 @@ export function warmDashboardCache(filters: UsageFilters = {}, options: Dashboar
   const cwd = runtimeCwd();
   const config = loadConfig();
   const key = scanCacheKey({ cwd, filters, cursorEnabled: config.experimentalSources?.cursor === true });
-  if (scanCache?.key === key || warmedScanKeys.has(key)) return { started: false, key, reason: "already_warm" };
+  if (scanCache.has(key) || warmedScanKeys.has(key)) return { started: false, key, reason: "already_warm" };
   if (warmScanInFlight) return { started: false, key, reason: "warm_scan_in_flight" };
 
   warmScanInFlight = true;
@@ -249,6 +312,7 @@ function sourceClientLabel(source: NormalizedUsage["sourceClient"]): string {
   if (source === "copilot") return "GitHub Copilot";
   if (source === "gemini-cli") return "Gemini CLI";
   if (source === "opencode") return "OpenCode";
+  if (source === "antigravity") return "Antigravity";
   if (source === "cursor") return "Cursor";
   return "Unknown";
 }

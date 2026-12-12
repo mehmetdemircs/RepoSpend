@@ -1,7 +1,7 @@
 {
   "name": "repospend",
-  "version": "0.1.9",
-  "description": "Local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool.",
+  "version": "0.2.0",
+  "description": "Local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool across Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode.",
   "license": "Apache-2.0",
   "author": "Mehmet Mustafa Demir",
   "type": "module",
@@ -26,6 +26,7 @@
     "docs/llms.txt",
     "docs/data-sources.md",
     "docs/pricing.md",
+    "docs/pricing-data.json",
     "docs/PUBLISHING.md",
     "docs/token-accounting.md",
     "docs/screenshots/*.png",
@@ -47,7 +48,8 @@
     "rebuild:native": "pnpm rebuild better-sqlite3",
     "doctor:native": "node scripts/check-native.mjs",
     "media:capture": "node scripts/capture-release-media.mjs",
-    "media:producthunt": "node scripts/generate-producthunt-media.mjs"
+    "media:producthunt": "node scripts/generate-producthunt-media.mjs",
+    "test:e2e": "node scripts/e2e.mjs"
   },
   "keywords": [
     "codex",
@@ -56,6 +58,9 @@
     "claude-code",
     "cursor",
     "github-copilot",
+    "gemini-cli",
+    "antigravity",
+    "opencode",
     "ai-coding",
     "ai-usage-analytics",
     "developer-tools",
@@ -72,7 +77,7 @@
   "engines": {
     "node": ">=22.12"
   },
-  "packageManager": "pnpm@9.15.9",
+  "packageManager": "pnpm@10.34.9",
   "dependencies": {
     "@fastify/static": "^10.1.8",
     "better-sqlite3": "^12.10.0",
@@ -92,7 +97,7 @@
   },
   "pnpm": {
     "overrides": {
-      "vite": "^6.4.5",
+      "vite": "^6.4.6",
       "find-my-way": "^9.10.0",
       "fast-uri@3": "^3.1.9",
       "tinypool": "^2.1.2",

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { groupByDay, groupByHour, groupByModel, groupByRepo, groupBySourceApp, toCsv } from "@repospend/core";
+import { groupByModel, groupByRepo, groupBySourceApp, toCsv } from "@repospend/core";
 import { pricingInfo } from "@repospend/core";
 import { readDashboardData } from "./data.js";
 import { parseCliDashboardOptions, parseCliDateFilters, parseCliFilters, valueAfter } from "./cli-options.js";
@@ -25,9 +25,9 @@ try {
   } else if (command === "by-repo") {
     printGroups(groupByRepo(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).sessions));
   } else if (command === "by-day") {
-    printGroups(groupByDay(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).sessions));
+    printGroups(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).days);
   } else if (command === "by-hour") {
-    printGroups(groupByHour(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).sessions));
+    printGroups(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).hours);
   } else if (command === "by-model") {
     printGroups(groupByModel(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).sessions));
   } else if (command === "by-app") {
@@ -124,7 +124,7 @@ function printHelp(): void {
   repospend export --format csv
 
 Options:
-  --source all|codex|claude|copilot|cursor
+  --source all|codex|claude|copilot|antigravity|gemini-cli|opencode|cursor
   --sourceApp "VS Code" | --source-app "VS Code" | --app "VS Code"
   --repo <repo name or path>
   --model <model id>

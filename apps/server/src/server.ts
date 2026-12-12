@@ -4,9 +4,9 @@ import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyRequest } from "fastify";
 import { pricingInfo } from "@repospend/core";
-import type { DashboardResponse, ModelPricing, RepoSpendConfig, UsageFilters } from "@repospend/types";
-import { clearRepoSpendLocalData, clearRepoSpendParseCache, exportCsv, exportJson, parseDashboardOptions, parseFilters, readConfigData, readDashboardData, readPricingData, warmDashboardCache, writeConfigData, writePricingData } from "./data.js";
-import { demoModeEnabled, readDemoDashboardData, readDemoRtkGain } from "./demo/index.js";
+import type { CostAnalysisResponse, DashboardResponse, ModelPricing, RepoSpendConfig, UsageFilters } from "@repospend/types";
+import { clearRepoSpendLocalData, clearRepoSpendParseCache, exportCsv, exportJson, parseAnalysisOptions, parseDashboardOptions, parseFilters, readConfigData, readCostAnalysis, readDashboardData, readPricingData, warmDashboardCache, writeConfigData, writePricingData } from "./data.js";
+import { demoModeEnabled, readDemoCostAnalysis, readDemoDashboardData, readDemoRtkGain } from "./demo/index.js";
 import { readRtkGain } from "./rtk.js";
 
 export interface ServerOptions {
@@ -57,6 +57,13 @@ export function createServer(options: ServerOptions = {}) {
       configPath: configData.path,
       rtkGain,
     };
+  });
+
+  app.get("/api/analysis", async (request): Promise<CostAnalysisResponse> => {
+    const query = request.query as Record<string, unknown>;
+    const filters = parseFilters(query);
+    const options = parseAnalysisOptions(query);
+    return demoModeEnabled() ? readDemoCostAnalysis(filters, options) : readCostAnalysis(filters, options);
   });
 
   app.put("/api/settings/pricing", async (request) => ({
@@ -171,7 +178,7 @@ function isProtectedLocalMutation(method: string, url: string): boolean {
 
 // DNS-rebinding guard: local data reads are still reachable only to callers presenting a
 // loopback Host header. CLI and health checks stay open (missing Host is allowed).
-const SENSITIVE_LOCAL_READS = new Set(["/api/dashboard", "/api/export.json", "/api/export.csv"]);
+const SENSITIVE_LOCAL_READS = new Set(["/api/dashboard", "/api/analysis", "/api/export.json", "/api/export.csv"]);
 
 function isSensitiveLocalRead(method: string, url: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;

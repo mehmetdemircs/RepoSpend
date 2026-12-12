@@ -158,6 +158,7 @@ export function sourceLabel(source: Session["sourceClient"]): string {
   if (source === "copilot") return "GitHub Copilot";
   if (source === "gemini-cli") return "Gemini CLI";
   if (source === "opencode") return "OpenCode";
+  if (source === "antigravity") return "Antigravity";
   if (source === "cursor") return "Cursor";
   return "Unknown";
 }

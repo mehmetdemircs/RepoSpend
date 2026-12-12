@@ -102,7 +102,7 @@ function dataConfidenceIssues({
     issues.push({
       id: "no-local-sources",
       title: "No local source data found",
-      detail: "RepoSpend did not find enabled local Codex, Claude Code, GitHub Copilot, or experimental Cursor data paths.",
+      detail: "RepoSpend did not find enabled local Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, OpenCode, or experimental Cursor data paths.",
       tone: "critical",
       affectedSessionIds: [],
     });

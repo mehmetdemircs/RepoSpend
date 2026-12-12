@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildUrlSearch, parsePathView } from "./url-state";
+import { buildUrlPath, buildUrlSearch, parsePathView } from "./url-state";
 
 describe("URL state", () => {
   it("serializes dashboard filters and custom dates into shareable query params", () => {
@@ -30,5 +30,10 @@ describe("URL state", () => {
   it("supports the old commands route as an Agent Friction alias", () => {
     expect(parsePathView(["agent-friction"])).toBe("commands");
     expect(parsePathView(["commands"])).toBe("commands");
+  });
+
+  it("round-trips the Cost lab route", () => {
+    expect(buildUrlPath({ activeView: "costLab", selectedRepo: null, selectedSessionId: null })).toBe("/cost-lab");
+    expect(parsePathView(["cost-lab"])).toBe("costLab");
   });
 });

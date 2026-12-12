@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { normalizePricingModelId, resolvePricingForModel } from "@repospend/types";
 import { afterEach, describe, expect, it } from "vitest";
-import { calculateCostUsd, calculateRequestCosts, calculateRequestCostsUsd, defaultPricing, loadPricingTable, pricingOverrides, savePricingTable } from "./pricing.js";
+import { calculateCostUsd, calculateRequestCosts, calculateRequestCostsUsd, defaultPricing, loadPricingTable, pricingAtDate, pricingContextRules, pricingCoverageForModel, pricingInfo, pricingOverrides, savePricingTable, scheduledPricingChanges } from "./pricing.js";
 
 const tempDirs: string[] = [];
 
@@ -128,13 +128,16 @@ describe("new model pricing", () => {
 
 describe("September 28 pricing refresh", () => {
   const usage = (model: string) => ({ model, inputTokens: 1_300_000, cachedInputTokens: 200_000, cacheCreationInputTokens: 100_000, outputTokens: 300_000, reasoningTokens: 100_000 });
-  it("uses promotional Sol pricing and its alias", () => {
-    expect(calculateCostUsd(usage("gpt-5.6-sol"), defaultPricing)).toBe(12.58);
-    expect(calculateCostUsd(usage("gpt-5.6"), defaultPricing)).toBe(12.58);
+  it("uses post-promotion Sol pricing and its alias, with the promotion kept for historical dates", () => {
+    expect(calculateCostUsd(usage("gpt-5.6-sol"), defaultPricing)).toBe(17.725);
+    expect(calculateCostUsd(usage("gpt-5.6"), defaultPricing)).toBe(17.725);
+    expect(calculateCostUsd(usage("gpt-5.6-sol"), pricingAtDate(defaultPricing, "2026-11-30"))).toBe(12.58);
+    expect(calculateCostUsd(usage("gpt-5.6"), pricingAtDate(defaultPricing, "2026-11-30T23:59:59Z"))).toBe(12.58);
   });
   it.each(["claude-sonnet-5-5", "claude-sonnet-5.5", "claude-sonnet-5-5-20260928", "copilot/claude-sonnet-5.5"])("resolves %s to the explicit Sonnet 5.5 card", (model) => {
     expect(resolvePricingForModel(model, defaultPricing).sourceModel).toBe("claude-sonnet-5-5");
-    expect(calculateCostUsd(usage(model), defaultPricing)).toBe(6.42);
+    // Unsplit cache writes use the 5-minute default write rate.
+    expect(calculateCostUsd(usage(model), defaultPricing)).toBe(6.27);
   });
   it.each([
     ["gemini-3.6-flash", 2.34], ["gemini-3.7-flash", 2.34], ["gemini-3.8-flash", 2.34],
@@ -191,7 +194,7 @@ describe("October pricing corrections", () => {
     expect(defaultPricing["claude-sonnet-5"]?.cachedInputPerMillion).toBe(0.2);
     for (const model of ["gemini-4-argon", "copilot/gemini-4-argon-preview"]) {
       expect(resolvePricingForModel(model, defaultPricing).sourceModel).toBe("gemini-4-argon");
-      expect(calculateCostUsd({ ...usage(model), cacheCreationInputTokens: 0, cacheCreationInputTokens5m: 0, cacheCreationInputTokens1h: 0 }, defaultPricing)).toBe(0.262);
+      expect(calculateCostUsd({ ...usage(model), cacheCreationInputTokens: 0, cacheCreationInputTokens5m: 0, cacheCreationInputTokens1h: 0 }, defaultPricing)).toBe(0.524);
     }
   });
 
@@ -294,9 +297,9 @@ describe("OpenAI request-level long-context pricing", () => {
   });
 
   it("applies the published GPT-5.x long-context tiers strictly above 272K input tokens", () => {
-    // gpt-5.6-sol: short 272K = 272K*4 + 10K*20 = 1.288; long = 272001*8 + 10K*30.
-    expect(calculateRequestCostsUsd([request("gpt-5.6-sol", 272_000)], defaultPricing)).toBe(1.288);
-    expect(calculateRequestCostsUsd([request("gpt-5.6-sol", 272_001)], defaultPricing)).toBe(2.476008);
+    // gpt-5.6-sol: short 272K = 272K*5 + 10K*30 = 1.66; long = 272001*10 + 10K*45.
+    expect(calculateRequestCostsUsd([request("gpt-5.6-sol", 272_000)], defaultPricing)).toBe(1.66);
+    expect(calculateRequestCostsUsd([request("gpt-5.6-sol", 272_001)], defaultPricing)).toBe(3.17001);
     expect(calculateRequestCostsUsd([request("gpt-5.6-terra", 300_000)], defaultPricing)).toBe(1.38);
     expect(calculateRequestCostsUsd([request("gpt-5.6-luna", 300_000)], defaultPricing)).toBe(0.138);
     expect(calculateRequestCostsUsd([request("gpt-5.5", 300_000)], defaultPricing)).toBe(3.45);
@@ -310,7 +313,8 @@ describe("OpenAI request-level long-context pricing", () => {
 
   it("applies the Sol long-context card through the gpt-5.6 alias and dated snapshots", () => {
     for (const model of ["gpt-5.6", "gpt-5.6-sol-2026-10-26", "gpt-5.6-sol-20261026", "copilot/gpt-5.6-sol"]) {
-      expect(calculateRequestCostsUsd([request(model, 300_000)], defaultPricing)).toBe(2.7);
+      expect(calculateRequestCostsUsd([request(model, 300_000)], defaultPricing)).toBe(3.45);
+      expect(calculateRequestCostsUsd([{ ...request(model, 300_000), sourceClient: "copilot" as const }], defaultPricing)).toBe(2.7);
     }
   });
 
@@ -447,7 +451,7 @@ describe("November model pricing", () => {
       { ...request, model: "gpt-6.1-sol-2026-09-29", requestInputTokens: 1_000 },
       { ...request, model: "gpt-6.9-astra", requestInputTokens: 1_000 },
     ], defaultPricing);
-    expect(result.assumptions).toEqual(["inherited_pricing:gpt-6.9-astra:gpt-6.2-astra"]);
+    expect(result.assumptions).toEqual(["inherited_pricing:gpt-6.9-astra:gpt-6.3-astra"]);
   });
 
   it("prices Fable 5.2 Fast and its one-hour writes", () => {
@@ -458,3 +462,151 @@ describe("November model pricing", () => {
     }, defaultPricing)).toBe(4);
   });
 });
+
+describe("reviewed pricing dataset parity (docs/pricing-data.json)", () => {
+  type Rates = Partial<Record<"input" | "cacheRead" | "cacheWrite" | "cacheWrite5m" | "cacheWrite1h" | "cacheWrite30m" | "cacheWrite12h" | "output", number>>;
+  type Period = { from: string | null; to: string | null; rates: Rates; longContext?: Rates };
+  type Dataset = {
+    reviewedAt: string;
+    models: Array<{ id: string; surface: "api" | "github-copilot"; contextThreshold: number | null; periods: Period[] }>;
+    workloads: Array<{ id: string; model: string; date: string; requests: Array<Rates & { count: number }>; expectedUsd: number }>;
+  };
+  const dataset = JSON.parse(fs.readFileSync(new URL("../../../docs/pricing-data.json", import.meta.url), "utf8")) as Dataset;
+  const source = (surface: string) => (surface === "github-copilot" ? "copilot" as const : undefined);
+  const expectCard = (row: import("@repospend/types").ModelPricing | undefined, rates: Rates, label: string) => {
+    expect(row, label).toBeDefined();
+    expect([row!.inputPerMillion, row!.cachedInputPerMillion, row!.outputPerMillion], label).toEqual([rates.input, rates.cacheRead, rates.output]);
+    if (row!.reasoningOutputPerMillion !== undefined) expect(row!.reasoningOutputPerMillion, label).toBe(rates.output);
+    expect([row!.cacheCreationInput5mPerMillion, row!.cacheCreationInput1hPerMillion, row!.cacheCreationInput30mPerMillion, row!.cacheCreationInput12hPerMillion], label)
+      .toEqual([rates.cacheWrite5m, rates.cacheWrite1h, rates.cacheWrite30m, rates.cacheWrite12h]);
+    const writes = [rates.cacheWrite, rates.cacheWrite5m, rates.cacheWrite1h, rates.cacheWrite30m, rates.cacheWrite12h].filter((rate) => rate !== undefined);
+    if (writes.length) expect(writes, label).toContain(row!.cacheCreationInputPerMillion);
+    else expect(row!.cacheCreationInputPerMillion, label).toBeUndefined();
+  };
+
+  it("matches every bundled card, period and long-context threshold", () => {
+    const rules = pricingContextRulesForTest();
+    for (const model of dataset.models) {
+      for (const period of model.periods) {
+        const day = period.from ?? period.to ?? dataset.reviewedAt;
+        const table = pricingAtDate(defaultPricing, day, source(model.surface));
+        const label = `${model.id}@${day}`;
+        expectCard(table[model.id], period.rates, label);
+        const rule = rules.find((candidate) => candidate.baseModel === model.id && (!candidate.sourceClient || candidate.sourceClient === source(model.surface)));
+        expect(rule?.thresholdInputTokens ?? null, label).toBe(period.longContext ? model.contextThreshold : null);
+        if (period.longContext && rule) expectCard(table[rule.longContextModel], period.longContext, `${label} long`);
+      }
+    }
+    // The current default is the reviewed snapshot.
+    expect(pricingInfo.updatedAt).toBe(dataset.reviewedAt);
+  });
+
+  it("prices the shared golden workloads to the same totals as the website calculator", () => {
+    for (const workload of dataset.workloads) {
+      const surface = dataset.models.find((model) => model.id === workload.model)!.surface;
+      const model = surface === "github-copilot" && workload.model.endsWith("-copilot") ? workload.model.replace(/-copilot$/, "") : workload.model;
+      const requests = workload.requests.flatMap(({ count, ...r }) => Array.from({ length: count }, () => ({
+        model,
+        inputTokens: r.input!,
+        cachedInputTokens: r.cacheRead ?? 0,
+        cacheCreationInputTokens: (r.cacheWrite ?? 0) + (r.cacheWrite5m ?? 0) + (r.cacheWrite1h ?? 0) + (r.cacheWrite30m ?? 0) + (r.cacheWrite12h ?? 0),
+        cacheCreationInputTokens5m: r.cacheWrite5m,
+        cacheCreationInputTokens1h: r.cacheWrite1h,
+        cacheCreationInputTokens30m: r.cacheWrite30m,
+        cacheCreationInputTokens12h: r.cacheWrite12h,
+        outputTokens: r.output!,
+        reasoningTokens: 0,
+        requestInputTokens: r.input!,
+        timestamp: `${workload.date}T12:00:00Z`,
+        sourceClient: source(surface),
+      })));
+      const result = calculateRequestCosts(requests, defaultPricing, { historical: true });
+      expect(result.costUsd, workload.id).toBeCloseTo(workload.expectedUsd, 6);
+    }
+  });
+});
+
+describe("0.2.0 pricing: current default, history, Copilot cards and coverage", () => {
+  const req = (model: string, input: number, extra: Record<string, unknown> = {}) => ({ model, inputTokens: input, cachedInputTokens: 0, outputTokens: 10_000, reasoningTokens: 0, requestInputTokens: input, ...extra });
+
+  it("adds GPT-6.3 Astra with the 272K whole-request tier", () => {
+    expect(calculateRequestCostsUsd([req("gpt-6.3-astra", 272_000)], defaultPricing)).toBe(2.576);
+    expect(calculateRequestCostsUsd([req("gpt-6.3-astra", 272_001)], defaultPricing)).toBe(4.952016);
+    expect(resolvePricingForModel("openai/gpt-6.3-astra", defaultPricing).sourceModel).toBe("gpt-6.3-astra");
+  });
+
+  it("keeps the reviewed snapshot as the default and lists scheduled changes instead of switching", () => {
+    expect(defaultPricing["gemini-4-argon"]?.inputPerMillion).toBe(4);
+    expect(defaultPricing["gemini-4-neon"]?.cacheCreationInput5mPerMillion).toBeUndefined();
+    expect(scheduledPricingChanges.map((change) => `${change.model}@${change.from}`)).toEqual([
+      "gemini-4-argon@2027-01-12", "gemini-4-carbon@2027-01-12", "gemini-4-neon@2027-01-12", "gemini-4-hydrogen@2027-01-12",
+      "mai-code-2@2027-05-17", "mai-code-2-flash@2027-05-17",
+    ]);
+    expect(pricingInfo.rechecks[0]?.on).toBe("2027-01-01");
+  });
+
+  it("applies Gemini 4 paid cache writes only to direct API requests on or after January 12, 2027", () => {
+    const usage = { model: "gemini-4-neon", inputTokens: 100_000, cachedInputTokens: 0, cacheCreationInputTokens: 40_000, outputTokens: 1_000, reasoningTokens: 0, timestamp: "2027-01-12T00:00:00Z" };
+    expect(calculateRequestCostsUsd([usage], defaultPricing, { historical: true })).toBe(0.345);
+    expect(calculateRequestCostsUsd([{ ...usage, timestamp: "2027-01-11T23:59:59Z" }], defaultPricing, { historical: true })).toBe(0.315);
+    expect(calculateRequestCostsUsd([{ ...usage, sourceClient: "copilot" as const }], defaultPricing, { historical: true })).toBe(0.315);
+    expect(calculateRequestCostsUsd([usage], defaultPricing)).toBe(0.315);
+  });
+
+  it("selects GitHub Copilot cards and thresholds by source without changing direct API rows", () => {
+    expect(calculateRequestCostsUsd([req("gpt-5.6-sol", 100_000, { sourceClient: "copilot" })], defaultPricing)).toBe(0.6);
+    expect(calculateRequestCostsUsd([req("gpt-5.6-sol", 100_000)], defaultPricing)).toBe(0.8);
+    // Copilot GPT-5.6 Luna switches above 200K; direct API above 272K.
+    expect(calculateRequestCostsUsd([req("gpt-5.6-luna", 250_000, { sourceClient: "copilot" })], defaultPricing)).toBe(0.118);
+    expect(calculateRequestCostsUsd([req("gpt-5.6-luna", 250_000)], defaultPricing)).toBe(0.062);
+    expect(calculateRequestCostsUsd([req("copilot/grok-4.7", 200_000)], defaultPricing)).toBe(0.46);
+    expect(calculateRequestCostsUsd([req("copilot/grok-4.7", 200_001)], defaultPricing)).toBe(0.920004);
+    expect(pricingCoverageForModel("gpt-5.6-sol", defaultPricing, "copilot")).toBe("exact");
+    // Settings takes the first rule per base model: it must be the direct API threshold.
+    expect(pricingContextRules().find((rule) => rule.baseModel === "gpt-5.6-luna")).toEqual({ baseModel: "gpt-5.6-luna", longContextModel: "gpt-5.6-luna-long-context", thresholdInputTokens: 272_000 });
+  });
+
+  it("reprices by request date, keeps user overrides, and flags untimed requests", () => {
+    const custom = { ...defaultPricing, "gpt-5.6-sol": { ...defaultPricing["gpt-5.6-sol"]!, inputPerMillion: 7 } };
+    expect(pricingAtDate(custom, "2026-11-01")["gpt-5.6-sol"]?.inputPerMillion).toBe(7);
+    expect(pricingAtDate(defaultPricing, "2026-11-01")["gpt-5.6-sol"]?.inputPerMillion).toBe(4);
+    expect(pricingAtDate(defaultPricing, "not-a-date")).toBe(defaultPricing);
+    const result = calculateRequestCosts([
+      req("gpt-5.6-sol", 300_000, { timestamp: "2026-11-15T10:00:00Z" }),
+      req("gpt-5.6-sol", 300_000),
+    ], defaultPricing, { historical: true });
+    // Historical promotional long-context card still applies above 272K (not treated as a flat override).
+    expect(result.requestCosts[0]).toBeCloseTo(2.7, 9);
+    expect(result.requestCosts[1]).toBeCloseTo(3.45, 9);
+    expect(result.assumptions).toContain("historical_pricing_untimed");
+    expect(result.requestCoverage).toEqual(["exact", "exact"]);
+  });
+
+  it("reports precise per-request coverage", () => {
+    const custom = { ...defaultPricing, "gpt-6.2-sol": { ...defaultPricing["gpt-6.2-sol"]!, outputPerMillion: 11 } };
+    const result = calculateRequestCosts([
+      req("gpt-6.2-sol", 1_000),
+      req("gpt-6.9-astra", 1_000),
+      { ...req("gpt-6.2-astra", 1_000), requestInputTokens: undefined },
+      req("not-a-model", 1_000),
+      req("claude-sonnet-5-5-20260928", 1_000),
+    ], custom);
+    expect(result.requestCoverage).toEqual(["override", "inherited", "partial", "unknown", "exact"]);
+    expect(pricingCoverageForModel("gpt-6.2-sol", custom)).toBe("override");
+    expect(pricingCoverageForModel("gpt-6.9-astra", custom)).toBe("inherited");
+    expect(pricingCoverageForModel("not-a-model", custom)).toBe("unknown");
+    expect(pricingCoverageForModel("google/gemini-4-neon", custom)).toBe("exact");
+  });
+
+  it("prices unsplit Claude cache writes at the 5-minute default and split writes at their own TTL", () => {
+    const usage = { model: "claude-fable-5-2", inputTokens: 100_000, cachedInputTokens: 0, cacheCreationInputTokens: 100_000, outputTokens: 0, reasoningTokens: 0 };
+    expect(calculateCostUsd(usage, defaultPricing)).toBe(1);
+    expect(calculateCostUsd({ ...usage, cacheCreationInputTokens1h: 100_000 }, defaultPricing)).toBe(1.6);
+    // OpenAI unsplit writes use the 30-minute default.
+    expect(calculateCostUsd({ ...usage, model: "gpt-6.3-astra" }, defaultPricing)).toBe(1);
+  });
+});
+
+function pricingContextRulesForTest() {
+  return pricingContextRules();
+}

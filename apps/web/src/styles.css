@@ -1289,7 +1289,8 @@ input {
   display: grid;
   align-items: start;
   gap: 10px;
-  grid-template-columns: repeat(4, minmax(164px, 1fr)) minmax(190px, 0.8fr);
+  /* Sum of minimums (140*4 + 190 + gaps) must fit the narrowest desktop content width (~860px at 1201px). */
+  grid-template-columns: repeat(4, minmax(140px, 1fr)) minmax(190px, 0.8fr);
 }
 
 .field > span {
@@ -1550,6 +1551,11 @@ input {
 
 .date-range-picker {
   min-width: 240px;
+}
+
+/* The filter grid track sizes the picker; a 240px floor overflowed its 190px track. */
+.filter-grid .date-range-picker {
+  min-width: 0;
 }
 
 .date-range-select-row {
@@ -5119,5 +5125,195 @@ tbody tr.selected {
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* Cost lab */
+.cost-lab-loading .cost-lab-grid,
+.cost-lab-loading > .panel:not(.cost-lab-header) {
+  opacity: 0.6;
+  transition: opacity 120ms ease;
+}
+
+.cost-lab-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.cost-lab-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr));
+  align-items: start;
+}
+
+.cost-lab-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cost-lab-controls {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  padding-bottom: 12px;
+}
+
+.cost-lab-table {
+  min-width: 520px;
+}
+
+.cost-lab-table th,
+.cost-lab-table td {
+  padding: 9px 10px;
+}
+
+.cost-lab-table .numeric {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cost-lab-task {
+  display: block;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cost-lab-muted {
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.cost-lab-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  border-radius: 8px;
+  background: rgba(120, 53, 15, 0.14);
+  color: #fcd34d;
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 10px 12px;
+}
+
+.cost-lab-note svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.delta-up {
+  color: #fbbf24;
+}
+
+.delta-down {
+  color: #86efac;
+}
+
+.driver-list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.driver-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(80px, 1fr) auto;
+  grid-template-areas:
+    "label bar value"
+    "label bar detail";
+  align-items: center;
+  column-gap: 12px;
+  font-size: 13px;
+}
+
+.driver-label {
+  grid-area: label;
+  overflow: hidden;
+  color: #e2e8f0;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.driver-bar {
+  grid-area: bar;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.12);
+  overflow: hidden;
+}
+
+.driver-bar > div {
+  height: 100%;
+  border-radius: inherit;
+}
+
+.driver-up {
+  background: #f59e0b;
+}
+
+.driver-down {
+  background: #22c55e;
+}
+
+.driver-value {
+  grid-area: value;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.driver-detail {
+  grid-area: detail;
+  color: #94a3b8;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.coverage-legend {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.coverage-legend li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 700px) {
+  .cost-lab .panel-heading {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .cost-lab .breakdown-tabs {
+    flex-wrap: wrap;
+  }
+
+  .driver-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "label value"
+      "bar detail";
+    row-gap: 4px;
   }
 }

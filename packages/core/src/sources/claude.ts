@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { normalizePricingModelId, type NormalizedUsage, PromptTimelineItem, RepoSpendConfig, SourceStatus } from "@repospend/types";
-import { calculateRequestCosts, type PricingTable } from "../pricing.js";
+import { normalizePricingModelId, type NormalizedUsage, type PricingRequest, PromptTimelineItem, RepoSpendConfig, SourceStatus } from "@repospend/types";
+import type { PricingTable } from "../pricing.js";
+import { priceRequests } from "./pricing-requests.js";
 import { resolveRepoInfo } from "../repo.js";
 import type { SourceScanWindow } from "./index.js";
 
@@ -127,6 +129,21 @@ export function scanClaude(options: ClaudeAdapterOptions): ClaudeScanResult {
     .sort((a, b) => a.mtimeMs - b.mtimeMs);
   const usageSelection = selectClaudeUsageOccurrences(orderedFiles.map(({ file }) => file));
   const sessions = orderedFiles.flatMap(({ file }, index) => claudeFileToUsages(file, index, options, usageSelection));
+  // A subagent transcript can carry its parent's ID. Choose each canonical file from the
+  // full directory listing so dashboard and Cost lab lookbacks always produce the same links.
+  const canonical = new Map<string, string>();
+  for (const { filePath } of discovery.files) {
+    const name = path.basename(filePath, ".jsonl");
+    const id = name === "audit" ? path.basename(path.dirname(filePath)) : name;
+    const previous = canonical.get(id);
+    if (!previous || filePath < previous) canonical.set(id, filePath);
+  }
+  for (const session of sessions) {
+    const id = session.id.split("#", 1)[0]!;
+    if (canonical.get(id) !== session.sourcePath) {
+      session.id += `:${createHash("sha256").update(session.sourcePath).digest("hex").slice(0, 12)}`;
+    }
+  }
   const serviceTierSummary = summarizeServiceTiers(sessions.map((session) => session.serviceTier), "Claude session usage");
   const historyEntryCount = countHistoryEntries(historyPath);
   const parseFailureCount = sessions.filter((session) => session.parseStatus === "failed" || (session.parseErrors?.length ?? 0) > 0).length;
@@ -259,6 +276,10 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
   const cwd = breakdown.cwd ?? fallbackCwd;
   const repo = resolveRepoInfo(cwd, options.config);
   const warnings = [...repo.warnings, ...breakdown.warnings];
+  // Older transcripts report cache_creation_input_tokens without the ephemeral 5m/1h split; keep
+  // that remainder unclassified (pricing applies its documented default) instead of inventing a split.
+  const unknownTtlCacheWrites = Math.max(breakdown.cacheCreationInputTokens - breakdown.cacheCreationInputTokens5m - breakdown.cacheCreationInputTokens1h, 0);
+  if (unknownTtlCacheWrites > 0) warnings.push("claude_cache_write_ttl_unknown");
   const entrypoint = breakdown.entrypoint ?? inferClaudeEntrypointFromPath(file.filePath);
   if (!breakdown.cwd) warnings.push("repo_inferred_from_claude_project_dir");
   if (!breakdown.model && breakdown.usageCount === 0 && breakdown.syntheticZeroUsageCount > 0) warnings.push("claude_synthetic_zero_usage");
@@ -309,7 +330,7 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
     serviceTierSource: serviceTierSummary.serviceTier ? "session_usage" : undefined,
     serviceTierConfidence: serviceTierSummary.serviceTier ? "high" : undefined,
     serviceTierDetail: serviceTierSummary.serviceTierDetail,
-    sourceMetadata: breakdown.serviceTiers.length || breakdown.serviceSpeeds.length || breakdown.cacheCreationInputTokens5m > 0 || breakdown.cacheCreationInputTokens1h > 0
+    sourceMetadata: breakdown.serviceTiers.length || breakdown.serviceSpeeds.length || breakdown.cacheCreationInputTokens5m > 0 || breakdown.cacheCreationInputTokens1h > 0 || unknownTtlCacheWrites > 0
       ? {
         claude: {
           serviceTiers: breakdown.serviceTiers,
@@ -318,6 +339,7 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
           speed: serviceSpeedSummary.serviceTier,
           cacheCreationInputTokens5m: breakdown.cacheCreationInputTokens5m,
           cacheCreationInputTokens1h: breakdown.cacheCreationInputTokens1h,
+          ...(unknownTtlCacheWrites > 0 ? { cacheCreationInputTokensUnknownTtl: unknownTtlCacheWrites } : {}),
         },
       }
       : undefined,
@@ -340,7 +362,7 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
     promptTimeline: breakdown.promptTimeline,
     sessionOutcome: inferOutcome(breakdown),
   };
-  const requests = breakdown.usageEvents.map((event) => {
+  const requests: PricingRequest[] = breakdown.usageEvents.map((event) => {
     const model = event.model ?? breakdown.model;
     const normalized = model ? normalizePricingModelId(model) : undefined;
     // Opus 4.6 ignores fast speed and runs at Standard rates. Other fast requests
@@ -355,13 +377,17 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
       cacheCreationInputTokens: totals.cacheCreationInputTokens, cacheCreationInputTokens5m: totals.cacheCreationInputTokens5m,
       cacheCreationInputTokens1h: totals.cacheCreationInputTokens1h, outputTokens: totals.outputTokens,
       reasoningTokens: 0, requestInputTokens: hasInputTokenCount(event.usage) ? totals.inputTokens : undefined,
+      timestamp: event.timestamp, sourceClient: "claude",
     };
   });
-  const estimate = hasTokenBreakdown ? calculateRequestCosts(requests, options.pricing) : undefined;
+  const estimate = hasTokenBreakdown ? priceRequests(requests, options.pricing) : undefined;
   const cost = estimate?.costUsd;
   return {
     ...usage,
     estimatedCostUsd: cost,
+    pricingRequests: hasTokenBreakdown ? requests : undefined,
+    // Day/model segments are usually single-model; slices only add information when fast mode or models mix.
+    modelUsage: estimate?.modelUsage && estimate.modelUsage.length > 1 ? estimate.modelUsage : undefined,
     warnings: cost === undefined ? [...new Set([...usage.warnings, "unknown_pricing", ...(estimate?.warnings ?? []), ...(estimate?.assumptions ?? []), ...(estimate?.warnings.some((warning) => warning.startsWith("unknown_pricing_model:") && warning.includes("fast-mode")) ? ["unknown_fast_mode_pricing"] : [])])] : [...new Set([...usage.warnings, ...(estimate?.assumptions ?? [])])],
   };
 }
@@ -539,16 +565,19 @@ function applyUsage(breakdown: ClaudeSessionBreakdown, usage: Record<string, unk
 }
 
 function segmentClaudeBreakdownByDayAndModel(breakdown: ClaudeSessionBreakdown): Array<{ breakdown: ClaudeSessionBreakdown; suffix: string }> {
-  const events = breakdown.usageEvents.filter((event) => event.timestamp);
-  const keys = new Set(events.map((event) => segmentKey(event.timestamp, event.model)));
+  const events = breakdown.usageEvents;
+  const anchors = inferredEventAnchors(events);
+  const keys = new Set(events.map((event, index) => `${dateKey(anchors[index])}\0${event.model ?? ""}`));
   if (keys.size <= 1) return [{ breakdown, suffix: "" }];
 
-  const groups = new Map<string, { day: string; model: string | undefined; events: ClaudeUsageEvent[] }>();
-  for (const event of events) {
-    const key = segmentKey(event.timestamp, event.model);
-    const day = dateKey(event.timestamp);
-    const existing = groups.get(key) ?? { day, model: event.model, events: [] };
+  const groups = new Map<string, { day: string; model: string | undefined; events: ClaudeUsageEvent[]; anchors: string[] }>();
+  for (const [index, event] of events.entries()) {
+    const anchor = anchors[index];
+    const day = dateKey(anchor);
+    const key = `${day}\0${event.model ?? ""}`;
+    const existing = groups.get(key) ?? { day, model: event.model, events: [], anchors: [] };
     existing.events.push(event);
+    if (anchor) existing.anchors.push(anchor);
     groups.set(key, existing);
   }
 
@@ -557,8 +586,10 @@ function segmentClaudeBreakdownByDayAndModel(breakdown: ClaudeSessionBreakdown):
     .map((group) => {
       const segment = cloneBreakdownMetadata(breakdown);
       segment.model = group.model ?? breakdown.model;
-      segment.startedAt = group.events.map((event) => event.timestamp).filter(Boolean).sort()[0];
-      segment.endedAt = group.events.map((event) => event.timestamp).filter(Boolean).sort().at(-1);
+      // Untimed events are dated by their transcript neighbour so the segment stays inside date filters.
+      segment.startedAt = group.anchors.sort()[0];
+      segment.endedAt = group.anchors.at(-1);
+      if (group.events.some((event) => !event.timestamp)) segment.warnings.push("claude_untimed_usage_dated_by_neighbour");
       // Day/model segments are built from usage-bearing assistant turns; do not duplicate user prompts across split segments.
       segment.assistantMessageCount = group.events.length;
       segment.messageCount = group.events.length;
@@ -587,8 +618,16 @@ function cloneBreakdownMetadata(breakdown: ClaudeSessionBreakdown): ClaudeSessio
   };
 }
 
-function segmentKey(timestamp: string | undefined, model: string | undefined): string {
-  return `${dateKey(timestamp)}\0${model ?? ""}`;
+/**
+ * Untimed usage events keep their place in the transcript: they inherit the day of the nearest
+ * preceding timed event (or the next one when none precede) so splitting never drops their tokens.
+ */
+function inferredEventAnchors(events: ClaudeUsageEvent[]): Array<string | undefined> {
+  let anchor = events.find((event) => event.timestamp)?.timestamp;
+  return events.map((event) => {
+    if (event.timestamp) anchor = event.timestamp;
+    return anchor;
+  });
 }
 
 function dateKey(timestamp: string | undefined): string {

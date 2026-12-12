@@ -1,6 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { AppWindow, ArrowDownUp, Blocks, Bot, BrainCircuit, Calculator, ChartNoAxesCombined, CircleDollarSign, Code2, Columns3, Command, Copy, Cpu, Database, Download, ExternalLink, Filter, FolderGit2, FolderOpen, Github, GitBranch, Info, LayoutDashboard, LayoutPanelTop, MonitorCog, PanelLeftClose, PanelLeftOpen, RefreshCw, Search, Settings, Sparkles, SquareTerminal, Terminal, TriangleAlert, X } from "lucide-react";
+import { AppWindow, ArrowDownUp, Blocks, Bot, BrainCircuit, Calculator, ChartNoAxesCombined, CircleDollarSign, Code2, Columns3, Command, Copy, Cpu, Database, Download, ExternalLink, Filter, FlaskConical, FolderGit2, FolderOpen, Github, GitBranch, Info, LayoutDashboard, LayoutPanelTop, MonitorCog, PanelLeftClose, PanelLeftOpen, RefreshCw, Rocket, Search, Settings, Sparkles, SquareTerminal, Terminal, TriangleAlert, X } from "lucide-react";
 import { resolvePricingForModel } from "@repospend/types";
 import {
   Bar,
@@ -70,6 +70,7 @@ import {
 } from "./app-types";
 import { compactNumber, count, countExact, currencyCompact, formatDateTime, formatDuration, money, percent, percentExact, shortPath, tokens, tokensExact } from "./format";
 import { buildUrlPath, buildUrlSearch, parseUrlState } from "./url-state";
+import { CostLabPage } from "./cost-lab";
 import {
   buildGroupPickerOptions,
   buildSourcePickerOptions,
@@ -177,6 +178,7 @@ const viewMeta: Record<ViewKey, { title: string; subtitle: string }> = {
   repos: { title: "Repos / folders", subtitle: "Compare local AI coding usage, API-equivalent cost, productivity, and warnings by Git repo or inferred folder" },
   repoDetail: { title: "Repo / folder detail", subtitle: "Focused repo or folder usage, sessions, warnings, and command signals" },
   models: { title: "Models", subtitle: "Compare model token shape, API-equivalent cost, cache reuse, and repo concentration" },
+  costLab: { title: "Cost lab", subtitle: "What-if model replays, cache savings, weekly drivers, and spend per task and commit" },
   commands: { title: "Agent Friction", subtitle: "Possible failed commands separated from harmless shell exits" },
   insights: { title: "Usage Health", subtitle: "What looks good, what needs attention, and why" },
   rtk: { title: "RTK Insights", subtitle: "Token savings from RTK command proxy" },
@@ -190,6 +192,7 @@ const viewIcons: Record<ViewKey, React.ReactElement> = {
   repos: <FolderGit2 />,
   repoDetail: <FolderGit2 />,
   models: <BrainCircuit />,
+  costLab: <FlaskConical />,
   commands: <TriangleAlert />,
   insights: <Info />,
   rtk: <Command />,
@@ -434,6 +437,7 @@ function App() {
           <NavButton icon={<FolderGit2 />} label="Repos / folders" active={activeView === "repos" || activeView === "repoDetail"} onClick={() => navigateToView("repos")} />
           <NavButton icon={<BrainCircuit />} label="Models" active={activeView === "models"} onClick={() => navigateToView("models")} />
           <NavButton icon={<Terminal />} label="Sessions" active={activeView === "sessions" || activeView === "sessionDetail"} onClick={() => navigateToView("sessions")} />
+          <NavButton icon={<FlaskConical />} label="Cost lab" active={activeView === "costLab"} onClick={() => navigateToView("costLab")} />
           <NavButton icon={<TriangleAlert />} label="Agent Friction" active={activeView === "commands"} onClick={() => navigateToView("commands")} badge={data && data.summary.importantCommandFailures > 0 ? compactNumber(data.summary.importantCommandFailures) : undefined} />
           <NavButton icon={<Info />} label="Insights" active={activeView === "insights"} onClick={() => navigateToView("insights")} badge={data && data.health.attentionCount > 0 ? compactNumber(data.health.attentionCount) : undefined} />
           <NavButton icon={<Command />} label="RTK" active={activeView === "rtk"} onClick={() => navigateToView("rtk")} />
@@ -607,6 +611,8 @@ function App() {
             onFilterModel={(modelId) => setFilters((current) => ({ ...current, model: [modelId] }))}
           />
         ) : null}
+
+        {!error && data && activeView === "costLab" ? <CostLabPage query={query} refreshKey={refreshNonce} onOpenSession={openSession} /> : null}
 
         {!error && data && activeView === "commands" ? <AgentFrictionPage data={data} onOpenRepo={openRepo} onOpenSession={openSession} displaySettings={displaySettings} setDisplaySettings={updateDisplaySettings} /> : null}
 
@@ -2234,7 +2240,7 @@ function RepoFactsCard({ concentration, topModel, warningDetails, onSelectTab }:
 
 function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: Session[] }) {
   const modelRows = repoModelBreakdown(sessions, repo);
-  const dayRows = repoDailyBreakdown(sessions);
+  const dayRows = repoDailyBreakdown(sessions, repo.days);
   const topModel = modelRows[0];
   return (
     <section className="repo-overview-usage-section">
@@ -3131,7 +3137,7 @@ function SortableTh<T extends string>({
 }
 
 function EmptyState({ data, onRefresh }: { data: ApiData; onRefresh: () => void }) {
-  const sourceLabels = data.sources.map((source) => source.label).join(", ") || "Codex, Claude Code, GitHub Copilot";
+  const sourceLabels = data.sources.map((source) => source.label).join(", ") || "Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, OpenCode";
   const sourcePaths = data.sources.flatMap((source) => source.paths);
   return (
     <div className="panel mt-4 p-6">
@@ -3139,7 +3145,7 @@ function EmptyState({ data, onRefresh }: { data: ApiData; onRefresh: () => void 
         <Search className="mt-1 h-5 w-5 text-amber" aria-hidden />
         <div>
           <h2 className="text-base font-semibold">RepoSpend could not find local usage sessions yet.</h2>
-          <p className="mt-1 text-sm text-slate-600">Providers scanned: {sourceLabels}. Run Codex, Claude Code, or GitHub Copilot locally, then refresh the scan. RepoSpend reads local files read-only and never mutates source data.</p>
+          <p className="mt-1 text-sm text-slate-600">Providers scanned: {sourceLabels}. Run Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, or OpenCode locally, then refresh the scan. RepoSpend reads local files read-only and never mutates source data.</p>
           <div className="source-checklist mt-4">
             {data.sourceStats.map((source) => (
               <div className="source-check-row" key={source.sourceId ?? source.homePath ?? source.sessionsPath ?? source.statePath ?? "source"}>
@@ -3183,7 +3189,7 @@ function LoadingState({ compact = false, data }: { compact?: boolean; data?: Api
   const elapsedSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
   const cursorEnabled = cursorSourceEnabled(data);
   const stages = [
-    { label: "Discovering local source files", detail: cursorEnabled ? "Codex, Claude Code, GitHub Copilot, Cursor, and RTK paths" : "Codex, Claude Code, GitHub Copilot, and RTK paths" },
+    { label: "Discovering local source files", detail: `Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, OpenCode${cursorEnabled ? ", Cursor," : ","} and RTK paths` },
     { label: "Parsing sessions and token checkpoints", detail: "Reading transcripts and local SQLite/vscdb data" },
     { label: "Grouping by repo or inferred folder", detail: "Resolving cwd paths, models, warnings, and surfaces" },
     { label: "Estimating API-equivalent cost", detail: "Applying local pricing and dashboard filters" },
@@ -3192,6 +3198,9 @@ function LoadingState({ compact = false, data }: { compact?: boolean; data?: Api
     { id: "codex", label: "Codex", detail: "CLI sessions and token checkpoints", count: data ? sourceImportedSessions(data, "codex") : 0 },
     { id: "claude", label: "Claude Code", detail: "Project JSONL transcripts and history", count: data ? sourceImportedSessions(data, "claude") : 0 },
     { id: "copilot", label: "GitHub Copilot", detail: "OpenTelemetry exports and VS Code chat transcripts", count: data ? sourceImportedSessions(data, "copilot") : 0 },
+    { id: "antigravity", label: "Antigravity", detail: "Local agent conversations", count: data ? sourceImportedSessions(data, "antigravity") : 0 },
+    { id: "gemini-cli", label: "Gemini CLI", detail: "Local chat checkpoints and session logs", count: data ? sourceImportedSessions(data, "gemini-cli") : 0 },
+    { id: "opencode", label: "OpenCode", detail: "Local session and message storage", count: data ? sourceImportedSessions(data, "opencode") : 0 },
     ...(cursorEnabled ? [{ id: "cursor", label: "Cursor", detail: "Experimental JSONL and SQLite/vscdb discovery", count: data ? sourceImportedSessions(data, "cursor") : 0 }] : []),
     { id: "rtk", label: "RTK", detail: "Local token-savings report when available", count: data?.rtkGain?.available ? 1 : 0 },
   ];
@@ -3247,14 +3256,21 @@ const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
   { id: "advanced", label: "Advanced" },
 ];
 
-const apiEquivalentCopy = "RepoSpend shows API-equivalent cost estimates. This is not your actual bill. Local Codex, Claude Code, and GitHub Copilot data may include token counts, but they do not always include your real subscription, credit, cache, or provider billing details.";
+const apiEquivalentCopy = "RepoSpend shows API-equivalent cost estimates. This is not your actual bill. Local Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, and OpenCode data may include token counts, but they do not always include your real subscription, credit, cache, or provider billing details.";
 
-function SettingsStatusBanner({ data, onRescan }: { data: ApiData; onRescan: () => void }) {
+function SettingsStatusBanner({ data, onRescan, onOpenSources }: { data: ApiData; onRescan: () => void; onOpenSources: () => void }) {
   const codex = sourceImportedSessions(data, "codex");
   const claude = sourceImportedSessions(data, "claude");
   const copilot = sourceImportedSessions(data, "copilot");
   const cursor = sourceImportedSessions(data, "cursor");
-  const sourceCounts = [count(codex, "Codex session"), count(claude, "Claude Code session"), count(copilot, "Copilot session")];
+  const sourceCounts = [
+    count(codex, "Codex session"),
+    count(claude, "Claude Code session"),
+    count(copilot, "Copilot session"),
+    count(sourceImportedSessions(data, "antigravity"), "Antigravity session"),
+    count(sourceImportedSessions(data, "gemini-cli"), "Gemini CLI session"),
+    count(sourceImportedSessions(data, "opencode"), "OpenCode session"),
+  ];
   if (cursorSourceEnabled(data)) sourceCounts.push(count(cursor, "Cursor session"));
   return (
     <div className="settings-status-banner">
@@ -3263,6 +3279,12 @@ function SettingsStatusBanner({ data, onRescan }: { data: ApiData; onRescan: () 
         <p>
           {sourceCounts.join(", ")}, {count(data.scan.parseFailureCount, "parse issue")}.
         </p>
+        {cursorSourceEnabled(data) ? null : (
+          <p>
+            Cursor is an experimental opt-in source and is off.{" "}
+            <button className="text-button" type="button" onClick={onOpenSources}>Enable Cursor in Data Sources</button>
+          </p>
+        )}
       </div>
       <button className="button" type="button" onClick={onRescan}>
         <RefreshCw className="h-4 w-4" aria-hidden />
@@ -3566,7 +3588,7 @@ function SettingsDataSourcesTab({ data, status, onSaveConfig }: { data: ApiData;
       <div className="settings-section-header">
         <div>
           <h2>Data sources</h2>
-          <p>RepoSpend reads Codex, Claude Code, and GitHub Copilot local data read-only, then groups sessions by Git repo where possible and folder/path fallback otherwise.</p>
+          <p>RepoSpend reads Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, and OpenCode local data read-only, then groups sessions by Git repo where possible and folder/path fallback otherwise.</p>
         </div>
       </div>
       <label className="settings-toggle-card">
@@ -3627,7 +3649,7 @@ function SettingsTokenCountingTab({ data }: { data: ApiData }) {
       <div className="settings-section-header">
         <div>
           <h2>Token counting</h2>
-          <p>Token counts come from local Codex and Claude Code logs. Those logs may be incomplete, so RepoSpend shows the best available count rather than inventing missing billing details.</p>
+          <p>Token counts come from local Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, and OpenCode data. Those logs may be incomplete, so RepoSpend shows the best available count rather than inventing missing billing details.</p>
         </div>
       </div>
       <TokenAccuracyCard data={data} />
@@ -3716,7 +3738,8 @@ function SettingsPrivacyTab() {
       <div className="privacy-grid">
         <InfoPanel title="Local-first" text="Scans run against files on this machine. RepoSpend does not upload prompts, session content, token counts, or pricing settings." />
         <InfoPanel title="No account required" text="There is no RepoSpend login and no cloud workspace to sync with." />
-        <InfoPanel title="Read-only source logs" text="RepoSpend reads local Codex and Claude Code files but does not modify them. Experimental sources stay off unless enabled in Data Sources." />
+        <InfoPanel title="Read-only source logs" text="RepoSpend reads local AI coding tool files but does not modify them. Experimental sources stay off unless enabled in Data Sources." />
+        <InfoPanel title="Read-only Git history" text="Cost lab reads local commit times and subjects for repos it already detected, to estimate spend per commit. It never writes to repositories or contacts remotes." />
       </div>
     </div>
   );
@@ -3888,7 +3911,7 @@ function SettingsPage({
 
   return (
     <section className="settings-page mt-4">
-      <SettingsStatusBanner data={data} onRescan={onRescan} />
+      <SettingsStatusBanner data={data} onRescan={onRescan} onOpenSources={() => setActiveTab("sources")} />
       <div className="settings-tabs" role="tablist" aria-label="Settings sections">
         {settingsTabs.map((tab) => (
           <button
@@ -4789,7 +4812,7 @@ function hasNonDateFilters(filters: Filters): boolean {
 }
 
 function viewShowsFiltersBar(view: ViewKey): boolean {
-  return view === "dashboard" || view === "sessions" || view === "repos" || view === "models" || view === "commands" || view === "insights";
+  return view === "dashboard" || view === "sessions" || view === "repos" || view === "models" || view === "costLab" || view === "commands" || view === "insights";
 }
 
 function compactHiddenFilterNotice(filters: Filters, rangePreset: RangePreset): string | null {
@@ -5211,6 +5234,7 @@ function ProviderIcon({ provider, label }: { provider?: Session["sourceClient"];
   if (provider === "claude" || kind.includes("claude") || kind.includes("anthropic")) return <ClaudeIcon />;
   if (provider === "copilot" || kind.includes("copilot") || kind.includes("github")) return <Github className="h-4 w-4" aria-hidden />;
   if (provider === "cursor" || kind.includes("cursor")) return <Code2 className="h-4 w-4" aria-hidden />;
+  if (provider === "antigravity" || kind.includes("antigravity")) return <Rocket className="h-4 w-4" aria-hidden />;
   if (provider === "gemini-cli" || kind.includes("gemini")) return <Sparkles className="h-4 w-4" aria-hidden />;
   if (provider === "opencode" || kind.includes("opencode")) return <Code2 className="h-4 w-4" aria-hidden />;
   return <Bot className="h-4 w-4" aria-hidden />;

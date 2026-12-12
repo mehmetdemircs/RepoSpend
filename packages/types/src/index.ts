@@ -1,4 +1,4 @@
-export type SourceClient = "codex" | "claude" | "cursor" | "copilot" | "opencode" | "gemini-cli" | "unknown";
+export type SourceClient = "codex" | "claude" | "cursor" | "copilot" | "opencode" | "gemini-cli" | "antigravity" | "unknown";
 export type TokenAggregationMethod = "final_snapshot" | "delta_sum" | "direct_usage" | "estimated" | "unknown";
 export type TokenConfidence = "high" | "medium" | "low";
 export type CommandIssueClassification = "blocking_failure" | "warning" | "harmless_nonzero" | "exploratory_miss" | "unknown";
@@ -73,6 +73,25 @@ export interface SessionModelUsage {
   estimatedCostUsd: number | undefined;
 }
 
+/** One priced request (or the smallest unit a source can attribute to a single model and time). */
+export interface PricingRequest {
+  model: string | undefined;
+  /** Total input tokens, including cached reads and cache writes (cached tokens are a subset, never additive). */
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  cacheCreationInputTokens?: number | undefined;
+  cacheCreationInputTokens5m?: number | undefined;
+  cacheCreationInputTokens1h?: number | undefined;
+  cacheCreationInputTokens30m?: number | undefined;
+  cacheCreationInputTokens12h?: number | undefined;
+  /** Whole-request prompt size used for long-context thresholds, when it differs from inputTokens. */
+  requestInputTokens?: number | undefined;
+  timestamp?: string | undefined;
+  sourceClient?: SourceClient | undefined;
+}
+
 export interface TokenAggregation {
   /** Total input tokens reported for the session, including cached/read and cache-write input when the source reports those separately. */
   inputTokens: number;
@@ -90,6 +109,12 @@ export interface TokenAggregation {
   cacheCreationInputTokens12h?: number | undefined;
   /** Per-model token and cost slices when the source exposes request-level model attribution. */
   modelUsage?: SessionModelUsage[] | undefined;
+  /**
+   * Normalized per-request usage kept in memory for local repricing (what-if simulator, historical pricing,
+   * cache insights, weekly drivers). Sources fill this when they can attribute usage to individual requests.
+   * The server strips it from API responses.
+   */
+  pricingRequests?: PricingRequest[] | undefined;
   outputTokens: number;
   reasoningTokens: number;
   reasoningOutputTokens: number;
@@ -245,6 +270,8 @@ export interface Summary {
 
 export interface RepoUsageRollup extends UsageGroup {
   sessions: NormalizedUsage[];
+  /** Daily usage for this repo split by request time, so long-running sessions land on the days they actually ran. */
+  days?: UsageGroup[] | undefined;
   fileEditCount: number;
   failedCommandCount: number;
   tokenRoiTokensPerEdit: number | undefined;
@@ -415,6 +442,8 @@ export function normalizePricingModelId(model: string): string {
     .replace(/^github_copilot\//, "")
     .replace(/^github-copilot\//, "")
     .replace(/^copilot\//, "")
+    // OpenCode, Gemini CLI and Antigravity can record provider-qualified ids (openai/gpt-6.2-sol, models/gemini-4-neon).
+    .replace(/^(?:openai|anthropic|google|models)\//, "")
     .replace(/claude-(fable|mythos|opus|sonnet|haiku)-(\d+)\.(\d+)(?=$|[-.])/, "claude-$1-$2-$3");
 }
 
@@ -593,6 +622,10 @@ export interface PricingInfo {
   unit: string;
   updatedAt: string;
   note: string;
+  /** Published promotions whose end or follow-up rates must be rechecked on or after `on`. */
+  rechecks?: Array<{ id: string; on: string; note: string }> | undefined;
+  /** Published rate changes after `updatedAt`; applied only by optional historical pricing. */
+  scheduledChanges?: Array<{ model: string; from: string; apiOnly: boolean; note: string }> | undefined;
 }
 
 /** Engine-derived request-context rule: requests on baseModel above the threshold reprice at longContextModel. */
@@ -600,6 +633,8 @@ export interface PricingContextRule {
   baseModel: string;
   longContextModel: string;
   thresholdInputTokens: number;
+  /** Rule applies only to requests from this source (GitHub Copilot publishes its own thresholds). */
+  sourceClient?: SourceClient | undefined;
 }
 
 export interface PricingResponse {
@@ -676,4 +711,201 @@ export interface DashboardResponse extends Omit<DashboardSnapshot, "summary"> {
   config: RepoSpendConfig;
   configPath?: string;
   rtkGain: RtkGain;
+}
+
+// ---------------------------------------------------------------------------
+// Cost analysis (local recalculation over in-memory pricing requests).
+// All costs are API-equivalent estimates. "Known" totals exclude unpriced requests,
+// which are always counted separately instead of being guessed.
+
+/** How a cost was repriced: bundled/custom current rates, or the rates in effect on each request's recorded date. */
+export type AnalysisPricingMode = "current" | "historical";
+/** Finest unit RepoSpend could price: a real request, a per-model slice of a session, or a whole session. */
+export type AnalysisGranularity = "request" | "model_slice" | "session";
+/** Matches core pricing coverage: override = user-changed or custom card; partial = priced with an assumption (e.g. short context assumed). */
+export type PricingCoverageStatus = "exact" | "inherited" | "override" | "partial" | "unknown";
+
+export interface AnalysisCost {
+  /** Sum of priced requests only. */
+  knownCostUsd: number;
+  pricedRequests: number;
+  unpricedRequests: number;
+  totalTokens: number;
+}
+
+export interface PricingCoverageRow {
+  model: string;
+  /** Copilot requests use GitHub Copilot cards, so the same model id can appear twice. */
+  billing: "direct" | "copilot";
+  status: PricingCoverageStatus;
+  /** Rate card actually used; differs from model when inherited. */
+  pricedAs: string | undefined;
+  requestCount: number;
+  /** Requests in this row left unpriced; knownCostUsd excludes them. */
+  unpricedRequests: number;
+  totalTokens: number;
+  knownCostUsd: number;
+}
+
+export interface PricingCoverageReport {
+  rows: PricingCoverageRow[];
+  byStatus: Record<PricingCoverageStatus, { models: number; requests: number; totalTokens: number }>;
+  /** Share of tokens in priced requests (any status except unknown). */
+  pricedTokenShare: number;
+}
+
+export interface HistoricalPricingComparison {
+  currentCostUsd: number;
+  historicalCostUsd: number;
+  /** Requests priced under both modes; the two totals above cover only these. */
+  comparableRequests: number;
+  /** Requests without a recorded date; historical mode prices them at current rates. */
+  undatedRequests: number;
+  rows: Array<{ model: string; requests: number; currentCostUsd: number; historicalCostUsd: number }>;
+}
+
+export interface WhatIfRow {
+  model: string;
+  requests: number;
+  totalTokens: number;
+  actualCostUsd: number;
+  simulatedCostUsd: number;
+  /** Requests left out because either the actual or simulated rate card is missing. */
+  excludedRequests: number;
+}
+
+export interface WhatIfResult {
+  targetModel: string;
+  /** Empty means every model was replayed. */
+  replayedModels: string[];
+  targetPriced: boolean;
+  actualCostUsd: number;
+  simulatedCostUsd: number;
+  comparableRequests: number;
+  excludedRequests: number;
+  rows: WhatIfRow[];
+  assumptions: string[];
+}
+
+export interface CacheInsightRow {
+  id: string;
+  label: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  /** Cache writes whose duration (5m/1h/30m/12h) the source did not record. */
+  unknownDurationWriteTokens: number;
+  /** cachedInputTokens / inputTokens. */
+  hitRate: number;
+  /** Estimated saving from cache reads versus paying full input rates. */
+  readSavingsUsd: number;
+  /** Estimated extra cost of cache writes versus plain input. Negative when writes are discounted. */
+  writePremiumUsd: number;
+  netSavingsUsd: number;
+}
+
+export interface CacheInsights {
+  totals: CacheInsightRow;
+  byModel: CacheInsightRow[];
+  bySource: CacheInsightRow[];
+  byRepo: CacheInsightRow[];
+}
+
+export interface WeeklyDriverRow {
+  id: string;
+  label: string;
+  currentCostUsd: number;
+  previousCostUsd: number;
+  deltaUsd: number;
+  currentTokens: number;
+  previousTokens: number;
+}
+
+export interface WeeklyChange {
+  currentWeek: { from: string; to: string };
+  previousWeek: { from: string; to: string };
+  current: AnalysisCost;
+  previous: AnalysisCost;
+  deltaUsd: number;
+  /** Requests with no recorded time; left out of both weeks. */
+  undatedRequests: number;
+  byModel: WeeklyDriverRow[];
+  byRepo: WeeklyDriverRow[];
+  bySource: WeeklyDriverRow[];
+}
+
+export interface TaskCostRow {
+  sessionId: string;
+  title: string | undefined;
+  repoName: string;
+  sourceClient: SourceClient;
+  model: string | undefined;
+  startedAt: string | undefined;
+  /** Undefined when any request in the task is unpriced. */
+  costUsd: number | undefined;
+  totalTokens: number;
+  userPromptCount: number;
+  fileEditCount: number;
+}
+
+export interface TaskCostSummary {
+  taskCount: number;
+  pricedTaskCount: number;
+  unpricedTaskCount: number;
+  medianCostUsd: number | undefined;
+  p90CostUsd: number | undefined;
+  meanCostUsd: number | undefined;
+  /** Priced spend divided by user prompts in priced tasks. */
+  costPerPromptUsd: number | undefined;
+  /** Priced spend divided by detected file edits in priced tasks. */
+  costPerEditUsd: number | undefined;
+  top: TaskCostRow[];
+}
+
+export interface CommitSpendRow {
+  repoName: string;
+  sha: string;
+  subject: string;
+  committedAt: string;
+  knownCostUsd: number;
+  requests: number;
+  totalTokens: number;
+  sessionCount: number;
+}
+
+export interface CommitAttribution {
+  status: "ok" | "no_repos" | "unavailable";
+  /** Hours before a commit within which spend can be attributed to it. */
+  windowHours: number;
+  reposConsidered: number;
+  reposRead: number;
+  reposSkipped: number;
+  commitCount: number;
+  commitsWithSpend: number;
+  matchedCostUsd: number;
+  unmatchedCostUsd: number;
+  unmatchedRequests: number;
+  medianCostPerCommitUsd: number | undefined;
+  rows: CommitSpendRow[];
+  notes: string[];
+}
+
+export interface CostAnalysisResponse {
+  generatedAt: string;
+  pricingMode: AnalysisPricingMode;
+  totals: AnalysisCost & {
+    sessionCount: number;
+    /** Sum of the dashboard's per-session estimates for the same filters, for reconciliation. */
+    dashboardKnownCostUsd: number;
+  };
+  granularity: Record<AnalysisGranularity, { sessions: number; totalTokens: number }>;
+  coverage: PricingCoverageReport;
+  historical: HistoricalPricingComparison;
+  whatIf: WhatIfResult | undefined;
+  /** Rate cards available as what-if targets. */
+  whatIfModels: string[];
+  cache: CacheInsights;
+  weekly: WeeklyChange;
+  tasks: TaskCostSummary;
+  commits: CommitAttribution;
 }

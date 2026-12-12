@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isCopilotAliasModel, normalizePricingModelId, type NormalizedUsage, type PromptTimelineItem, type RepoSpendConfig, type SourceStatus } from "@repospend/types";
-import { calculateRequestCosts, type PricingTable } from "../pricing.js";
+import { isCopilotAliasModel, normalizePricingModelId, type NormalizedUsage, type PricingRequest, type PromptTimelineItem, type RepoSpendConfig, type SourceStatus } from "@repospend/types";
+import type { PricingTable } from "../pricing.js";
+import { priceRequests } from "./pricing-requests.js";
 import { resolveRepoInfo } from "../repo.js";
 import type { SourceScanWindow } from "./index.js";
 
@@ -93,6 +94,7 @@ interface CopilotUsageCandidate {
   sessionId: string;
   model: string | undefined;
   timestamp: string | undefined;
+  recordedAt: string | undefined;
   durationMs: number | undefined;
   inputTokens: number;
   cachedInputTokens: number;
@@ -104,6 +106,7 @@ interface CopilotUsageCandidate {
 
 interface CopilotTokenEvent {
   model?: string | undefined;
+  timestamp?: string | undefined;
   requestInputTokens?: number | undefined;
   dedupKey: string;
   detailed: boolean;
@@ -425,15 +428,20 @@ function usageCandidateFromRecord(record: Record<string, unknown>, index: number
   const cacheCreation = firstPositiveNumber(attributes, ["gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens"]);
   const rawInput = attributes["gen_ai.usage.input_tokens"];
   const requestInputTokens = typeof rawInput === "number" && Number.isFinite(rawInput) && rawInput >= cached + cacheCreation ? rawInput : undefined;
-  const reasoning = firstPositiveNumber(attributes, ["gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens"]);
+  const inclusiveReasoning = numberValue(attributes["gen_ai.usage.reasoning.output_tokens"]);
+  const legacyReasoning = numberValue(attributes["gen_ai.usage.reasoning_tokens"]);
+  const reasoning = inclusiveReasoning || legacyReasoning;
   const total = firstPositiveNumber(attributes, ["gen_ai.usage.total_tokens", "gen_ai.usage.total.token_count"]);
-  const outputWithFallback = output || outputTokensFromTotal(total, input, reasoning);
-  if (input + outputWithFallback + cached + cacheCreation + reasoning <= 0) return undefined;
+  const split = output
+    ? splitReasoningOutput(output, reasoning, total, input, inclusiveReasoning > 0)
+    : { outputTokens: outputTokensFromTotal(total, input, reasoning), reasoningTokens: reasoning };
+  if (input + split.outputTokens + cached + cacheCreation + split.reasoningTokens <= 0) return undefined;
 
   const traceId = traceIdFromRecord(record);
   const traceContext = traceId ? traceContexts.get(traceId) : undefined;
   const session = bestSessionAttr(attributes)?.value ?? traceContext?.sessionId ?? traceId ?? "unknown-session";
-  const timestamp = timestampFromRecord(record) ?? fallbackTimestamp;
+  const recordedAt = timestampFromRecord(record);
+  const timestamp = recordedAt ?? fallbackTimestamp;
   return {
     source,
     traceId,
@@ -441,15 +449,31 @@ function usageCandidateFromRecord(record: Record<string, unknown>, index: number
     sessionId: session,
     model: firstNonEmptyAttr(attributes, modelAttrs) ?? traceContext?.model,
     timestamp,
+    recordedAt,
     durationMs: durationMsFromRecord(record),
     requestInputTokens,
     inputTokens: input,
     cachedInputTokens: cached,
     cacheCreationInputTokens: cacheCreation,
-    outputTokens: outputWithFallback,
-    reasoningTokens: reasoning,
+    outputTokens: split.outputTokens,
+    reasoningTokens: split.reasoningTokens,
     dedupKey: dedupKeyForRecord(source, record, attributes, traceId, session, timestamp, index),
   };
+}
+
+/**
+ * OpenTelemetry GenAI `gen_ai.usage.reasoning.output_tokens` is included in `output_tokens`;
+ * the legacy `gen_ai.usage.reasoning_tokens` field was reported as a separate bucket. A reported
+ * total wins over the field name when it reconciles exactly one way. Returns visible output and
+ * reasoning as disjoint buckets so each token is billed once.
+ */
+export function splitReasoningOutput(output: number, reasoning: number, total: number, input: number, inclusiveByName: boolean): { outputTokens: number; reasoningTokens: number } {
+  if (reasoning <= 0) return { outputTokens: output, reasoningTokens: 0 };
+  const canBeInclusive = output >= reasoning;
+  const reconcilesInclusive = total > 0 && total === input + output;
+  const reconcilesAdditive = total > 0 && total === input + output + reasoning;
+  const inclusive = canBeInclusive && (reconcilesInclusive || (!reconcilesAdditive && inclusiveByName));
+  return inclusive ? { outputTokens: output - reasoning, reasoningTokens: reasoning } : { outputTokens: output, reasoningTokens: reasoning };
 }
 
 function outputTokensFromTotal(total: number, input: number, reasoning: number): number {
@@ -516,6 +540,7 @@ function applyCandidate(breakdown: CopilotSessionBreakdown, candidate: CopilotUs
   applyTokenEvent(breakdown, {
     dedupKey: candidate.dedupKey,
     model: candidate.model,
+    timestamp: candidate.recordedAt,
     requestInputTokens: candidate.source === "chat_span" || candidate.source === "inference_log" ? candidate.requestInputTokens : undefined,
     detailed: candidate.inputTokens > 0 || candidate.cachedInputTokens > 0 || candidate.cacheCreationInputTokens > 0 || candidate.reasoningTokens > 0,
     inputTokens: candidate.inputTokens,
@@ -530,7 +555,8 @@ function applyCandidate(breakdown: CopilotSessionBreakdown, candidate: CopilotUs
 
 function applyTranscriptRecord(breakdown: CopilotSessionBreakdown, record: Record<string, unknown>, file: CopilotFile, fallbackTimestamp: string | undefined): void {
   const data = firstObject(record.data);
-  const timestamp = dateValue(record.timestamp) ?? dateValue(record.ts) ?? dateValue(data?.startTime) ?? fallbackTimestamp;
+  const recordedAt = dateValue(record.timestamp) ?? dateValue(record.ts) ?? dateValue(data?.startTime);
+  const timestamp = recordedAt ?? fallbackTimestamp;
   const type = stringValue(record.type);
   const role = type?.startsWith("user.") ? "user" : type?.startsWith("assistant.") ? "assistant" : stringValue(data?.role);
   const sessionId = stringValue(data?.sessionId) ?? stringValue(record.sessionId) ?? stringValue(record.sid);
@@ -550,6 +576,7 @@ function applyTranscriptRecord(breakdown: CopilotSessionBreakdown, record: Recor
     const partialSessionId = sessionId ?? breakdown.id ?? path.basename(file.filePath);
     applyTokenEvent(breakdown, {
       dedupKey: `transcript-output:${file.filePath}:${partialSessionId}:${timestamp ?? "unknown"}:${breakdown.usageCount}`,
+      timestamp: recordedAt,
       detailed: false,
       inputTokens: 0,
       cachedInputTokens: 0,
@@ -641,9 +668,22 @@ function breakdownToUsage(breakdown: CopilotSessionBreakdown, index: number, opt
     fileEditCount: breakdown.fileEditCount,
     sourceMetadata: { copilot: { sourcePaths: breakdown.sourcePaths, surface: breakdown.surface } },
   };
-  const estimate = hasPricedBreakdown ? calculateRequestCosts(breakdown.tokenEvents.map((event) => ({ ...event, model: normalizeCopilotModel(hasKnownModel(event.model) ? event.model : breakdown.model) })), options.pricing) : undefined;
+  const pricingRequests: PricingRequest[] | undefined = hasPricedBreakdown
+    ? breakdown.tokenEvents.map((event) => ({
+      model: normalizeCopilotModel(hasKnownModel(event.model) ? event.model : breakdown.model),
+      inputTokens: event.inputTokens,
+      cachedInputTokens: event.cachedInputTokens,
+      cacheCreationInputTokens: event.cacheCreationInputTokens,
+      outputTokens: event.outputTokens,
+      reasoningTokens: event.reasoningTokens,
+      requestInputTokens: event.requestInputTokens,
+      timestamp: event.timestamp,
+      sourceClient: "copilot",
+    }))
+    : undefined;
+  const estimate = pricingRequests ? priceRequests(pricingRequests, options.pricing) : undefined;
   const cost = estimate?.costUsd;
-  return { ...usage, estimatedCostUsd: cost, warnings: hasPricedBreakdown && cost === undefined ? [...new Set([...usage.warnings, "unknown_pricing", ...(estimate?.warnings ?? []), ...(estimate?.assumptions ?? [])])] : [...new Set([...usage.warnings, ...(estimate?.assumptions ?? [])])] };
+  return { ...usage, estimatedCostUsd: cost, modelUsage: estimate?.modelUsage, pricingRequests, warnings: hasPricedBreakdown && cost === undefined ? [...new Set([...usage.warnings, "unknown_pricing", ...(estimate?.warnings ?? []), ...(estimate?.assumptions ?? [])])] : [...new Set([...usage.warnings, ...(estimate?.assumptions ?? [])])] };
 }
 
 function unknownCopilotRepoInfo() {

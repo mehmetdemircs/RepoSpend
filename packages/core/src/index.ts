@@ -1,4 +1,5 @@
 export * from "./aggregate.js";
+export * from "./analysis.js";
 export * from "./cache.js";
 export * from "./config.js";
 export * from "./data-confidence.js";
@@ -13,5 +14,9 @@ export * from "./sources/codex-token.js";
 export * from "./sources/claude.js";
 export * from "./sources/copilot.js";
 export * from "./sources/cursor.js";
+export * from "./sources/antigravity.js";
+export * from "./sources/gemini-cli.js";
+export * from "./sources/opencode.js";
+export * from "./sources/pricing-requests.js";
 export * from "./sources/index.js";
 export * from "./usage-health.js";

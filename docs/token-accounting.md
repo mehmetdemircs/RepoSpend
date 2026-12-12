@@ -5,7 +5,7 @@ RepoSpend uses one normalized token shape across local clients:
 - `inputTokens` is total input for the request/session. When a source reports cache reads or cache writes separately, RepoSpend includes them in `inputTokens` and also stores them in sub-buckets.
 - `cachedInputTokens` is the cache-read portion of input.
 - `cacheCreationInputTokens` is the cache-write portion of input, when the source exposes it.
-- `cacheCreationInputTokens5m` and `cacheCreationInputTokens1h` preserve Anthropic's Claude cache-write TTL split when local transcripts expose `usage.cache_creation`.
+- `cacheCreationInputTokens5m` and `cacheCreationInputTokens1h` preserve Anthropic's Claude cache-write TTL split when local transcripts expose `usage.cache_creation`. Writes without a recorded split stay in the unclassified part of `cacheCreationInputTokens`; they are priced at the provider's default 5-minute write rate and flagged as an assumption rather than split by guesswork.
 - `cacheCreationInputTokens30m` and `cacheCreationInputTokens12h` preserve OpenAI's cache-write TTL split when usage records expose `cache_write_tokens_details` (flat or nested under `input_tokens_details`); `cacheCreationInputTokens` remains the total write bucket for billing.
 - `outputTokens` is visible/non-reasoning output.
 - `reasoningTokens` is reasoning output, when the source exposes it.
@@ -89,7 +89,14 @@ RepoSpend keeps reasoning tokens separate when the local source exposes them. Th
 - If a source reports visible output and reasoning as separate non-overlapping fields, RepoSpend can store both directly.
 - If a source does not expose reasoning, RepoSpend leaves reasoning at zero rather than inventing it.
 
-Codex local token records currently need the first treatment: reported `output_tokens` can include `reasoning_output_tokens`. RepoSpend therefore normalizes Codex output to visible output and prices reasoning once. A comparison tool that reports output inclusive of reasoning and also reports reasoning separately can show a higher cost because reasoning has effectively been counted twice.
+Codex local token records currently need the first treatment: reported `output_tokens` can include `reasoning_output_tokens`. RepoSpend therefore normalizes Codex output to visible output and prices reasoning once.
+
+GitHub Copilot OTEL spans follow the OpenTelemetry GenAI convention, where
+`gen_ai.usage.reasoning.output_tokens` is already included in
+`gen_ai.usage.output_tokens` ([attribute registry](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/registry/attributes/gen-ai.md)).
+RepoSpend subtracts it once. Older Copilot records that used legacy reasoning
+field names are recognised by field name and by checking whether output already
+reconciles with the reported total, so they are not subtracted twice. A comparison tool that reports output inclusive of reasoning and also reports reasoning separately can show a higher cost because reasoning has effectively been counted twice.
 
 ## What To Compare In Reviews
 
@@ -115,3 +122,69 @@ records, but keeps `cachedInputTokens` as a subset of `inputTokens` in the
 normalized model. Copilot CLI session-state files can expose output tokens
 without input/cache tokens; those sessions are counted as partial token data and
 left unpriced until a full OTEL usage record is available.
+
+## Request-Level Usage
+
+Sources that can attribute usage to individual requests (Codex per-turn deltas,
+Claude messages, Copilot inference spans, Gemini CLI replies, Antigravity
+generations, and OpenCode assistant messages) keep a normalized per-request list
+in memory. RepoSpend uses it to:
+
+- price each request with the model and long-context tier that applied to it;
+- keep per-model slices for sessions that switch models, so model filters and
+  rollups split a mixed session correctly;
+- reprice actual requests with another model for the what-if simulator, and with
+  dated rates when historical pricing is turned on (current rates are the
+  default);
+- report cache reuse and weekly change drivers.
+
+The list never leaves the machine: the local API strips it from responses and
+exports. Aggregate-only sessions keep their totals but are marked as unknown
+request size, so long-context tiers are flagged rather than guessed.
+
+## Date Windows
+
+Date filters (`--from`/`--to`, the dashboard range) and the per-day and per-hour
+charts use request times when a session's request data is complete. Complete
+means every request has a timestamp and the requests add up to the session's
+token total. A session that started on December 8 and kept working on December
+11 therefore shows up in a December 11 window with only its December 11
+requests:
+
+- the session keeps one identity: the same row, id, and original start time;
+- tokens, per-model slices, the representative model, and API-equivalent cost
+  come from the requests inside the window, repriced with your current pricing
+  table. Model filters apply after the date slice, so a session whose selected
+  model only ran outside the window is left out;
+- a session active on several days counts once on each of those days, and its
+  tokens and cost split by request time, so daily totals add up to the session
+  total. Message counts cannot be split, so they stay on the first day;
+- weekly change drivers and commit attribution see the in-window requests even
+  when the session started before the two-week lookback.
+
+When request data is partial (any request lacks a timestamp, or the requests
+don't account for every session token), RepoSpend doesn't guess. The session
+start time decides for the whole session, and sessions with no start time are
+left out of date-filtered views. Days and hours use UTC, matching the date
+filters.
+
+## Untimed Events
+
+Claude transcript events without a timestamp are kept in the session totals and
+cost. They take the day of the nearest timed event in the same transcript, so
+their day segment stays inside date filters and per-day charts. Because the
+segment then has an untimed request, it follows the partial-data rule above and
+is dated by its start time as a whole.
+
+## New Sources In 0.2.0
+
+| Source | Input | Cached input | Cache writes | Output and reasoning |
+|---|---|---|---|---|
+| Gemini CLI | `tokens.input` (includes cached) | `tokens.cached` | not reported | `tokens.output` is visible output; `tokens.thoughts` is reasoning |
+| Antigravity | uncached input + cache reads + cache writes (the local input field excludes cache) | cache-read tokens | cache-write tokens | visible output and reasoning are reported separately |
+| OpenCode | `tokens.input` + `tokens.cache.read` + `tokens.cache.write` | `tokens.cache.read` | `tokens.cache.write` | `tokens.output` is output; `tokens.reasoning` is reported separately and priced once |
+
+OpenCode and Antigravity report cache reads and writes outside their input count
+(Antigravity cache reads can exceed it), so RepoSpend adds them into
+`inputTokens` to keep the subset rule. Gemini CLI already counts cached
+tokens inside `tokens.input`, so they are not added again.

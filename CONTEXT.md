@@ -4,13 +4,13 @@ RepoSpend is a local-first AI coding usage dashboard. The product promise is rep
 
 ## Current Release
 
-- Version: `0.1.9`
-- GPT-6.2 and Claude 5.2 pricing, Codex response deduplication, and linked-worktree grouping released November 21, 2026
+- Version: `0.2.0`
+- Gemini CLI, Antigravity, and OpenCode sources, what-if simulator, cache insights, task/commit spend, weekly change drivers, optional historical pricing, and GPT-6.3 Astra pricing released December 12, 2026
 - Scope: early debug release
-- Source clients: Codex, Claude Code, GitHub Copilot, and opt-in experimental Cursor support
+- Source clients (automatic): Codex (`codex`), Claude Code (`claude`), GitHub Copilot (`copilot`), Gemini CLI (`gemini-cli`), Antigravity (`antigravity`), OpenCode (`opencode`); Cursor (`cursor`) is opt-in and experimental
 - Server: localhost-only local Fastify API
 - Dashboard: React/Vite/Tailwind dark analytics UI
-- Storage: reads Codex from `~/.codex`, Claude Code from local Claude paths, GitHub Copilot from local Copilot paths, and opt-in experimental Cursor data from local Cursor paths; stores RepoSpend-owned local settings and parse cache files under `~/.repospend`
+- Storage: reads Codex from `~/.codex`, Claude Code from local Claude paths, GitHub Copilot from local Copilot paths, Gemini CLI from `~/.gemini/tmp`, Antigravity from `~/.gemini/antigravity-cli`, OpenCode from `~/.local/share/opencode`, and opt-in experimental Cursor data from local Cursor paths; stores RepoSpend-owned local settings and parse cache files under `~/.repospend`
 - License: Apache-2.0
 
 ## Main Navigation
@@ -32,7 +32,13 @@ RepoSpend is a local-first AI coding usage dashboard. The product promise is rep
 - **Dashboard Snapshot**: The filtered, zero-token-cleaned read model used by the local API and dashboard.
 - **Usage Health**: Derived signals that explain what looks healthy, what needs attention, and which sessions are affected.
 - **Agent Friction**: Command signals focused on important failures, repeated failure clusters, high-impact command issues, and harmless non-zero exits.
-- **API-equivalent Cost**: A local estimate based on token counts and public API-style pricing assumptions. It is not the user's actual ChatGPT, Codex, Claude, Claude Code, or GitHub Copilot bill.
+- **Pricing Request**: One normalized request (model, input, cached input, cache writes by TTL, output, reasoning, timestamp). Kept in memory for repricing; never returned by the local API.
+- **Pricing Coverage**: How an estimate was priced: exact card, inherited card, user override, partial (some requests unpriced), or unknown.
+- **What-if Simulation**: Actual recorded requests repriced with another model's card, request by request, keeping long-context tiers. A local estimate, not a forecast.
+- **Historical Pricing**: Optional repricing with the rates that were effective at each request's date. Current rates are the default.
+- **Change Driver**: The model, repo, or source contributing most to a week-over-week change in spend.
+- **Commit Attribution**: Estimated spend per commit. Spend that cannot be matched to a commit stays in an unmatched bucket.
+- **API-equivalent Cost**: A local estimate based on token counts and public API-style pricing assumptions. It is not the user's actual ChatGPT, Codex, Claude, Claude Code, GitHub Copilot, Gemini, Antigravity, or OpenCode bill.
 - **RTK Savings**: Estimated tokens avoided by the local `rtk` command proxy, when local RTK reports are available.
 - **Data Health**: Local scan status: files scanned, sessions imported, parser issues, token checkpoints, and last scan time.
 - **Comparison Tool Differences**: Expected differences from `ccusage`, Tokscale, and similar tools can come from source scope and accounting semantics. RepoSpend includes Claude Desktop/local-agent sessions when present, keeps cache reads/writes under input instead of adding them again to headline totals, prices Claude cache writes by the recorded 5-minute vs 1-hour TTL split, and separates Codex visible output from reasoning output so reasoning is priced once.
@@ -46,4 +52,4 @@ RepoSpend is a local-first AI coding usage dashboard. The product promise is rep
 - Use focused detail pages for sessions and repos instead of crowding list pages.
 - Keep cost language careful: estimates are not actual bills, subscription usage, savings, or invoices.
 - Keep local-first trust visible: no login, no telemetry, no cloud sync.
-- Avoid project-level setup in the early debug release; first run should work without creating repo config files.
+- Avoid project-level setup; first run should work without creating repo config files.

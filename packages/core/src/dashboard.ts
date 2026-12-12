@@ -3,6 +3,7 @@ import { groupByDay, groupByHour, groupByModel, groupBySourceApp, summarize } fr
 import { buildDataConfidence } from "./data-confidence.js";
 import { filterUsage } from "./filters.js";
 import { buildRepoRollups } from "./repo-rollup.js";
+import type { PricingTable } from "./pricing.js";
 import { buildUsageHealth } from "./usage-health.js";
 
 export type { DashboardSnapshot, DashboardSourceStats, ScanOverview } from "@repospend/types";
@@ -12,14 +13,19 @@ export interface DashboardSnapshotInput {
   sourceStats: DashboardSourceStats[];
   sessions: NormalizedUsage[];
   filters?: UsageFilters;
+  /** Table the scan priced sessions with; reprices sessions a date filter or day/hour bucket cuts partway through. */
+  pricing?: PricingTable;
 }
 
 export function buildDashboardSnapshot(input: DashboardSnapshotInput): DashboardSnapshot {
   const allSessions = input.sessions.filter(isDashboardVisibleSession);
-  const filteredSessions = filterUsage(input.sessions, input.filters ?? {});
-  const sessions = filteredSessions.filter(isDashboardVisibleSession);
+  const filteredSessions = filterUsage(input.sessions, input.filters ?? {}, input.pricing);
+  const visibleSessions = filteredSessions.filter(isDashboardVisibleSession);
+  // Request-level usage stays in memory for /api/analysis and day/hour splits; responses and exports carry session totals only.
+  const sessions = visibleSessions.map(withoutPricingRequests);
   const summary = summarize(sessions);
-  const repos = buildRepoRollups(sessions);
+  // Per-repo days are split by request time before requests are stripped from the response.
+  const repos = buildRepoRollups(sessions).map((repo) => ({ ...repo, days: groupByDay(visibleSessions.filter((session) => session.repoRoot === repo.id), input.pricing) }));
   const sourceApps = groupBySourceApp(sessions);
   const scan = {
     sessionCount: allSessions.length,
@@ -41,8 +47,8 @@ export function buildDashboardSnapshot(input: DashboardSnapshotInput): Dashboard
     skippedZeroTokenSessions: filteredSessions.length - sessions.length,
     summary,
     repos,
-    days: groupByDay(sessions),
-    hours: groupByHour(sessions),
+    days: groupByDay(visibleSessions, input.pricing),
+    hours: groupByHour(visibleSessions, input.pricing),
     models: groupByModel(sessions),
     sourceApps,
     health: buildUsageHealth({ sessions, summary, repos, sourceApps, scan }),
@@ -50,6 +56,14 @@ export function buildDashboardSnapshot(input: DashboardSnapshotInput): Dashboard
   };
 }
 
-function isDashboardVisibleSession(session: NormalizedUsage): boolean {
-  return session.totalTokens > 0 || session.sourceClient === "claude" || session.sourceClient === "cursor" || session.sourceClient === "copilot";
+function withoutPricingRequests(session: NormalizedUsage): NormalizedUsage {
+  if (!session.pricingRequests) return session;
+  const copy = { ...session };
+  delete copy.pricingRequests;
+  return copy;
+}
+
+/** Zero-token sessions stay visible (with unknown cost) for sources that can legitimately omit token data; Codex zero-token rollouts are noise. */
+export function isDashboardVisibleSession(session: NormalizedUsage): boolean {
+  return session.totalTokens > 0 || (session.sourceClient !== "codex" && session.sourceClient !== "unknown");
 }

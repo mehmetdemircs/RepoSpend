@@ -597,7 +597,7 @@ describe("Codex adapter", () => {
     fs.writeFileSync(
       path.join(sessionsDir, "rollout-model-switch.jsonl"),
       [
-        JSON.stringify({ type: "response", model: "gpt-6-astra", usage: { input_tokens: 100_000, output_tokens: 10_000, total_tokens: 110_000 } }),
+        JSON.stringify({ type: "response", timestamp: "2026-11-02T10:00:00Z", model: "gpt-6-astra", usage: { input_tokens: 100_000, output_tokens: 10_000, total_tokens: 110_000 } }),
         JSON.stringify({ type: "response", model: "gpt-6-sol", usage: { input_tokens: 100_000, output_tokens: 10_000, total_tokens: 110_000 } }),
       ].join("\n"),
     );
@@ -612,6 +612,10 @@ describe("Codex adapter", () => {
       expect.objectContaining({ model: "gpt-6-sol", requestCount: 1, inputTokens: 100_000, estimatedCostUsd: 0.3 }),
     ]);
     expect(session?.inputTokens).toBe(200_000);
+    expect(session?.pricingRequests).toEqual([
+      expect.objectContaining({ model: "gpt-6-astra", requestInputTokens: 100_000, timestamp: "2026-11-02T10:00:00.000Z", sourceClient: "codex" }),
+      expect.objectContaining({ model: "gpt-6-sol", requestInputTokens: 100_000, timestamp: undefined, sourceClient: "codex" }),
+    ]);
   });
 
   it("prices nested cache-write usage at the request level", () => {
@@ -655,6 +659,7 @@ describe("Codex adapter", () => {
         }),
         JSON.stringify({
           type: "event_msg",
+          timestamp: "2026-10-21T10:00:00Z",
           payload: {
             type: "token_count",
             info: { total_token_usage: { input_tokens: 200_000, cached_input_tokens: 50_000, output_tokens: 80_000, reasoning_output_tokens: 20_000, total_tokens: 300_000 } },
@@ -667,6 +672,7 @@ describe("Codex adapter", () => {
     const session = result.sessions[0];
 
     expect(session?.tokenAggregationMethod).toBe("final_snapshot");
+    expect(session?.pricingRequests).toBeUndefined();
     expect(session?.estimatedCostUsd).toBeDefined();
     expect(session?.warnings).toContain("assumed_short_context_rates:gpt-6-sol");
   });

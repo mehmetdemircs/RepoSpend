@@ -1,4 +1,6 @@
-import type { NormalizedUsage, Summary, UsageGroup } from "@repospend/types";
+import type { NormalizedUsage, PricingRequest, Summary, UsageGroup } from "@repospend/types";
+import { sessionWithRequests, timedRequests } from "./filters.js";
+import { defaultPricing, type PricingTable } from "./pricing.js";
 
 export type { Summary, UsageGroup } from "@repospend/types";
 
@@ -133,12 +135,42 @@ export function groupBySourceApp(sessions: NormalizedUsage[]): UsageGroup[] {
   return groupBy(sessions, (session) => session.sourceApp, (session) => session.sourceApp);
 }
 
-export function groupByDay(sessions: NormalizedUsage[]): UsageGroup[] {
-  return groupBy(sessions, (session) => dateKey(session.startedAt), (session) => dateKey(session.startedAt));
+/** Groups by UTC day of each request when request times are complete, else by session start; `pricing` reprices split sessions (pass the scan's table). */
+export function groupByDay(sessions: NormalizedUsage[], pricing: PricingTable = defaultPricing): UsageGroup[] {
+  return groupByTime(sessions, dateKey, pricing);
 }
 
-export function groupByHour(sessions: NormalizedUsage[]): UsageGroup[] {
-  return groupBy(sessions, (session) => hourKey(session.startedAt), (session) => hourKey(session.startedAt));
+/** Groups by UTC hour of each request when request times are complete, else by session start. */
+export function groupByHour(sessions: NormalizedUsage[], pricing: PricingTable = defaultPricing): UsageGroup[] {
+  return groupByTime(sessions, hourKey, pricing);
+}
+
+// A session active on several days counts once per day; its tokens and cost split by request time.
+function groupByTime(sessions: NormalizedUsage[], keyOf: (date?: string) => string, pricing: PricingTable): UsageGroup[] {
+  const groups = new Map<string, UsageGroup>();
+  for (const session of sessions) {
+    timeSlices(session, keyOf, pricing).forEach(([id, slice], index) => {
+      const group = groups.get(id) ?? emptyGroup(id, id);
+      // Messages can't be split by request, so they stay on the session's first bucket.
+      accumulateGroup(group, index === 0 ? slice : { ...slice, messageCount: 0 }, slice);
+      groups.set(id, group);
+    });
+  }
+  return sortGroups([...groups.values()]);
+}
+
+function timeSlices(session: NormalizedUsage, keyOf: (date?: string) => string, pricing: PricingTable): Array<[string, NormalizedUsage]> {
+  const timed = timedRequests(session);
+  if (!timed) return [[keyOf(session.startedAt), session]];
+  const buckets = new Map<string, PricingRequest[]>();
+  for (const { request, ms } of [...timed].sort((left, right) => left.ms - right.ms)) {
+    const key = keyOf(new Date(ms).toISOString());
+    const bucket = buckets.get(key);
+    if (bucket) bucket.push(request);
+    else buckets.set(key, [request]);
+  }
+  if (buckets.size === 1) return [[buckets.keys().next().value as string, session]];
+  return [...buckets].map(([key, requests]) => [key, sessionWithRequests(session, requests, pricing)]);
 }
 
 function groupBy(sessions: NormalizedUsage[], keyFn: (session: NormalizedUsage) => string, labelFn: (session: NormalizedUsage) => string): UsageGroup[] {

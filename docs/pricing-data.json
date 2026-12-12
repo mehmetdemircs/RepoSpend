@@ -1,0 +1,996 @@
+{
+  "version": "2026-12-12.1",
+  "reviewedAt": "2026-12-12",
+  "maxAgeDays": 45,
+  "unit": "USD per 1M tokens",
+  "scope": "Standard processing, global routing. surface api = direct provider API; github-copilot = GitHub Copilot published per-token card. Rates are full replacement prices per bucket; input includes cache reads and writes. Output includes reasoning. Missing write keys mean no paid cache-write operation.",
+  "rateKeys": {
+    "input": "ordinary input",
+    "cacheRead": "cache read",
+    "cacheWrite": "cache write without a published lifetime split",
+    "cacheWrite5m": "5-minute write",
+    "cacheWrite1h": "1-hour write",
+    "cacheWrite30m": "30-minute write",
+    "cacheWrite12h": "12-hour write",
+    "output": "output including reasoning"
+  },
+  "periodRule": "from/to are inclusive UTC dates; null from means earliest known, null to means until further notice. longContext applies to the whole request strictly above contextThreshold input tokens (all input buckets).",
+  "rechecks": [
+    {
+      "id": "copilot-gemini-flash-promotion",
+      "on": "2027-01-01",
+      "note": "GitHub Copilot Gemini 3.6, 3.7 and 3.8 Flash promotional rates run through December 31, 2026. Follow-up rates were not published when reviewed.",
+      "source": "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+    }
+  ],
+  "models": [
+    {
+      "id": "gpt-6.3-astra",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": "2026-12-11",
+          "to": null,
+          "rates": {
+            "input": 8,
+            "cacheRead": 0.4,
+            "cacheWrite30m": 10,
+            "cacheWrite12h": 20,
+            "output": 40
+          },
+          "longContext": {
+            "input": 16,
+            "cacheRead": 0.8,
+            "cacheWrite30m": 20,
+            "cacheWrite12h": 40,
+            "output": 60
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ]
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 8,
+            "cacheRead": 0.4,
+            "cacheWrite30m": 10,
+            "cacheWrite12h": 20,
+            "output": 40
+          },
+          "longContext": {
+            "input": 16,
+            "cacheRead": 0.8,
+            "cacheWrite30m": 20,
+            "cacheWrite12h": 40,
+            "output": 60
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ]
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "cacheWrite30m": 2.5,
+            "cacheWrite12h": 5,
+            "output": 10
+          },
+          "longContext": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "cacheWrite30m": 5,
+            "cacheWrite12h": 10,
+            "output": 15
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ]
+    },
+    {
+      "id": "gpt-6.1-sol",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "cacheWrite30m": 2.5,
+            "cacheWrite12h": 5,
+            "output": 10
+          },
+          "longContext": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "cacheWrite30m": 5,
+            "cacheWrite12h": 10,
+            "output": 15
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ]
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 1,
+            "cacheRead": 0.05,
+            "cacheWrite30m": 1.25,
+            "cacheWrite12h": 2.5,
+            "output": 5
+          },
+          "longContext": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "cacheWrite30m": 2.5,
+            "cacheWrite12h": 5,
+            "output": 7.5
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ]
+    },
+    {
+      "id": "gpt-6-astra",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 10,
+            "cacheRead": 1,
+            "cacheWrite30m": 12.5,
+            "cacheWrite12h": 25,
+            "output": 50
+          },
+          "longContext": {
+            "input": 20,
+            "cacheRead": 2,
+            "cacheWrite30m": 25,
+            "cacheWrite12h": 50,
+            "output": 75
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6-astra",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ]
+    },
+    {
+      "id": "gpt-6-sol",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.2,
+            "cacheWrite30m": 2.5,
+            "cacheWrite12h": 5,
+            "output": 10
+          },
+          "longContext": {
+            "input": 4,
+            "cacheRead": 0.4,
+            "cacheWrite30m": 5,
+            "cacheWrite12h": 10,
+            "output": 15
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6-sol",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ]
+    },
+    {
+      "id": "gpt-6-luna",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 0.1,
+            "cacheRead": 0.01,
+            "cacheWrite30m": 0.125,
+            "cacheWrite12h": 0.25,
+            "output": 0.5
+          },
+          "longContext": {
+            "input": 0.2,
+            "cacheRead": 0.02,
+            "cacheWrite30m": 0.25,
+            "cacheWrite12h": 0.5,
+            "output": 0.75
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6-luna",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ]
+    },
+    {
+      "id": "gpt-5.6-sol",
+      "provider": "OpenAI",
+      "surface": "api",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": "2026-11-30",
+          "rates": {
+            "input": 4,
+            "cacheRead": 0.4,
+            "cacheWrite30m": 5,
+            "cacheWrite12h": 10,
+            "output": 20
+          },
+          "longContext": {
+            "input": 8,
+            "cacheRead": 0.8,
+            "cacheWrite30m": 10,
+            "cacheWrite12h": 20,
+            "output": 30
+          }
+        },
+        {
+          "from": "2026-12-01",
+          "to": null,
+          "rates": {
+            "input": 5,
+            "cacheRead": 0.5,
+            "cacheWrite30m": 6.25,
+            "cacheWrite12h": 12.5,
+            "output": 30
+          },
+          "longContext": {
+            "input": 10,
+            "cacheRead": 1,
+            "cacheWrite30m": 12.5,
+            "cacheWrite12h": 25,
+            "output": 45
+          }
+        }
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+        "https://developers.openai.com/api/docs/pricing",
+        "https://developers.openai.com/api/docs/guides/prompt-caching"
+      ],
+      "note": "Promotional rates through November 30, 2026; the earliest known period has no published start date."
+    },
+    {
+      "id": "claude-fable-5-2",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 8,
+            "cacheRead": 0.2,
+            "cacheWrite5m": 10,
+            "cacheWrite1h": 16,
+            "output": 40
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-mythos-5-2",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 8,
+            "cacheRead": 0.2,
+            "cacheWrite5m": 10,
+            "cacheWrite1h": 16,
+            "output": 40
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-fable-5-1",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 10,
+            "cacheRead": 0.25,
+            "cacheWrite5m": 12.5,
+            "cacheWrite1h": 20,
+            "output": 50
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-mythos-5-1",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 10,
+            "cacheRead": 0.25,
+            "cacheWrite5m": 12.5,
+            "cacheWrite1h": 20,
+            "output": 50
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-opus-5-5",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "cacheWrite5m": 5,
+            "cacheWrite1h": 8,
+            "output": 20
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "cacheWrite5m": 2.5,
+            "cacheWrite1h": 4,
+            "output": 10
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": 100000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 0.1,
+            "cacheRead": 0.01,
+            "cacheWrite5m": 0.125,
+            "cacheWrite1h": 0.2,
+            "output": 0.5
+          },
+          "longContext": {
+            "input": 0.5,
+            "cacheRead": 0.05,
+            "cacheWrite5m": 0.625,
+            "cacheWrite1h": 1,
+            "output": 2.5
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-opus-5",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 5,
+            "cacheRead": 0.5,
+            "cacheWrite5m": 6.25,
+            "cacheWrite1h": 10,
+            "output": 25
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5",
+      "provider": "Anthropic",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.2,
+            "cacheWrite5m": 2.5,
+            "cacheWrite1h": 4,
+            "output": 10
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "gemini-4-argon",
+      "provider": "Google",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": "2026-11-30",
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "output": 10
+          }
+        },
+        {
+          "from": "2026-12-01",
+          "to": "2027-01-11",
+          "rates": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "output": 20
+          }
+        },
+        {
+          "from": "2027-01-12",
+          "to": null,
+          "rates": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "cacheWrite5m": 5,
+            "output": 20
+          }
+        }
+      ],
+      "sources": [
+        "https://aistudio.google.com/docs/pricing",
+        "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes"
+      ]
+    },
+    {
+      "id": "gemini-4-carbon",
+      "provider": "Google",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": "2026-11-30",
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.1,
+            "output": 10
+          }
+        },
+        {
+          "from": "2026-12-01",
+          "to": "2027-01-11",
+          "rates": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "output": 20
+          }
+        },
+        {
+          "from": "2027-01-12",
+          "to": null,
+          "rates": {
+            "input": 4,
+            "cacheRead": 0.2,
+            "cacheWrite5m": 5,
+            "output": 20
+          }
+        }
+      ],
+      "sources": [
+        "https://aistudio.google.com/docs/pricing",
+        "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes"
+      ]
+    },
+    {
+      "id": "gemini-4-neon",
+      "provider": "Google",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": "2027-01-11",
+          "rates": {
+            "input": 3,
+            "cacheRead": 0.15,
+            "output": 15
+          }
+        },
+        {
+          "from": "2027-01-12",
+          "to": null,
+          "rates": {
+            "input": 3,
+            "cacheRead": 0.15,
+            "cacheWrite5m": 3.75,
+            "output": 15
+          }
+        }
+      ],
+      "sources": [
+        "https://aistudio.google.com/docs/pricing",
+        "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes"
+      ]
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "provider": "Google",
+      "surface": "api",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": "2027-01-11",
+          "rates": {
+            "input": 1.5,
+            "cacheRead": 0.075,
+            "output": 7.5
+          }
+        },
+        {
+          "from": "2027-01-12",
+          "to": null,
+          "rates": {
+            "input": 1.5,
+            "cacheRead": 0.075,
+            "cacheWrite5m": 1.875,
+            "output": 7.5
+          }
+        }
+      ],
+      "sources": [
+        "https://aistudio.google.com/docs/pricing",
+        "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes"
+      ]
+    },
+    {
+      "id": "gpt-5.6-sol-copilot",
+      "provider": "OpenAI",
+      "surface": "github-copilot",
+      "contextThreshold": 272000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 4,
+            "cacheRead": 0.4,
+            "cacheWrite": 5,
+            "output": 20
+          },
+          "longContext": {
+            "input": 8,
+            "cacheRead": 0.8,
+            "cacheWrite": 10,
+            "output": 30
+          }
+        }
+      ],
+      "sources": [
+        "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      ],
+      "note": "GitHub Copilot GPT-5.6 Sol card; Copilot did not change it on December 1."
+    },
+    {
+      "id": "grok-4.5",
+      "provider": "xAI",
+      "surface": "github-copilot",
+      "contextThreshold": 200000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.5,
+            "output": 6
+          },
+          "longContext": {
+            "input": 4,
+            "cacheRead": 1,
+            "output": 12
+          }
+        }
+      ],
+      "sources": [
+        "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      ]
+    },
+    {
+      "id": "grok-4.6",
+      "provider": "xAI",
+      "surface": "github-copilot",
+      "contextThreshold": 200000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.5,
+            "output": 6
+          },
+          "longContext": {
+            "input": 4,
+            "cacheRead": 1,
+            "output": 12
+          }
+        }
+      ],
+      "sources": [
+        "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      ]
+    },
+    {
+      "id": "grok-4.7",
+      "provider": "xAI",
+      "surface": "github-copilot",
+      "contextThreshold": 200000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 2,
+            "cacheRead": 0.5,
+            "output": 6
+          },
+          "longContext": {
+            "input": 4,
+            "cacheRead": 1,
+            "output": 12
+          }
+        }
+      ],
+      "sources": [
+        "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      ]
+    },
+    {
+      "id": "mai-code-2",
+      "provider": "Microsoft",
+      "surface": "github-copilot",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": "2027-05-16",
+          "rates": {
+            "input": 0.5,
+            "cacheRead": 0.025,
+            "output": 2.5
+          }
+        },
+        {
+          "from": "2027-05-17",
+          "to": null,
+          "rates": {
+            "input": 1,
+            "cacheRead": 0.05,
+            "output": 5
+          }
+        }
+      ],
+      "sources": [
+        "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      ]
+    },
+    {
+      "id": "mai-code-2-flash",
+      "provider": "Microsoft",
+      "surface": "github-copilot",
+      "contextThreshold": null,
+      "periods": [
+        {
+          "from": null,
+          "to": "2027-05-16",
+          "rates": {
+            "input": 0.05,
+            "cacheRead": 0.005,
+            "output": 0.25
+          }
+        },
+        {
+          "from": "2027-05-17",
+          "to": null,
+          "rates": {
+            "input": 0.1,
+            "cacheRead": 0.01,
+            "output": 0.5
+          }
+        }
+      ],
+      "sources": [
+        "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing"
+      ]
+    }
+  ],
+  "workloads": [
+    {
+      "id": "astra-6-3-mixed",
+      "model": "gpt-6.3-astra",
+      "date": "2026-12-12",
+      "requests": [
+        {
+          "count": 10,
+          "input": 100000,
+          "cacheRead": 60000,
+          "cacheWrite30m": 20000,
+          "output": 5000
+        },
+        {
+          "count": 1,
+          "input": 300000,
+          "cacheRead": 0,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 11.24
+    },
+    {
+      "id": "fable-5-2-both-ttls",
+      "model": "claude-fable-5-2",
+      "date": "2026-12-12",
+      "requests": [
+        {
+          "count": 4,
+          "input": 50000,
+          "cacheRead": 30000,
+          "cacheWrite5m": 10000,
+          "cacheWrite1h": 5000,
+          "output": 2000
+        }
+      ],
+      "expectedUsd": 1.224
+    },
+    {
+      "id": "argon-introductory",
+      "model": "gemini-4-argon",
+      "date": "2026-11-20",
+      "requests": [
+        {
+          "count": 2,
+          "input": 200000,
+          "cacheRead": 100000,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 0.62
+    },
+    {
+      "id": "argon-standard",
+      "model": "gemini-4-argon",
+      "date": "2026-12-12",
+      "requests": [
+        {
+          "count": 2,
+          "input": 200000,
+          "cacheRead": 100000,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 1.24
+    },
+    {
+      "id": "neon-paid-writes",
+      "model": "gemini-4-neon",
+      "date": "2027-01-12",
+      "requests": [
+        {
+          "count": 1,
+          "input": 100000,
+          "cacheRead": 0,
+          "cacheWrite5m": 40000,
+          "output": 1000
+        }
+      ],
+      "expectedUsd": 0.345
+    },
+    {
+      "id": "sol-5-6-promotion-long",
+      "model": "gpt-5.6-sol",
+      "date": "2026-11-30",
+      "requests": [
+        {
+          "count": 1,
+          "input": 300000,
+          "cacheRead": 100000,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 1.98
+    },
+    {
+      "id": "sol-5-6-standard-long",
+      "model": "gpt-5.6-sol",
+      "date": "2026-12-01",
+      "requests": [
+        {
+          "count": 1,
+          "input": 300000,
+          "cacheRead": 100000,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 2.55
+    },
+    {
+      "id": "haiku-5-5-threshold",
+      "model": "claude-haiku-5-5",
+      "date": "2026-12-12",
+      "requests": [
+        {
+          "count": 1,
+          "input": 100100,
+          "cacheRead": 0,
+          "output": 1000
+        }
+      ],
+      "expectedUsd": 0.05255
+    },
+    {
+      "id": "copilot-sol-5-6",
+      "model": "gpt-5.6-sol-copilot",
+      "date": "2026-12-12",
+      "requests": [
+        {
+          "count": 1,
+          "input": 100000,
+          "cacheRead": 50000,
+          "cacheWrite": 10000,
+          "output": 2000
+        }
+      ],
+      "expectedUsd": 0.27
+    },
+    {
+      "id": "copilot-grok-long",
+      "model": "grok-4.7",
+      "date": "2026-12-12",
+      "requests": [
+        {
+          "count": 1,
+          "input": 250000,
+          "cacheRead": 50000,
+          "output": 1000
+        }
+      ],
+      "expectedUsd": 0.862
+    }
+  ]
+}

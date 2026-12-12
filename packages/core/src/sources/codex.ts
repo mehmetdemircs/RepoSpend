@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
-import type { CommandCategory, CommandIssueClassification, CommandIssueImpact, CommandIssueSample, CommandIssueSeverity, CompactionStats, NormalizedUsage, PromptTimelineItem, RepoSpendConfig, SessionModelUsage, SourceStatus } from "@repospend/types";
+import type { CommandCategory, CommandIssueClassification, CommandIssueImpact, CommandIssueSample, CommandIssueSeverity, CompactionStats, NormalizedUsage, PricingRequest, PromptTimelineItem, RepoSpendConfig, SourceStatus } from "@repospend/types";
 import { readJsonCache, writeJsonCache } from "../cache.js";
-import { calculateRequestCosts, type PricingTable } from "../pricing.js";
+import type { PricingTable } from "../pricing.js";
+import { priceRequests, type PricedRequests } from "./pricing-requests.js";
 import { resolveRepoInfo } from "../repo.js";
 import { analyzeAgentFriction, type CommandIssue } from "./agent-friction.js";
 import { aggregateTokens, type CodexRequestUsage, type CodexTokenAggregation } from "./codex-token.js";
@@ -28,7 +29,8 @@ interface CodexThreadRow {
 
 type ImportedModel = { model: string; provider: string | undefined };
 
-const codexSessionCacheVersion = "codex-session-v3";
+// v4: request usages carry timestamps for historical repricing.
+const codexSessionCacheVersion = "codex-session-v8";
 let nativeSqliteRebuildAttempted = false;
 
 interface SessionTokenBreakdown extends CodexTokenAggregation {
@@ -403,7 +405,8 @@ function threadToUsage(row: CodexThreadRow, index: number, sessionFiles: Map<str
   return {
     ...usage,
     estimatedCostUsd: cost,
-    modelUsage: estimate?.modelUsage,
+    modelUsage: estimate?.result.modelUsage,
+    pricingRequests: usage.tokenAggregationMethod === "final_snapshot" ? undefined : estimate?.pricingRequests,
     warnings: cost === undefined ? [...new Set([...(hasPricedBreakdown ? costWarnings : [...costWarnings, "missing_token_breakdown"]), "unknown_pricing", ...(estimate?.result.warnings ?? [])])] : [...new Set(costWarnings)],
   };
 }
@@ -484,49 +487,28 @@ function readStandaloneSessions(sessionFiles: Map<string, string>, options: Code
     return {
       ...usage,
       estimatedCostUsd: cost,
-      modelUsage: estimate?.modelUsage,
+      modelUsage: estimate?.result.modelUsage,
+      pricingRequests: usage.tokenAggregationMethod === "final_snapshot" ? undefined : estimate?.pricingRequests,
       warnings: cost === undefined ? [...new Set([...usage.warnings, hasPricedBreakdown ? "unknown_pricing" : "missing_token_breakdown", ...(estimate?.result.warnings ?? []), ...(estimate?.result.assumptions ?? [])])] : [...new Set([...usage.warnings, ...(estimate?.result.assumptions ?? [])])],
     };
   });
 }
 
-function sessionEstimate(requestUsages: CodexRequestUsage[], fallbackModel: string | undefined, pricing: PricingTable): { result: ReturnType<typeof calculateRequestCosts>; modelUsage: SessionModelUsage[] | undefined } {
-  const requests = requestUsages.map((request) => ({ ...request, model: request.model ?? fallbackModel }));
-  const result = calculateRequestCosts(requests, pricing);
-  return { result, modelUsage: buildSessionModelUsage(requests, result.requestCosts) };
-}
-
-function buildSessionModelUsage(requests: Array<CodexRequestUsage & { model: string | undefined }>, requestCosts: Array<number | undefined>): SessionModelUsage[] | undefined {
-  if (!requests.length) return undefined;
-  const groups = new Map<string | undefined, SessionModelUsage>();
-  requests.forEach((request, index) => {
-    const entry = groups.get(request.model) ?? {
-      model: request.model,
-      requestCount: 0,
-      inputTokens: 0,
-      cachedInputTokens: 0,
-      cacheCreationInputTokens: 0,
-      cacheCreationInputTokens30m: 0,
-      cacheCreationInputTokens12h: 0,
-      outputTokens: 0,
-      reasoningTokens: 0,
-      totalTokens: 0,
-      estimatedCostUsd: 0 as number | undefined,
-    };
-    entry.requestCount += 1;
-    entry.inputTokens += request.inputTokens;
-    entry.cachedInputTokens += request.cachedInputTokens;
-    entry.cacheCreationInputTokens += request.cacheCreationInputTokens;
-    entry.cacheCreationInputTokens30m = (entry.cacheCreationInputTokens30m ?? 0) + request.cacheCreationInputTokens30m;
-    entry.cacheCreationInputTokens12h = (entry.cacheCreationInputTokens12h ?? 0) + request.cacheCreationInputTokens12h;
-    entry.outputTokens += request.outputTokens;
-    entry.reasoningTokens += request.reasoningTokens;
-    entry.totalTokens += request.totalTokens;
-    const requestCost = requestCosts[index];
-    entry.estimatedCostUsd = requestCost === undefined || entry.estimatedCostUsd === undefined ? undefined : Number((entry.estimatedCostUsd + requestCost).toFixed(6));
-    groups.set(request.model, entry);
-  });
-  return [...groups.values()];
+function sessionEstimate(requestUsages: CodexRequestUsage[], fallbackModel: string | undefined, pricing: PricingTable): { result: PricedRequests; pricingRequests: PricingRequest[] } {
+  const pricingRequests: PricingRequest[] = requestUsages.map((request) => ({
+    model: request.model ?? fallbackModel,
+    inputTokens: request.inputTokens,
+    cachedInputTokens: request.cachedInputTokens,
+    cacheCreationInputTokens: request.cacheCreationInputTokens,
+    cacheCreationInputTokens30m: request.cacheCreationInputTokens30m,
+    cacheCreationInputTokens12h: request.cacheCreationInputTokens12h,
+    outputTokens: request.outputTokens,
+    reasoningTokens: request.reasoningTokens,
+    requestInputTokens: request.requestInputTokens,
+    timestamp: request.timestamp,
+    sourceClient: "codex",
+  }));
+  return { result: priceRequests(pricingRequests, pricing), pricingRequests };
 }
 
 function hasImportedSession(sessions: NormalizedUsage[], candidate: NormalizedUsage): boolean {

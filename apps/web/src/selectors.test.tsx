@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { Session } from "./app-types";
-import { compactModelLabel, modelUsageRows, objectsToCsv, pricingEditModel, pricingGapReason, pricingRows, pricingRowNote, readableWarning, repoModelBreakdown, sessionDisplayTitle, sessionMatchesSearch, unpricedModelsFromWarnings, usedPricingModels } from "./selectors";
+import { compactModelLabel, modelUsageRows, objectsToCsv, pricingEditModel, pricingGapReason, pricingRows, pricingRowNote, readableWarning, repoDailyBreakdown, repoModelBreakdown, sessionDisplayTitle, sessionMatchesSearch, unpricedModelsFromWarnings, usedPricingModels } from "./selectors";
 
 describe("web selectors", () => {
+  it("plots repo days from the server's request-time split, not the session start", () => {
+    const session = usage({ startedAt: "2026-12-08T10:00:00.000Z", totalTokens: 311_000, estimatedCostUsd: 2.88 });
+    const day = (id: string, totalTokens: number, estimatedCostUsd: number) => ({ id, label: id, totalTokens, estimatedCostUsd, knownCostSessions: 1, unknownCostSessions: 0, inputTokens: totalTokens, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, sessionCount: 1, messageCount: 0, warnings: [] });
+    expect(repoDailyBreakdown([session], [day("2026-12-11", 211_000, 2.08), day("2026-12-08", 100_000, 0.8)]).map((row) => [row.id, row.estimatedCostUsd])).toEqual([["2026-12-08", 0.8], ["2026-12-11", 2.08]]);
+    expect(repoDailyBreakdown([session]).map((row) => row.id)).toEqual(["2026-12-08"]);
+  });
+
   it("edits inherited Haiku snapshots through their base card and keeps explicit overrides", () => {
     const snapshot = "claude-haiku-5-5-20261007";
     const base = { inputPerMillion: 0.1, outputPerMillion: 0.5 };

@@ -33,6 +33,7 @@ interface ExtractedTokenUsage {
   responseId?: string;
   threadSnapshot?: TokenBuckets;
   model?: string | undefined;
+  timestamp?: string | undefined;
   cumulativeSnapshot?: Omit<ExtractedTokenUsage, "cumulative" | "cumulativeSnapshot" | "model"> | undefined;
 }
 
@@ -49,6 +50,8 @@ export interface CodexRequestUsage {
   outputTokens: number;
   reasoningTokens: number;
   totalTokens: number;
+  /** Log timestamp of the record that carried this usage, when present. */
+  timestamp?: string | undefined;
 }
 
 export type CodexTokenRecord = unknown;
@@ -119,6 +122,8 @@ function collectRecordTokens(accumulator: CodexTokenAccumulator, record: unknown
   const usage = extractRecordTokens(record);
   if (!usage) return;
   usage.model = model;
+  const timestamp = record && typeof record === "object" ? (record as { timestamp?: unknown }).timestamp : undefined;
+  if (typeof timestamp === "string" && Number.isFinite(Date.parse(timestamp))) usage.timestamp = new Date(timestamp).toISOString();
   accumulator.tokenSnapshotCount += 1;
   if (usage.cumulative) {
     accumulator.cumulativeTokenSnapshots.push(usage);
@@ -186,6 +191,7 @@ function finalizeTokenAccumulator(accumulator: CodexTokenAccumulator): void {
 function requestUsageFrom(usage: ExtractedTokenUsage | Omit<ExtractedTokenUsage, "cumulative" | "cumulativeSnapshot">, requestInputTokens: number | undefined): CodexRequestUsage {
   return {
     model: "model" in usage ? usage.model : undefined,
+    ...("timestamp" in usage && usage.timestamp ? { timestamp: usage.timestamp } : {}),
     requestInputTokens,
     inputTokens: usage.inputTokens,
     cachedInputTokens: usage.cachedInputTokens,
@@ -241,46 +247,136 @@ function extractRecordTokens(record: unknown): ExtractedTokenUsage | undefined {
   return tokenUsageFromObject(usage ?? object, false);
 }
 
+// Codex can log the same request as a `token_usage_record` and a legacy `token_count`
+// a second or two apart with identical request buckets but offset thread totals.
+const nearbyResponseMatchMs = 10_000;
+// In long tasks the legacy event can trail its response by tens of seconds; beyond the nearby
+// window we only pair a strictly adjacent response whose thread-total offset another adjacent pair confirms.
+const delayedAdjacentMatchMs = 120_000;
+
 function filterDuplicateDirectUsages(usages: ExtractedTokenUsage[]): ExtractedTokenUsage[] {
-  const filtered: ExtractedTokenUsage[] = [];
-  let previous: TokenBuckets | undefined;
-  const responseIds = new Set<string>();
-  const responseRecords = new Set<ExtractedTokenUsage>();
-  const remainingMatches = new Map<string, number>();
-  // Both event formats can report the same request. Match one legacy delta per response
-  // using both its request buckets and the thread totals, regardless of rollout order.
+  const responses = new Set<ExtractedTokenUsage>();
+  const responseKeys = new Set<string>();
   for (const usage of usages) {
-    if (!usage.responseRecord || (usage.responseId && responseIds.has(usage.responseId))) continue;
-    if (usage.responseId) responseIds.add(usage.responseId);
-    responseRecords.add(usage);
-    if (!usage.threadSnapshot) continue;
-    const key = responseUsageKey(usage, usage.threadSnapshot);
-    remainingMatches.set(key, (remainingMatches.get(key) ?? 0) + 1);
+    if (!usage.responseRecord) continue;
+    // Rebroadcast response records repeat their ID or, without one, the same request and thread totals.
+    const key = usage.responseId ? `id:${usage.responseId}` : usage.threadSnapshot ? `usage:${responseUsageKey(usage, usage.threadSnapshot)}` : undefined;
+    if (key && responseKeys.has(key)) continue;
+    if (key) responseKeys.add(key);
+    responses.add(usage);
   }
 
+  // Each response absorbs at most one legacy delta: exact request+thread matches first, regardless of rollout order.
+  const unmatched = new Set(responses);
+  const byExactKey = groupBy([...responses].filter((usage) => usage.threadSnapshot), (usage) => responseUsageKey(usage, usage.threadSnapshot!));
+  const exactMatched = new Set<ExtractedTokenUsage>();
+  for (const usage of usages) {
+    if (usage.responseRecord || !usage.cumulativeSnapshot) continue;
+    const match = byExactKey.get(responseUsageKey(usage, usage.cumulativeSnapshot))?.find((response) => unmatched.has(response));
+    if (!match) continue;
+    unmatched.delete(match);
+    exactMatched.add(usage);
+  }
+  const byUsageKey = groupBy([...responses].filter((usage) => usage.timestamp), tokenUsageKey);
+  const adjacentPairs = adjacentResponsePairs(usages, responses);
+  const offsetCounts = new Map<number, number>();
+  for (const { offset } of adjacentPairs.values()) offsetCounts.set(offset, (offsetCounts.get(offset) ?? 0) + 1);
+  // Independent requests can have identical buckets. Use the surrounding
+  // response/delta pairs as local anchors, never a session-wide offset:
+  // either counter may reset or move independently during compaction.
+  const followingOffsets = new Map<ExtractedTokenUsage, number>();
+  let followingOffset: number | undefined;
+  for (let i = usages.length - 1; i >= 0; i--) {
+    const usage = usages[i]!;
+    if (followingOffset !== undefined) followingOffsets.set(usage, followingOffset);
+    followingOffset = adjacentPairs.get(usage)?.offset ?? followingOffset;
+  }
+
+  const filtered: ExtractedTokenUsage[] = [];
+  let previous: TokenBuckets | undefined;
+  let priorOffset: number | undefined;
   for (const usage of usages) {
     if (usage.responseRecord) {
-      if (responseRecords.has(usage)) filtered.push(usage);
+      if (responses.has(usage)) filtered.push(usage);
       continue;
     }
     const snapshot = usage.cumulativeSnapshot;
-    if (snapshot) {
-      const key = responseUsageKey(usage, snapshot);
-      const matches = remainingMatches.get(key) ?? 0;
-      if (matches > 0) {
-        remainingMatches.set(key, matches - 1);
-        previous = snapshot;
-        continue;
-      }
+    if (exactMatched.has(usage)) {
+      priorOffset = 0;
+      previous = snapshot;
+      continue;
     }
     if (snapshot && previous) {
       if (sameTokenUsage(snapshot, previous)) continue;
       if (!isMonotonicFrom(snapshot, previous) && looksLikeStaleRegression(snapshot, previous, usage)) continue;
     }
-    filtered.push(usage);
+    const adjacent = adjacentPairs.get(usage);
+    const reset = snapshot && previous && snapshot.totalTokens < previous.totalTokens;
+    if (reset) priorOffset = undefined;
+    const nextOffset = followingOffsets.get(usage);
+    const confirmedAdjacent = adjacent && unmatched.has(adjacent.response) && (offsetCounts.get(adjacent.offset) ?? 0) >= 2
+      && compatibleOffset(adjacent.offset, priorOffset, nextOffset) ? adjacent.response : undefined;
+    const match = confirmedAdjacent ?? nearestUnmatchedResponse(usage, byUsageKey.get(tokenUsageKey(usage)), unmatched, priorOffset, nextOffset);
+    if (match) {
+      unmatched.delete(match);
+      if (snapshot && match.threadSnapshot) priorOffset = match.threadSnapshot.totalTokens - snapshot.totalTokens;
+    } else {
+      filtered.push(usage);
+      // A legacy-only delta advanced just the legacy counter.
+      if (priorOffset !== undefined && previous && snapshot) priorOffset -= snapshot.totalTokens - previous.totalTokens;
+    }
     if (snapshot) previous = snapshot;
   }
   return filtered;
+}
+
+// Legacy deltas logged right after a response with identical request buckets, keyed by thread-total offset.
+function adjacentResponsePairs(usages: ExtractedTokenUsage[], responses: Set<ExtractedTokenUsage>): Map<ExtractedTokenUsage, { response: ExtractedTokenUsage; offset: number }> {
+  const pairs = new Map<ExtractedTokenUsage, { response: ExtractedTokenUsage; offset: number }>();
+  for (let index = 1; index < usages.length; index += 1) {
+    const legacy = usages[index]!;
+    const response = usages[index - 1]!;
+    if (legacy.responseRecord || !responses.has(response) || !legacy.cumulativeSnapshot || !response.threadSnapshot) continue;
+    if (!legacy.timestamp || !response.timestamp || tokenUsageKey(legacy) !== tokenUsageKey(response)) continue;
+    const delay = Date.parse(legacy.timestamp) - Date.parse(response.timestamp);
+    if (delay < 0 || delay > delayedAdjacentMatchMs) continue;
+    pairs.set(legacy, { response, offset: response.threadSnapshot.totalTokens - legacy.cumulativeSnapshot.totalTokens });
+  }
+  return pairs;
+}
+
+function compatibleOffset(offset: number, prior?: number, next?: number): boolean {
+  return prior === undefined || next === undefined || offset === prior || offset === next;
+}
+
+function nearestUnmatchedResponse(usage: ExtractedTokenUsage, candidates: ExtractedTokenUsage[] | undefined, unmatched: Set<ExtractedTokenUsage>, priorOffset?: number, nextOffset?: number): ExtractedTokenUsage | undefined {
+  if (!usage.timestamp || !candidates) return undefined;
+  const at = Date.parse(usage.timestamp);
+  let best: ExtractedTokenUsage | undefined;
+  let bestGap = Infinity;
+  for (const candidate of candidates) {
+    if (usage.cumulativeSnapshot && candidate.threadSnapshot) {
+      const offset = candidate.threadSnapshot.totalTokens - usage.cumulativeSnapshot.totalTokens;
+      if (!compatibleOffset(offset, priorOffset, nextOffset)) continue;
+    }
+    const gap = Math.abs(Date.parse(candidate.timestamp!) - at);
+    if (gap <= nearbyResponseMatchMs && gap < bestGap && unmatched.has(candidate)) {
+      best = candidate;
+      bestGap = gap;
+    }
+  }
+  return best;
+}
+
+function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return groups;
 }
 
 type TokenBuckets = Pick<ExtractedTokenUsage, "inputTokens" | "cachedInputTokens" | "cacheCreationInputTokens"

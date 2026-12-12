@@ -45,6 +45,7 @@ export type UsageGroup = SnapshotUsageGroup & {
   tokenRoiTokensPerEdit?: RepoUsageRollup["tokenRoiTokensPerEdit"];
   tokenRoiLabel?: RepoUsageRollup["tokenRoiLabel"];
   tokenRoiTitle?: RepoUsageRollup["tokenRoiTitle"];
+  days?: RepoUsageRollup["days"];
 };
 export type ApiData = Omit<DashboardResponse, "repos" | "days" | "hours" | "models" | "sourceApps"> & {
   repos: UsageGroup[];
@@ -66,7 +67,7 @@ export type RepoSortKey = "repo" | "cost" | "tokens" | "input" | "cached" | "out
 export type ModelSortKey = "model" | "cost" | "tokens" | "input" | "cached" | "output" | "reasoning" | "sessions" | "cache" | "repo" | "activity";
 export type SessionSortKey = "repo" | "app" | "session" | "model" | "started" | "cost" | "tokens" | "input" | "cached" | "output" | "reasoning" | "messages" | "prompts" | "commands" | "duration" | "files" | "failed" | "warnings";
 export type SessionColumnKey = "input" | "cached" | "output" | "reasoning" | "messages" | "prompts" | "commands" | "commandIssues" | "edits" | "parse" | "tokenMethod" | "confidence" | "checkpoints";
-export type ViewKey = "dashboard" | "sessions" | "sessionDetail" | "repos" | "repoDetail" | "models" | "commands" | "insights" | "rtk" | "settings";
+export type ViewKey = "dashboard" | "sessions" | "sessionDetail" | "repos" | "repoDetail" | "models" | "costLab" | "commands" | "insights" | "rtk" | "settings";
 export type SessionDetailTab = "overview" | "timeline" | "files" | "tokens" | "metadata";
 export type TimelineRoleFilter = "all" | "user" | "assistant";
 export type SettingsTab = "pricing" | "sources" | "doctor" | "tokens" | "privacy" | "advanced";

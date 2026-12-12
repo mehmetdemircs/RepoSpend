@@ -288,7 +288,8 @@ describe("pricing and grouping", () => {
       },
     );
 
-    expect(cost).toBe(8.16);
+    // Unsplit writes fall back to the 5-minute default TTL rate, not the 1-hour rate.
+    expect(cost).toBe(7.935);
   });
 
   it("prices Claude Opus 4.8 from its own bundled rate card", () => {
@@ -327,9 +328,9 @@ describe("pricing and grouping", () => {
       outputTokens: 300_000,
       reasoningTokens: 0,
     });
-    // Standard input: 1M * $10, 1h cache write: 0.1M * $20, cache read: 0.2M * $1, output: 0.3M * $50.
-    expect(calculateCostUsd(usageFor("claude-fable-5"), defaultPricing)).toBe(27.2);
-    expect(calculateCostUsd(usageFor("claude-mythos-5"), defaultPricing)).toBe(27.2);
+    // Standard input: 1M * $10, unsplit cache write at the 5m default: 0.1M * $12.50, cache read: 0.2M * $1, output: 0.3M * $50.
+    expect(calculateCostUsd(usageFor("claude-fable-5"), defaultPricing)).toBe(26.45);
+    expect(calculateCostUsd(usageFor("claude-mythos-5"), defaultPricing)).toBe(26.45);
   });
 
   it("prices Claude Sonnet 5 from its permanent bundled rate card", () => {
@@ -341,8 +342,8 @@ describe("pricing and grouping", () => {
       outputTokens: 300_000,
       reasoningTokens: 0,
     };
-    // Current permanent pricing: standard input 1M * $2, 1h cache write 0.1M * $4, cache read 0.2M * $0.20, output 0.3M * $10.
-    expect(calculateCostUsd(usage, defaultPricing)).toBe(5.44);
+    // Current permanent pricing: standard input 1M * $2, unsplit 5m cache write 0.1M * $2.50, cache read 0.2M * $0.20, output 0.3M * $10.
+    expect(calculateCostUsd(usage, defaultPricing)).toBe(5.29);
   });
 
   it("uses Claude Fable and Mythos family pricing for dated model ids", () => {
@@ -370,8 +371,9 @@ describe("pricing and grouping", () => {
       outputTokens: 300_000,
       reasoningTokens: 100_000,
     });
-    expect(calculateCostUsd(usageFor("gpt-5.6"), defaultPricing)).toBe(12.58);
-    expect(calculateCostUsd(usageFor("gpt-5.6-sol"), defaultPricing)).toBe(12.58);
+    // Standard Sol rates after the promotion ended November 30, 2026.
+    expect(calculateCostUsd(usageFor("gpt-5.6"), defaultPricing)).toBe(17.725);
+    expect(calculateCostUsd(usageFor("gpt-5.6-sol"), defaultPricing)).toBe(17.725);
     expect(calculateCostUsd(usageFor("gpt-5.6-terra"), defaultPricing)).toBe(7.09);
     expect(calculateCostUsd(usageFor("gpt-5.6-luna"), defaultPricing)).toBe(0.709);
   });
@@ -382,7 +384,7 @@ describe("pricing and grouping", () => {
     expect(calculateCostUsd(usageFor("claude-opus-4-9"), defaultPricing)).toBe(7.5);
     expect(calculateCostUsd(usageFor("claude-opus-5-6"), defaultPricing)).toBe(6);
     // Unknown future GPT 5.7 falls back to the newest same-tier GPT 5.6 rate card.
-    expect(calculateCostUsd(usageFor("gpt-5.7"), defaultPricing)).toBe(6);
+    expect(calculateCostUsd(usageFor("gpt-5.7"), defaultPricing)).toBe(8);
   });
 
   it("reports the inherited source model so the UI can label it", () => {

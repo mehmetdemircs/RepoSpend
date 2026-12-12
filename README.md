@@ -1,6 +1,6 @@
 # RepoSpend — local AI coding cost tracker
 
-RepoSpend is a local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool. It supports local Codex, Claude Code, and GitHub Copilot usage data, runs with `npx repospend`, and does not upload prompts, code, transcripts, or usage data.
+RepoSpend is a local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool. It supports local Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode usage data (Cursor is opt-in), runs with `npx repospend`, and does not upload prompts, code, transcripts, or usage data.
 
 [![npm version](https://img.shields.io/npm/v/repospend)](https://www.npmjs.com/package/repospend)
 [![npm downloads](https://img.shields.io/npm/dm/repospend)](https://www.npmjs.com/package/repospend)
@@ -21,15 +21,27 @@ Project links:
 
 ## Model pricing and usage guides
 
-The 0.1.8 update (October 27) adds explicit GPT-6.1 Terra rates, prices each
-Codex request with the model that was active for it, applies OpenAI long-context
-tiers per request when request sizes are recorded, and normalizes OpenAI
-30-minute and 12-hour cache writes. Claude and Copilot inference records are
-still priced per request; aggregate-only Haiku usage stays unpriced when request
-lengths are unavailable, and aggregate-only OpenAI usage is flagged rather than
-silently tiered. These are current API-equivalent estimates, not historical
-invoices. See [pricing methodology](docs/pricing.md) for rates, promotion dates,
-and custom overrides.
+RepoSpend 0.2.0 (December 12, 2026) adds automatic local imports for Gemini
+CLI, Antigravity, and OpenCode, and a **Cost lab** view: a what-if simulator that
+reprices your actual recorded requests on another rate card, cache insights,
+spend per task, estimated spend per commit, weekly change drivers, and optional
+historical pricing (current rates stay the default). Pricing coverage is labelled
+exact, inherited, override, partial, or unknown. The reviewed rates, with source
+links and review dates, are published in
+[docs/pricing-data.json](docs/pricing-data.json); a test keeps RepoSpend's bundled
+table identical to it, and a weekly CI job flags stale or drifting rates. These are API-equivalent estimates, not invoices. See
+[pricing methodology](docs/pricing.md) for rates, effective dates, and custom
+overrides.
+
+RepoSpend includes an exact **GPT-6.3 Astra** card (released December 11, 2026):
+$8 input, $0.40 cached input, $10 30-minute and $20 12-hour cache writes, and $40
+output per million tokens; a request above 272K input tokens is priced at
+$16/$0.80/$20/$40/$60 for the whole request
+([OpenAI pricing](https://developers.openai.com/api/docs/pricing.md)). GPT-5.6
+Sol's promotion ended November 30, and Gemini 4 Argon and Carbon moved to
+$4/$0.20/$20 on December 1
+([Google AI Studio pricing](https://aistudio.google.com/docs/pricing)). Claude
+rates are from [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing).
 
 RepoSpend includes exact **GPT-6.2 Astra and Sol** cards for Standard requests and applies long-context rates per request above 272K input tokens. The local dashboard and `repospend doctor` flag estimates that use an inherited card. Linked Git worktrees roll up to their repository and can be inspected in the repository’s Sessions tab.
 
@@ -38,8 +50,13 @@ $0.10 cached input, $2.50 cache writes, and $10 output per million tokens at
 Standard short-context rates. GPT-6 Sol keeps its separate $0.20 cache-read rate.
 Estimates describe local token usage, not your ChatGPT or Codex subscription bill.
 
+- [GPT-6.3 Astra pricing](https://repospend.com/guides/gpt-6-3-astra-pricing) — rates, the 272K long-context rule, caching, and a worked Codex estimate.
+- [GPT-6.3 Astra vs Claude Fable 5.2](https://repospend.com/guides/gpt-6-3-astra-vs-claude-fable-5-2) and [GPT-6.3 Astra vs GPT-6.2 Sol](https://repospend.com/guides/gpt-6-3-astra-vs-gpt-6-2-sol) — the same workloads priced side by side.
+- [Gemini 4 cache pricing](https://repospend.com/guides/gemini-4-cache-pricing) — reads, the paid cache writes starting January 12, 2027, and when caching pays off.
+- [RepoSpend vs ccusage vs Tokscale](https://repospend.com/guides/repospend-vs-ccusage-vs-tokscale) — what each tool counts and why totals differ.
+- [Reducing Claude Code and Codex usage](https://repospend.com/guides/reduce-claude-code-codex-usage) — practical steps, measured per repo.
 - [GPT-6.1 Sol pricing and Codex cost tracking](https://repospend.com/guides/gpt-6-1-sol-pricing) — caching, a worked estimate, and local repository usage.
-- [The AI coding price war: Claude 5.5 vs GPT-6.1 Sol](https://repospend.com/guides/ai-coding-price-war) — provider rates and cost per successful task.
+- [AI Coding Price Guide: GPT-6.3 Astra vs Claude](https://repospend.com/guides/ai-coding-price-war) — provider rates and cost per successful task.
 - [Pricing methodology and local overrides](docs/pricing.md)
 - [Token accounting: input, caching, output, and reasoning](docs/token-accounting.md)
 
@@ -53,7 +70,7 @@ RepoSpend opens a local dashboard, usually at
 Best for developers who want to:
 
 - see which repositories are driving AI coding usage
-- compare Codex, Claude Code, and GitHub Copilot usage locally
+- compare Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode usage locally
 - inspect expensive sessions without uploading prompts or code
 - understand token shape, cache reuse, model mix, and agent friction
 
@@ -121,11 +138,14 @@ prints the dashboard URL. By default it runs at
 | Codex | Most complete support | Tokens, models, sessions, repo grouping, command friction |
 | Claude Code | Initial support | Sessions, projects, models, timestamps, tokens when available |
 | GitHub Copilot | Initial support | Copilot CLI OTEL exports, Copilot CLI session state, and VS Code Copilot Chat transcripts; costs only when local data includes full token splits |
+| Gemini CLI | Automatic, new in 0.2.0 | Local chat JSON/JSONL files; tokens, cached input, thoughts, and models per reply |
+| Antigravity | Automatic, new in 0.2.0 | Antigravity CLI conversation databases; per-generation tokens and models, repo from workspace URIs |
+| OpenCode | Automatic, new in 0.2.0 | Local `opencode.db`; per-message tokens, cache reads/writes, and models, repo from the session directory |
 | Cursor | Experimental opt-in | Local JSONL and SQLite/vscdb discovery; tokens/cost only when local data includes them |
 | RTK | Token reduction workflow | Not an AI model or coding assistant; shown by default as workflow context for reducing token waste |
 
-RepoSpend started as a Codex-first release. Claude Code support is newer, and
-GitHub Copilot support is newest. Cursor is off by default because accurate
+RepoSpend started as a Codex-first release. Claude Code and GitHub Copilot
+followed, and Gemini CLI, Antigravity, and OpenCode are new in 0.2.0. Cursor is off by default because accurate
 Cursor token usage often requires account-backed usage data rather than local
 files alone.
 
@@ -133,7 +153,7 @@ files alone.
 
 - Node.js `22.12` or newer
 - macOS, Linux, or Windows
-- Local Codex, Claude Code, or GitHub Copilot data for usage analytics
+- Local Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, or OpenCode data for usage analytics
 - Optional RTK data if you want token-reduction workflow context
 - Cursor data only if you enable experimental Cursor import
 
@@ -148,6 +168,13 @@ RepoSpend helps you break down local AI coding usage by:
 - model, source/tool, and app/surface where detectable
 - input, cached input, output, and reasoning token shape
 - estimated API-equivalent cost
+- cache reuse and the estimated cost difference it makes
+- weekly change drivers: which models, repos, and sources moved spend
+- spend per task and estimated spend per commit, with unmatched spend kept visible
+- what-if pricing: your actual recorded requests repriced with another model
+
+The cost analysis lives in the **Cost lab** view (`/cost-lab`) and follows the
+same source, app, repo, model, and date filters as the rest of the dashboard.
 
 Nested paths are grouped by Git root so usage rolls up to the repository. When no Git root is available, RepoSpend uses the outermost project marker below a safe shared-folder boundary, such as `package.json`, and keeps the grouping visibly unverified.
 
@@ -197,7 +224,11 @@ on your machine.
 - No login or account required.
 - No telemetry.
 - No prompt or transcript uploads.
-- It does not modify Codex, Claude Code, GitHub Copilot, Cursor, or RTK files.
+- It does not modify Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity,
+  OpenCode, Cursor, or RTK files. SQLite sources are opened read-only, without
+  creating journal or WAL sidecar files.
+- Cost lab's per-commit estimate reads commit times and subjects with a
+  read-only local `git log`; it never fetches, pushes, or contacts a remote.
 - It does not claim to match your subscription bill exactly.
 - It does not read Codex Desktop server-side sessions that are not stored locally.
 
@@ -233,13 +264,16 @@ see [docs/token-accounting.md](docs/token-accounting.md).
 ## Data Sources
 
 RepoSpend only reads local files. It does not edit Codex, Claude Code, GitHub
-Copilot, Cursor, or RTK data.
+Copilot, Gemini CLI, Antigravity, OpenCode, Cursor, or RTK data.
 
 | Source | What RepoSpend reads | Notes |
 |---|---|---|
 | Codex | Local CLI state and session files | Most complete token, model, repo, session, and command-friction support |
 | Claude Code | Local project and session JSONL files | Tokens and models are shown when present in local transcripts |
 | GitHub Copilot | Local OTEL exports, session-state, and VS Code Copilot Chat files | Full cost requires local input/cache/output token splits |
+| Gemini CLI | `~/.gemini/tmp/*/chats/*.json` and `*.jsonl` | Repo from the recorded project root; replies without token fields stay unpriced |
+| Antigravity | `~/.gemini/antigravity-cli/conversations/*.db` and `conversation_summaries.db` | Generation and step token metadata only (no conversation text); repo from workspace URIs |
+| OpenCode | `~/.local/share/opencode/opencode.db` (or `$XDG_DATA_HOME/opencode`) | Assistant and compaction messages; legacy session/message tables are also read |
 | Cursor | Experimental local transcript/database discovery | Off by default; local files vary and often omit exact token/cost data |
 | RTK | Local workflow context | Not an AI token source; helps explain token-reduction practices |
 
@@ -263,8 +297,9 @@ does not upload prompts, code, transcripts, or usage data.
 
 ### Which tools does RepoSpend support?
 
-RepoSpend tracks local usage from Codex, Claude Code, and GitHub Copilot. Cursor
-import is experimental and opt-in. RTK can appear as workflow context for
+RepoSpend tracks local usage from Codex, Claude Code, GitHub Copilot, Gemini CLI,
+Antigravity, and OpenCode automatically. Cursor import is experimental and
+opt-in. RTK can appear as workflow context for
 token-reduction signals, but it is not an AI model or coding assistant. Support
 depth depends on what each tool stores locally; Codex is currently the most
 complete path.
@@ -282,7 +317,8 @@ RepoSpend starts a localhost dashboard, usually at
 
 ### How is RepoSpend different from ccusage?
 
-`ccusage` is excellent for Claude Code usage totals and terminal reporting.
+`ccusage` is a fast terminal reporter that covers many local sources, including
+Claude Code, Codex, Copilot CLI, Gemini CLI, Antigravity, and OpenCode.
 RepoSpend is a visual, repo-first dashboard across multiple AI coding tools. It
 focuses on repository grouping, session inspection, model mix, token shape,
 cache reuse, exports, and command/agent friction signals.
@@ -294,13 +330,20 @@ is [mehmetdemircs/RepoSpend](https://github.com/mehmetdemircs/RepoSpend).
 
 ## Compared With Other Usage Tools
 
-RepoSpend is complementary to command-line usage tools such as `ccusage` and
-generic Claude Code usage monitors.
+RepoSpend is complementary to command-line usage tools. As of December 12, 2026:
 
-Use `ccusage` when you want fast Claude Code totals, daily breakdowns, or a CLI
-view that is close to Claude Code's local usage files. Use RepoSpend when you
-want a local dashboard that compares AI coding usage across repos, sessions,
-models, and tools.
+- [`ccusage`](https://ccusage.com/guide/) prints daily, monthly, and session
+  reports in the terminal across Claude Code, Codex, Copilot CLI, Gemini CLI,
+  Antigravity, OpenCode, and other local sources.
+- [Tokscale](https://github.com/junhoyeo/tokscale) is a terminal tool covering a
+  broad list of coding agents, including OpenCode, Gemini CLI, and Antigravity.
+  Its optional `submit` command uploads usage to a public leaderboard.
+- RepoSpend is a local dashboard grouped by Git repository, with session detail,
+  agent friction, cache insights, what-if pricing, and weekly change drivers. It
+  never uploads usage and has no leaderboard or account.
+
+Use a terminal reporter for quick totals. Use RepoSpend when you want to see which
+repositories, sessions, and models drive the spend.
 
 When comparing totals, expect some intentional differences:
 
@@ -313,11 +356,8 @@ When comparing totals, expect some intentional differences:
 - RepoSpend separates Codex visible output from reasoning output so reasoning is
   priced once.
 
-Generic Claude Code monitors usually focus on one source. RepoSpend is designed
-as a repo-level AI coding cost tracker: it brings together local Codex, Claude
-Code, and GitHub Copilot data, includes experimental Cursor imports when enabled,
-and can show optional RTK workflow context for token-reduction signals. The
-dashboard then explains the token shape and sessions behind the estimated
+RepoSpend can also show optional RTK workflow context for token-reduction
+signals. The dashboard explains the token shape and sessions behind the estimated
 API-equivalent spend.
 
 ## Commands
@@ -345,9 +385,9 @@ repospend export --format csv
 Most commands also accept dashboard-style filters:
 
 ```bash
-repospend by-repo --source codex   # codex, claude, copilot, cursor, all
+repospend by-repo --source codex   # codex, claude, copilot, gemini-cli, antigravity, opencode, cursor, all
 repospend export --format csv --repo my-app --from 2026-05-01 --to 2026-05-29
-repospend doctor --model gpt-5-codex --sourceApp "VS Code"
+repospend doctor --model gpt-6.3-astra --sourceApp "VS Code"
 ```
 
 Use `REPOSPEND_NO_OPEN=1 repospend` if you want the URL printed without opening a
@@ -364,6 +404,19 @@ browser.
 - Cursor support is experimental and off by default: local transcript/session
   discovery is best-effort, and Cursor may omit token/cost details or change
   local schemas.
+- Gemini CLI sessions group by repository only when the CLI recorded a project
+  root; older hash-named project folders stay ungrouped.
+- Antigravity support reads the Antigravity CLI's local conversation databases.
+  Conversations without a workspace URI stay ungrouped.
+- New-source sessions without token fields stay visible with unknown cost.
+  OpenCode's free gateway models have no rate card, so their usage stays
+  unpriced.
+- Antigravity and Gemini CLI data seen so far records cache reads but no cache
+  writes, so no Gemini cache-write cost is estimated for them.
+- Spend per commit is an estimate. Spend that cannot be matched to a commit is
+  reported as unmatched rather than spread across commits.
+- Historical pricing only covers rate changes in the bundled dataset. It is a
+  local recalculation, not a reconstructed invoice.
 - Cost estimates do not represent subscription billing, credits, regional
   pricing, or account-specific terms.
 - Some older sessions may not include full token, command, or prompt details.

@@ -15,6 +15,20 @@ afterEach(() => {
 });
 
 describe("Copilot adapter", () => {
+  it("uses file mtime for session metadata only when a span has no recorded date", () => {
+    const copilotHome = makeTempDir();
+    fs.mkdirSync(path.join(copilotHome, "otel"));
+    const file = path.join(copilotHome, "otel", "undated.jsonl");
+    fs.writeFileSync(file, JSON.stringify({ type: "span", traceId: "t", spanId: "s", name: "chat gemini-4-argon", attributes: { "gen_ai.operation.name": "chat", "gen_ai.response.model": "gemini-4-argon", "gen_ai.usage.input_tokens": 10_000, "gen_ai.usage.output_tokens": 20 } }));
+    for (const date of ["2026-11-30", "2026-12-02"]) {
+      fs.utimesSync(file, new Date(date), new Date(date));
+      const session = scanCopilot({ copilotHome, codeUserRoots: [], pricing: defaultPricing }).sessions[0];
+      expect(session?.startedAt?.slice(0, 10)).toBe(date);
+      expect(session?.pricingRequests).toHaveLength(1);
+      expect(session?.pricingRequests?.[0]?.timestamp).toBeUndefined();
+    }
+  });
+
   it("reports an unpriced auxiliary event model in a mixed-model conversation", () => {
     const copilotHome = makeTempDir();
     fs.mkdirSync(path.join(copilotHome, "otel"));
@@ -66,6 +80,35 @@ describe("Copilot adapter", () => {
     expect(result.sessions[0]?.estimatedCostUsd).toBeUndefined();
     expect(result.sessions[0]?.warnings).toContain("unknown_pricing");
     expect(result.sessions[0]?.warnings).toContain("unknown_request_context");
+  });
+
+  it.each([
+    ["inclusive field name", { "gen_ai.usage.reasoning.output_tokens": 40 }, 60, 40],
+    ["legacy field without total stays additive", { "gen_ai.usage.reasoning_tokens": 40 }, 100, 40],
+    ["legacy field reconciled inclusive by total", { "gen_ai.usage.reasoning_tokens": 40, "gen_ai.usage.total_tokens": 1_100 }, 60, 40],
+    ["inclusive name reconciled additive by total", { "gen_ai.usage.reasoning.output_tokens": 40, "gen_ai.usage.total_tokens": 1_140 }, 100, 40],
+    ["reasoning larger than output cannot be inclusive", { "gen_ai.usage.reasoning.output_tokens": 400 }, 100, 400],
+  ])("normalizes Copilot reasoning: %s", (_label, reasoningAttrs, visibleOutput, reasoning) => {
+    const copilotHome = makeTempDir();
+    fs.mkdirSync(path.join(copilotHome, "otel"));
+    fs.writeFileSync(path.join(copilotHome, "otel", "r.jsonl"), JSON.stringify({ type: "span", traceId: "t", spanId: "s", name: "chat gpt-5-mini", attributes: { "gen_ai.operation.name": "chat", "gen_ai.conversation.id": "r", "gen_ai.response.model": "gpt-5-mini", "gen_ai.usage.input_tokens": 1_000, "gen_ai.usage.output_tokens": 100, ...reasoningAttrs } }));
+    const session = scanCopilot({ copilotHome, codeUserRoots: [], pricing: defaultPricing }).sessions[0];
+    expect(session?.outputTokens).toBe(visibleOutput);
+    expect(session?.reasoningTokens).toBe(reasoning);
+    expect(session?.totalTokens).toBe(1_000 + visibleOutput + reasoning);
+  });
+
+  it("splits mixed-model Copilot conversations into priced model slices", () => {
+    const copilotHome = makeTempDir();
+    fs.mkdirSync(path.join(copilotHome, "otel"));
+    const rows = ["gpt-5-mini", "claude-haiku-5.5", "gpt-5-mini"].map((model, index) => ({ type: "span", traceId: `trace-${index}`, spanId: `span-${index}`, name: `chat ${model}`, startTime: [1_775_934_260 + index, 0], endTime: [1_775_934_261 + index, 0], attributes: { "gen_ai.operation.name": "chat", "gen_ai.conversation.id": "mixed", "gen_ai.response.model": model, "gen_ai.usage.input_tokens": 1_000, "gen_ai.usage.output_tokens": 10 } }));
+    fs.writeFileSync(path.join(copilotHome, "otel", "mixed.jsonl"), rows.map((row) => JSON.stringify(row)).join("\n"));
+    const session = scanCopilot({ copilotHome, codeUserRoots: [], pricing: defaultPricing }).sessions[0]!;
+    expect(session.modelUsage?.map((slice) => [slice.model, slice.requestCount, slice.inputTokens])).toEqual([["gpt-5-mini", 2, 2_000], ["claude-haiku-5-5", 1, 1_000]]);
+    expect(session.pricingRequests).toHaveLength(3);
+    expect(session.pricingRequests?.every((request) => request.sourceClient === "copilot" && request.timestamp)).toBe(true);
+    const sliceCost = session.modelUsage!.reduce((sum, slice) => sum + (slice.estimatedCostUsd ?? Number.NaN), 0);
+    expect(sliceCost).toBeCloseTo(session.estimatedCostUsd!, 6);
   });
 
   it("handles a missing Copilot directory gracefully", () => {
@@ -123,10 +166,12 @@ describe("Copilot adapter", () => {
     expect(result.sessions[0]?.inputTokens).toBe(19_452);
     expect(result.sessions[0]?.cachedInputTokens).toBe(123);
     expect(result.sessions[0]?.cacheCreationInputTokens).toBe(25);
-    expect(result.sessions[0]?.outputTokens).toBe(281);
+    // gen_ai.usage.reasoning.output_tokens is included in output_tokens (OTel GenAI semantics).
+    expect(result.sessions[0]?.outputTokens).toBe(153);
     expect(result.sessions[0]?.reasoningTokens).toBe(128);
-    expect(result.sessions[0]?.totalTokens).toBe(19_861);
-    expect(result.sessions[0]?.estimatedCostUsd).toBe(0.064178);
+    expect(result.sessions[0]?.totalTokens).toBe(19_733);
+    expect(result.sessions[0]?.estimatedCostUsd).toBe(0.062258);
+    expect(result.sessions[0]?.pricingRequests).toEqual([expect.objectContaining({ model: "claude-sonnet-4-5", inputTokens: 19_452, outputTokens: 153, reasoningTokens: 128, requestInputTokens: 19_452, sourceClient: "copilot", timestamp: expect.any(String) })]);
     expect(result.sessions[0]?.durationMs).toBe(4834);
   });
 

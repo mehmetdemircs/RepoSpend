@@ -337,7 +337,9 @@ export function repoModelBreakdown(sessions: Session[], repo: RepoRow): RepoMode
     .sort((a, b) => nullableNumber(b.estimatedCostUsd) - nullableNumber(a.estimatedCostUsd) || b.totalTokens - a.totalTokens);
 }
 
-export function repoDailyBreakdown(sessions: Session[]): Array<{ id: string; label: string; estimatedCostUsd: number; totalTokens: number }> {
+export function repoDailyBreakdown(sessions: Session[], days?: UsageGroup[]): Array<{ id: string; label: string; estimatedCostUsd: number; totalTokens: number }> {
+  // Server-provided days are split by request time; the session-start fallback is for responses without them.
+  if (days) return days.map((day) => ({ id: day.id, label: day.label, estimatedCostUsd: day.estimatedCostUsd ?? 0, totalTokens: day.totalTokens })).sort((a, b) => a.id.localeCompare(b.id));
   const rows = new Map<string, { id: string; label: string; estimatedCostUsd: number; totalTokens: number }>();
   for (const session of sessions) {
     const id = (session.startedAt ?? session.endedAt ?? "Unknown").slice(0, 10);
@@ -601,7 +603,7 @@ export function compactModelLabel(model: string): string {
   return model.length > 28 ? `${model.slice(0, 25)}...` : model;
 }
 
-export function sourceImportedSessions(data: ApiData, sourceId: "codex" | "claude" | "cursor" | "copilot"): number {
+export function sourceImportedSessions(data: ApiData, sourceId: Session["sourceClient"]): number {
   return data.sourceStats
     .filter((source) => source.sourceId === sourceId)
     .reduce((sum, source) => sum + (source.sessionsImported ?? 0), 0);
@@ -625,6 +627,9 @@ export function sourceEmptyFix(source: ApiData["sourceStats"][number]): string {
     if (source.sourceId === "cursor") return "Open Cursor chat or agent sessions locally, then rescan.";
     if (source.sourceId === "copilot") return "Enable Copilot OTEL export or use Copilot Chat in VS Code, then rescan.";
     if (source.sourceId === "claude") return "Run Claude Code in a repo with local history enabled, then rescan.";
+    if (source.sourceId === "antigravity") return "Open an Antigravity agent conversation in a workspace, then rescan.";
+    if (source.sourceId === "gemini-cli") return "Run Gemini CLI in a repo so local session files are written, then rescan.";
+    if (source.sourceId === "opencode") return "Run OpenCode in a repo so local session storage is written, then rescan.";
     return "Run Codex in a repo so local session files can be imported.";
   }
   if ((source.parseFailureCount ?? 0) > 0) return "Some files were skipped; check Settings for parse warnings.";

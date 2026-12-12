@@ -4,6 +4,32 @@ RepoSpend estimates API-equivalent cost from a local pricing table. The bundled 
 
 The bundled table is seeded from public OpenAI, Anthropic, Google, and GitHub Copilot model references and is expressed as USD per 1M tokens. Pricing changes over time, so treat RepoSpend costs as API-equivalent estimates rather than invoice-grade accounting.
 
+### December 12, 2026 snapshot (0.2.0)
+
+Rates were rechecked against provider documentation on December 12, 2026. The default table is this reviewed snapshot ("current"); it never switches prices from the machine clock.
+
+| Change | Rates (USD per 1M: input / cache read / 30m or 5m write / 12h write / output) |
+| --- | --- |
+| New `gpt-6.3-astra` (released December 11, default in Codex CLI 0.177.3) | $8 / $0.40 / $10 / $20 / $40; above 272K input per request $16 / $0.80 / $20 / $40 / $60. Limits: 922K input, 128K output, 1.05M shared window |
+| GPT-5.6 Sol and `gpt-5.6` after the promotion ended November 30 | $5 / $0.50 / $6.25 / $12.50 / $30; above 272K $10 / $1 / $12.50 / $25 / $45 |
+| GitHub Copilot GPT-5.6 Sol (`gpt-5.6-sol-copilot`, Copilot requests only) | $4 / $0.40 / $5 (no TTL split) / – / $20; above 272K $8 / $0.80 / $10 / – / $30 |
+| GitHub Copilot GPT-5.6 Luna | Direct rates, but the long-context card applies above 200K input on Copilot (272K on the direct API) |
+| GitHub Copilot Grok 4.5, 4.6, 4.7 | $2 / $0.50 / – / – / $6; above 200K `grok-4.x-long-context` $4 / $1 / – / – / $12 |
+| Gemini 4 Argon and Carbon from December 1 | $4 / $0.20 / – / – / $20 (introductory $2 / $0.10 / $10 through November 30) |
+
+**Copilot cards are selected by source.** Requests recorded by the GitHub Copilot adapter use Copilot's published card where it differs (`gpt-5.6-sol-copilot`, the 200K Luna threshold). Direct API rows for the same model are not changed, so Codex usage of GPT-5.6 Sol is priced at OpenAI's direct rates.
+
+**Optional historical pricing.** The dashboard can recalculate locally with the rates in effect on each request's date. Bundled rows switch by date; rows you edited or added in Settings stay as you saved them. Requests without a recorded time use current rates and are flagged. Dated history covers the GPT-5.6 Sol promotion (through November 30, 2026), Gemini 4 Argon and Carbon introductory rates (through November 30, 2026), and these published future changes:
+
+- From January 12, 2027, direct Gemini API cache writes for Gemini 4 models become paid at 1.25× input with a 5-minute default minimum lifetime; reads stay at 5% of input. GitHub Copilot has not announced a matching fee, so Copilot requests are not charged it. Sources: [Gemini API pricing](https://aistudio.google.com/docs/pricing), [Gemini 4 caching pricing changes](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes).
+- From May 17, 2027, GitHub Copilot MAI Code 2 and MAI Code 2 Flash prices double.
+
+GitHub Copilot Gemini 3.6, 3.7 and 3.8 Flash promotional rates run through December 31, 2026; the follow-up rates were not published, so RepoSpend keeps the promotional card and the freshness check asks for a recheck on January 1, 2027.
+
+**Coverage.** Each priced request is labeled `exact` (bundled card for that model), `inherited` (nearest older version or family card), `override` (a row you edited or added), `partial` (priced with an assumption such as short-context rates for an unknown request size) or `unknown` (no usable rate).
+
+**Reviewed dataset and checks.** [`pricing-data.json`](pricing-data.json) is the reviewed public copy of the rates shared with the RepoSpend website calculator: source URLs, review date, effective periods, cache-write lifetimes, long-context thresholds and golden workloads with expected totals. Tests in both projects price the same workloads and must match. `node scripts/check-pricing-data.mjs` validates the file in CI; a weekly workflow adds `--freshness --drift` to flag a stale review, a dated change that has taken effect, a due promotion recheck, or a provider pricing page (OpenAI, Claude, Gemini API) listing a coding model without a bundled card. Verified non-coding specialist editions (OpenAI Cyber, Rosalind, Legal and Healthcare configurations; Gemini Live, translation, speech and image models) are excluded by name in the script. A page that cannot be read, or that lists no current model ids, fails the check instead of reporting no drift.
+
 The October 27, 2026 update adds the GPT-6.1 Terra card and OpenAI's 30-minute and 12-hour cache-write rates, and checks Claude Haiku 5.5, Sonnet 5.5, Fable 5.1, Mythos 5.1, and Gemini 4 Argon against provider documentation. The GPT-6.1 Sol card was checked on September 29; the other bundled defaults retain the September 28 snapshot. Defaults use published Standard API prices. Sonnet 5.5 cache reads fell from $0.20 to $0.10 per 1M tokens on October 7; its $2 input, $10 output, $2.50 5-minute writes, and $4 1-hour writes are unchanged. Sonnet 5 retains its $0.20 cache-read rate.
 
 ### November 21, 2026 snapshot
@@ -17,7 +43,7 @@ OpenAI GPT-6.2 Astra and Sol have separate Standard cards. Values are USD per mi
 
 Claude Fable 5.2 and the restricted-availability Mythos 5.2 use $8 input, $0.20 cache reads, $10 5-minute writes, $16 1-hour writes and $40 output. Transcript-recorded Fast uses twice those rates. OpenAI Fast and Ultrafast modifiers are outside the bundled Standard estimate.
 
-Copilot coverage also includes Gemini 4 Carbon, Neon and Hydrogen, and MAI Code 2 and 2 Flash. Carbon and Argon introductory rates end November 30. From December 1, the published replacement card is $4 input, $0.20 cached input and $20 output per million. This bundled snapshot keeps the November rates until an intentional table refresh or local override.
+Copilot coverage also includes Gemini 4 Carbon, Neon and Hydrogen, and MAI Code 2 and 2 Flash. Carbon and Argon introductory rates ended November 30; the December 12 snapshot uses the $4 input, $0.20 cached input and $20 output card.
 
 Sources are [OpenAI pricing](https://developers.openai.com/api/docs/pricing), [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), and [GitHub Copilot pricing](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing).
 
@@ -34,15 +60,15 @@ Prompt length includes uncached input, cache reads, and cache writes. The higher
 
 Settings exposes `claude-haiku-5-5` for the lower tier and `claude-haiku-5-5-long-context` for the higher tier. The latter is a RepoSpend rate card, not a provider model ID; both can be edited separately. The higher-tier card appears with used Haiku models. Editing an inherited Haiku snapshot updates the shared base card and retains automatic tier selection. Use Add model to intentionally create an exact custom snapshot with flat rates; such overrides remain authoritative. Haiku usage without a known request length (including aggregate-only Copilot, Codex, or experimental Cursor totals) stays unpriced unless an explicit custom flat snapshot card or recorded Cursor cost is available. Pricing triage distinguishes missing request lengths from missing rates and exposes any unpriced auxiliary request models. Unknown fast-mode cards remain unpriced.
 
-These are current API-equivalent rates applied to the selected usage window, not historical date-effective billing. The Sonnet reduction does not claim that pre-October 7 API requests were billed at the new price. Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing), [October 7 announcement](https://www.anthropic.com/claude-haiku-5-5).
+By default these are current API-equivalent rates applied to the selected usage window. Optional historical pricing only switches rows with a published dated change; the Sonnet reduction has no bundled start date, so it does not claim that pre-October 7 API requests were billed at the new price. Sources: [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing), [October 7 announcement](https://www.anthropic.com/claude-haiku-5-5).
 
-### Gemini 4 Argon introductory rates
+### Gemini 4 Argon and Carbon
 
-`gemini-4-argon`, including Copilot-prefixed/suffixed aliases, uses $2 input, $0.10 cached input, and $10 output (including thinking) per 1M tokens through November 30, 2026. Google lists $4 input, $0.20 cached input, and $20 output from December 1. Argon has no explicit cache-write charge. Bundled rates are a verified snapshot: the application does not silently switch prices based on the machine clock. Refresh the table at the promotion boundary or save intentional overrides. Source: [Google's model and pricing guide](https://ai.google.dev/gemini-api/docs/latest-model?hl=en).
+`gemini-4-argon` and `gemini-4-carbon`, including Copilot-prefixed/suffixed aliases, use $4 input, $0.20 cached input, and $20 output (including thinking) per 1M tokens from December 1, 2026. The introductory $2 / $0.10 / $10 rates through November 30 are kept for optional historical pricing. There is no cache-write charge in the current snapshot; direct API writes become paid from January 12, 2027 (see above). Bundled rates are a verified snapshot: the application does not silently switch prices based on the machine clock. Sources: [Gemini API pricing](https://aistudio.google.com/docs/pricing), [Gemini API caching](https://aistudio.google.com/docs/caching).
 
 GPT-6 Astra, Sol, and Luna use OpenAI's Standard short-context rates. Their long-context requests above 272,000 input tokens use different rates, applied per request when local records carry request sizes (Codex per-turn and Copilot per-request usage); aggregate-only usage stays at short-context rates and is flagged with an `assumed_short_context_rates` warning instead of guessing a tier. Fast, batch, and regional processing can also differ from these defaults. RepoSpend keeps the result labeled as an API-equivalent estimate.
 
-The GPT-5.x Standard cards carry the same per-request 272K threshold: GPT-5.6 Sol ($8 input / $0.80 cache read / $10 30m and $20 12h writes / $30 output), GPT-5.6 Terra ($4 / $0.40 / $5 and $10 / $18), GPT-5.6 Luna ($0.40 / $0.04 / $0.50 and $1 / $1.80), GPT-5.5 ($10 / $1 / $45), GPT-5.5 Pro ($60 / $270, no published cache rates), GPT-5.4 ($5 / $0.50 / $22.50), and GPT-5.4 Pro ($60 / $270, no published cache rates) each expose an editable `-long-context` card. GPT-5.4 mini and nano have no published long-context tier and stay flat at every request size. The same semantics apply as GPT-6/6.1: a request over 272,000 input tokens reprices at 2x input/cache rates and 1.5x output rates, an intentional custom flat base card stays flat unless the long-context card is also edited, and unknown request lengths use short-context rates with an assumption warning.
+The GPT-5.x Standard cards carry the same per-request 272K threshold: GPT-5.6 Sol ($10 input / $1 cache read / $12.50 30m and $25 12h writes / $45 output), GPT-5.6 Terra ($4 / $0.40 / $5 and $10 / $18), GPT-5.6 Luna ($0.40 / $0.04 / $0.50 and $1 / $1.80), GPT-5.5 ($10 / $1 / $45), GPT-5.5 Pro ($60 / $270, no published cache rates), GPT-5.4 ($5 / $0.50 / $22.50), and GPT-5.4 Pro ($60 / $270, no published cache rates) each expose an editable `-long-context` card. GPT-5.4 mini and nano have no published long-context tier and stay flat at every request size. The same semantics apply as GPT-6/6.1: a request over 272,000 input tokens reprices at 2x input/cache rates and 1.5x output rates, an intentional custom flat base card stays flat unless the long-context card is also edited, and unknown request lengths use short-context rates with an assumption warning.
 
 ### GPT-6.1 Sol (September 29, 2026)
 
@@ -58,9 +84,9 @@ Claude Fable 5.1 and Mythos 5.1 retain their predecessor's base rates but have l
 
 OpenAI reduced GPT-5.6 pricing effective July 30, 2026. RepoSpend uses $2 input and $12 output per 1M tokens for Terra, and $0.20 input and $1.20 output for Luna. Cached input remains 90% below the uncached input rate, and cache writes are billed at 1.25x the uncached input rate, so Luna's bundled cache-write rate is $0.25 per 1M tokens.
 
-GPT-5.6 Sol and its `gpt-5.6` alias use promotional $4 input, $0.40 cached input, $5 cache writes, and $20 output/reasoning per 1M tokens, available through November 30, 2026. Recheck the provider’s rates on December 1. Older full bundled pricing files receive this correction; intentionally saved sparse overrides remain unchanged.
+GPT-5.6 Sol and its `gpt-5.6` alias use $5 input, $0.50 cached input, $6.25 30-minute and $12.50 12-hour cache writes, and $30 output/reasoning per 1M tokens since the promotion ended on November 30, 2026. The promotional $4 / $0.40 / $5 / $20 card is used for optional historical pricing of requests through November 30, and GitHub Copilot requests keep Copilot's own $4 / $20 card. Intentionally saved sparse overrides remain unchanged.
 
-Gemini 3.6, 3.7, and 3.8 Flash use GitHub Copilot promotional rates through December 31, 2026. MAI-Code-1.1-Flash, Grok 4.5–4.7, and Kimi K3 have explicit Copilot reference cards. Grok rates use the up-to-200K input tier; longer requests cost more.
+Gemini 3.6, 3.7, and 3.8 Flash use GitHub Copilot promotional rates through December 31, 2026. MAI-Code-1.1-Flash, Grok 4.5–4.7, and Kimi K3 have explicit Copilot reference cards. Grok requests above 200K input tokens reprice the whole request on the editable `grok-4.x-long-context` cards.
 
 Claude transcript `usage.speed: "fast"` selects a fast-mode card per model and speed bucket, preserving accurate estimates for mixed-speed sessions. Opus 5.5 uses $8 input / $40 output, and Opus 5 uses $10 / $50; caching multipliers apply. Unknown fast cards remain unpriced with a visible warning. [Anthropic's current pricing documentation](https://platform.claude.com/docs/en/about-claude/pricing) states that Opus 4.6 ignores fast speed and uses Standard pricing. Regional and account modifiers are not applied.
 
@@ -73,8 +99,9 @@ Claude Code usage reports expose it. Tokens recorded under
 `cache_creation.ephemeral_5m_input_tokens` use the 5-minute cache-write rate, and
 tokens recorded under `cache_creation.ephemeral_1h_input_tokens` use the 1-hour
 cache-write rate. If a source only exposes the older aggregate
-`cache_creation_input_tokens` field, RepoSpend falls back to the model's generic
-cache-write rate.
+`cache_creation_input_tokens` field, RepoSpend prices those writes at the
+5-minute rate, Claude's default lifetime, and the session is flagged because
+the split is unknown. Earlier versions used the 1-hour rate for unsplit writes.
 
 For OpenAI models, RepoSpend uses the TTL split recorded in
 `usage.cache_write_tokens_details` (or the nested

@@ -166,3 +166,51 @@ function usage(overrides: Partial<NormalizedUsage>): NormalizedUsage {
     ...overrides,
   } as NormalizedUsage;
 }
+
+describe("filterUsage Claude fast mode", () => {
+  const request = (timestamp: string, model: string) => ({
+    model, timestamp, sourceClient: "claude" as const, inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 100_000, reasoningTokens: 0, requestInputTokens: 1_000_000,
+  });
+  const fastOnly = usage({
+    id: "fast", model: "claude-opus-5-5", estimatedCostUsd: 24, inputTokens: 2_000_000, outputTokens: 200_000, totalTokens: 2_200_000,
+    pricingRequests: [request("2026-12-10T10:00:00.000Z", "claude-opus-5-5-fast-mode"), request("2026-12-11T10:00:00.000Z", "claude-opus-5-5-fast-mode")],
+  });
+
+  it("keeps fast-mode requests and their price when filtering by the base model", () => {
+    const [filtered] = filterUsage([fastOnly], { model: "claude-opus-5-5" });
+
+    expect(filtered?.pricingRequests).toHaveLength(2);
+    expect(filtered?.estimatedCostUsd).toBe(24);
+    expect(filtered?.totalTokens).toBe(2_200_000);
+  });
+
+  it("finds fast-only sessions by effective pricing ID even without model slices", () => {
+    const result = filterUsage([fastOnly], { model: "claude-opus-5-5-fast-mode" });
+    expect(result).toHaveLength(1);
+    expect(result[0]?.pricingRequests).toHaveLength(2);
+    expect(result[0]?.estimatedCostUsd).toBe(24);
+  });
+
+  it("keeps a partially dated fast-only slice under its session model and fast price", () => {
+    const [sliced] = filterUsage([fastOnly], { from: "2026-12-11", to: "2026-12-11", model: "claude-opus-5-5" });
+
+    expect(sliced?.model).toBe("claude-opus-5-5");
+    expect(sliced?.pricingRequests?.map((entry) => entry.model)).toEqual(["claude-opus-5-5-fast-mode"]);
+    expect(sliced?.estimatedCostUsd).toBeCloseTo(12);
+    expect(sliced?.totalTokens).toBe(1_100_000);
+  });
+
+  it("keeps fast slices of mixed sessions under the base model filter and isolates them under the fast id", () => {
+    const mixed = usage({
+      id: "mixed-fast", model: "claude-opus-5-5", estimatedCostUsd: 18, inputTokens: 2_000_000, outputTokens: 200_000, totalTokens: 2_200_000,
+      modelUsage: [
+        { model: "claude-opus-5-5", requestCount: 1, inputTokens: 1_000_000, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 100_000, reasoningTokens: 0, totalTokens: 1_100_000, estimatedCostUsd: 6 },
+        { model: "claude-opus-5-5-fast-mode", requestCount: 1, inputTokens: 1_000_000, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 100_000, reasoningTokens: 0, totalTokens: 1_100_000, estimatedCostUsd: 12 },
+      ],
+      pricingRequests: [request("2026-12-10T10:00:00.000Z", "claude-opus-5-5"), request("2026-12-11T10:00:00.000Z", "claude-opus-5-5-fast-mode")],
+    });
+
+    expect(filterUsage([mixed], { model: "claude-opus-5-5" })[0]).toMatchObject({ estimatedCostUsd: 18, totalTokens: 2_200_000 });
+    expect(filterUsage([mixed], { model: "claude-opus-5-5-fast-mode" })[0]).toMatchObject({ estimatedCostUsd: 12, totalTokens: 1_100_000, model: "claude-opus-5-5" });
+  });
+});

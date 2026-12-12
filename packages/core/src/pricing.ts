@@ -1,11 +1,44 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isUsableModelPricing, normalizePricingModelId, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingResolution, type RepoSpendConfig } from "@repospend/types";
+import { isUsableModelPricing, normalizePricingModelId, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type RepoSpendConfig, type SourceClient } from "@repospend/types";
 
 export type { ModelPricing } from "@repospend/types";
 
 export type PricingTable = Record<string, ModelPricing>;
+
+interface PricingPeriod {
+  model: string;
+  /** Inclusive UTC dates (YYYY-MM-DD). An open end means "earliest known" or "until further notice". */
+  from?: string;
+  to?: string;
+  pricing: ModelPricing;
+  /** Direct provider API only; GitHub Copilot did not publish this change. */
+  apiOnly?: true;
+}
+
+const gpt56SolPromotion = (note: string): ModelPricing => ({ inputPerMillion: 4, cachedInputPerMillion: 0.4, cacheCreationInputPerMillion: 5, cacheCreationInput30mPerMillion: 5, cacheCreationInput12hPerMillion: 10, outputPerMillion: 20, reasoningOutputPerMillion: 20, note });
+const gemini4PaidWrites = (input: number, cached: number, output: number): ModelPricing => ({ inputPerMillion: input, cachedInputPerMillion: cached, cacheCreationInput5mPerMillion: input * 1.25, cacheCreationInputPerMillion: input * 1.25, outputPerMillion: output, reasoningOutputPerMillion: output, note: "Direct Gemini API from January 12, 2027: paid cache writes at 1.25x input with a 5-minute default minimum lifetime; reads stay at 5% of input." });
+
+/**
+ * Bundled rates that differ from `defaultPricing` on other dates. Only published, dated changes belong here;
+ * `docs/pricing-data.json` is the reviewed public copy and pricing.test.ts keeps the two in sync.
+ */
+const PRICING_HISTORY: PricingPeriod[] = [
+  { model: "gpt-5.6", to: "2026-11-30", pricing: gpt56SolPromotion("GPT-5.6 Sol promotional Standard rates through November 30, 2026.") },
+  { model: "gpt-5.6-sol", to: "2026-11-30", pricing: gpt56SolPromotion("GPT-5.6 Sol promotional Standard rates through November 30, 2026.") },
+  { model: "gpt-5.6-sol-long-context", to: "2026-11-30", pricing: { inputPerMillion: 8, cachedInputPerMillion: 0.8, cacheCreationInputPerMillion: 10, cacheCreationInput30mPerMillion: 10, cacheCreationInput12hPerMillion: 20, outputPerMillion: 30, reasoningOutputPerMillion: 30, note: "GPT-5.6 Sol promotional long-context rates through November 30, 2026." } },
+  { model: "gemini-4-argon", to: "2026-11-30", pricing: { inputPerMillion: 2, cachedInputPerMillion: 0.1, outputPerMillion: 10, reasoningOutputPerMillion: 10, note: "Gemini 4 Argon introductory rates through November 30, 2026." } },
+  { model: "gemini-4-carbon", to: "2026-11-30", pricing: { inputPerMillion: 2, cachedInputPerMillion: 0.1, outputPerMillion: 10, reasoningOutputPerMillion: 10, note: "Gemini 4 Carbon introductory rates through November 30, 2026." } },
+  { model: "gemini-4-argon", from: "2027-01-12", apiOnly: true, pricing: gemini4PaidWrites(4, 0.2, 20) },
+  { model: "gemini-4-carbon", from: "2027-01-12", apiOnly: true, pricing: gemini4PaidWrites(4, 0.2, 20) },
+  { model: "gemini-4-neon", from: "2027-01-12", apiOnly: true, pricing: gemini4PaidWrites(3, 0.15, 15) },
+  { model: "gemini-4-hydrogen", from: "2027-01-12", apiOnly: true, pricing: gemini4PaidWrites(1.5, 0.075, 7.5) },
+  { model: "mai-code-2", from: "2027-05-17", pricing: { inputPerMillion: 1, cachedInputPerMillion: 0.05, outputPerMillion: 5, reasoningOutputPerMillion: 5, note: "GitHub Copilot rate from May 17, 2027, double the introductory rate." } },
+  { model: "mai-code-2-flash", from: "2027-05-17", pricing: { inputPerMillion: 0.1, cachedInputPerMillion: 0.01, outputPerMillion: 0.5, reasoningOutputPerMillion: 0.5, note: "GitHub Copilot rate from May 17, 2027, double the introductory rate." } },
+];
+
+const PRICING_REVIEWED_AT = "2026-12-12";
 
 export const pricingInfo = {
   sourceName: "Bundled API-equivalent model pricing",
@@ -13,6 +46,8 @@ export const pricingInfo = {
   sourceUrls: [
     { label: "OpenAI pricing reference", url: "https://developers.openai.com/api/docs/pricing" },
     { label: "OpenAI GPT-6 model reference", url: "https://developers.openai.com/api/docs/models" },
+    { label: "OpenAI GPT-6.3 Astra reference", url: "https://developers.openai.com/api/docs/models/gpt-6.3-astra" },
+    { label: "OpenAI GPT-5.6 Sol reference", url: "https://developers.openai.com/api/docs/models/gpt-5.6-sol" },
     { label: "OpenAI GPT-6.1 Sol reference", url: "https://developers.openai.com/api/docs/models/gpt-6.1-sol" },
     { label: "OpenAI GPT-6.1 Terra reference", url: "https://developers.openai.com/api/docs/models/gpt-6.1-terra" },
     { label: "OpenAI prompt caching guide", url: "https://developers.openai.com/api/docs/guides/prompt-caching" },
@@ -20,15 +55,26 @@ export const pricingInfo = {
     { label: "OpenAI GPT-5.6 price update", url: "https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/" },
     { label: "Claude pricing reference", url: "https://platform.claude.com/docs/en/about-claude/pricing" },
     { label: "Claude Haiku 5.5 and Sonnet cache update", url: "https://www.anthropic.com/claude-haiku-5-5" },
-    { label: "Gemini 4 Argon pricing", url: "https://ai.google.dev/gemini-api/docs/latest-model?hl=en" },
+    { label: "Gemini API pricing", url: "https://aistudio.google.com/docs/pricing" },
+    { label: "Gemini 4 caching pricing changes", url: "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes" },
     { label: "GitHub Copilot model pricing reference", url: "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing" },
   ],
   unit: "USD per 1M tokens",
-  updatedAt: "2026-11-21",
-  note: "RepoSpend estimates API-equivalent cost from local token counts and public Standard pricing. Requests over each model's long-context threshold reprice per request when request sizes are recorded; aggregate-only usage assumes short-context rates and is flagged. Claude transcript fast-mode speeds use explicit published cards. Other processing modes, regional, and account-specific pricing can differ. This is not your actual bill.",
+  updatedAt: PRICING_REVIEWED_AT,
+  note: "RepoSpend estimates API-equivalent cost from local token counts and public Standard pricing reviewed on the date above. Current rates are the default; historical pricing is an optional local recalculation using the rates in effect on each request's date. Requests over each model's long-context threshold reprice per request when request sizes are recorded; aggregate-only usage assumes short-context rates and is flagged. GitHub Copilot requests use Copilot's published cards where they differ. Claude transcript fast-mode speeds use explicit published cards. Other processing modes, regional, and account-specific pricing can differ. This is not your actual bill.",
+  /** Published promotions whose end or follow-up rates must be rechecked on or after `on`. */
+  rechecks: [
+    { id: "copilot-gemini-flash-promotion", on: "2027-01-01", note: "GitHub Copilot Gemini 3.6, 3.7 and 3.8 Flash promotional rates run through December 31, 2026. Follow-up rates were not published when reviewed." },
+  ] as Array<{ id: string; on: string; note: string }>,
+  /** Published changes after the review date. Historical pricing applies them by request date; the default never switches by itself. */
+  scheduledChanges: PRICING_HISTORY
+    .filter((period) => period.from && period.from > PRICING_REVIEWED_AT)
+    .map((period) => ({ model: period.model, from: period.from!, apiOnly: period.apiOnly === true, note: period.pricing.note ?? "" })),
 };
 
 export const defaultPricing: PricingTable = {
+  "gpt-6.3-astra": { inputPerMillion: 8, cachedInputPerMillion: 0.4, cacheCreationInputPerMillion: 10, cacheCreationInput30mPerMillion: 10, cacheCreationInput12hPerMillion: 20, outputPerMillion: 40, reasoningOutputPerMillion: 40, note: "Released December 11, 2026 at the same Standard rates as GPT-6.2 Astra. Limits: 922K input and 128K output tokens within a 1.05M window." },
+  "gpt-6.3-astra-long-context": { inputPerMillion: 16, cachedInputPerMillion: 0.8, cacheCreationInputPerMillion: 20, cacheCreationInput30mPerMillion: 20, cacheCreationInput12hPerMillion: 40, outputPerMillion: 60, reasoningOutputPerMillion: 60, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole GPT-6.3 Astra request when a single API call exceeds 272K input tokens." },
   "gpt-6.2-astra": { inputPerMillion: 8, cachedInputPerMillion: 0.4, cacheCreationInputPerMillion: 10, cacheCreationInput30mPerMillion: 10, cacheCreationInput12hPerMillion: 20, outputPerMillion: 40, reasoningOutputPerMillion: 40 },
   "gpt-6.2-astra-long-context": { inputPerMillion: 16, cachedInputPerMillion: 0.8, cacheCreationInputPerMillion: 20, cacheCreationInput30mPerMillion: 20, cacheCreationInput12hPerMillion: 40, outputPerMillion: 60, reasoningOutputPerMillion: 60 },
   "gpt-6.2-sol": { inputPerMillion: 2, cachedInputPerMillion: 0.1, cacheCreationInputPerMillion: 2.5, cacheCreationInput30mPerMillion: 2.5, cacheCreationInput12hPerMillion: 5, outputPerMillion: 10, reasoningOutputPerMillion: 10 },
@@ -37,7 +83,7 @@ export const defaultPricing: PricingTable = {
   "claude-mythos-5-2": { inputPerMillion: 8, cachedInputPerMillion: 0.2, cacheCreationInput5mPerMillion: 10, cacheCreationInput1hPerMillion: 16, cacheCreationInputPerMillion: 16, outputPerMillion: 40 },
   "claude-fable-5-2-fast-mode": { inputPerMillion: 16, cachedInputPerMillion: 0.4, cacheCreationInput5mPerMillion: 20, cacheCreationInput1hPerMillion: 32, cacheCreationInputPerMillion: 32, outputPerMillion: 80 },
   "claude-mythos-5-2-fast-mode": { inputPerMillion: 16, cachedInputPerMillion: 0.4, cacheCreationInput5mPerMillion: 20, cacheCreationInput1hPerMillion: 32, cacheCreationInputPerMillion: 32, outputPerMillion: 80 },
-  "gemini-4-carbon": { inputPerMillion: 2, cachedInputPerMillion: 0.1, outputPerMillion: 10, reasoningOutputPerMillion: 10, note: "Introductory Copilot rate through November 30, 2026. From December 1: $4 input, $0.20 cache reads, $20 output per 1M." },
+  "gemini-4-carbon": { inputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "Standard rates from December 1, 2026 (introductory $2 / $0.10 / $10 through November 30). Direct Gemini API cache writes become paid at 1.25x input from January 12, 2027; historical pricing applies that change by request date." },
   "gemini-4-neon": { inputPerMillion: 3, cachedInputPerMillion: 0.15, outputPerMillion: 15, reasoningOutputPerMillion: 15 },
   "gemini-4-hydrogen": { inputPerMillion: 1.5, cachedInputPerMillion: 0.075, outputPerMillion: 7.5, reasoningOutputPerMillion: 7.5 },
   "mai-code-2": { inputPerMillion: 0.5, cachedInputPerMillion: 0.025, outputPerMillion: 2.5, reasoningOutputPerMillion: 2.5, note: "Introductory GitHub Copilot rate before May 17, 2027." },
@@ -52,8 +98,10 @@ export const defaultPricing: PricingTable = {
   "gpt-6.1-sol-long-context": { inputPerMillion: 4, cachedInputPerMillion: 0.2, cacheCreationInputPerMillion: 5, cacheCreationInput30mPerMillion: 5, cacheCreationInput12hPerMillion: 10, outputPerMillion: 15, reasoningOutputPerMillion: 15, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole request when a single API call exceeds 272K input tokens: input and cache rates 2x, output 1.5x." },
   "gpt-6.1-terra": { inputPerMillion: 1, cachedInputPerMillion: 0.05, cacheCreationInputPerMillion: 1.25, cacheCreationInput30mPerMillion: 1.25, cacheCreationInput12hPerMillion: 2.5, outputPerMillion: 5, reasoningOutputPerMillion: 5, note: "GPT-6.1 Terra Standard short-context rates, released October 26, 2026. Cache writes are 1.25x input for 30-minute TTL and 2.5x for 12-hour TTL." },
   "gpt-6.1-terra-long-context": { inputPerMillion: 2, cachedInputPerMillion: 0.1, cacheCreationInputPerMillion: 2.5, cacheCreationInput30mPerMillion: 2.5, cacheCreationInput12hPerMillion: 5, outputPerMillion: 7.5, reasoningOutputPerMillion: 7.5, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole request when a single API call exceeds 272K input tokens: input and cache rates 2x, output 1.5x." },
-  "gpt-5.6": { inputPerMillion: 4, cachedInputPerMillion: 0.4, cacheCreationInputPerMillion: 5, cacheCreationInput30mPerMillion: 5, cacheCreationInput12hPerMillion: 10, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "GPT-5.6 aliases Sol. Promotional Standard short-context rates are available through November 30, 2026: $4 input / $20 output, $0.40 cache reads, and $5 cache writes per 1M tokens." },
-  "gpt-5.6-sol": { inputPerMillion: 4, cachedInputPerMillion: 0.4, cacheCreationInputPerMillion: 5, cacheCreationInput30mPerMillion: 5, cacheCreationInput12hPerMillion: 10, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "Promotional Standard short-context rates available through November 30, 2026." },
+  "gpt-5.6": { inputPerMillion: 5, cachedInputPerMillion: 0.5, cacheCreationInputPerMillion: 6.25, cacheCreationInput30mPerMillion: 6.25, cacheCreationInput12hPerMillion: 12.5, outputPerMillion: 30, reasoningOutputPerMillion: 30, note: "GPT-5.6 aliases Sol. Standard rates from December 1, 2026, after the promotion that ran through November 30. GitHub Copilot requests use the gpt-5.6-sol-copilot card." },
+  "gpt-5.6-sol": { inputPerMillion: 5, cachedInputPerMillion: 0.5, cacheCreationInputPerMillion: 6.25, cacheCreationInput30mPerMillion: 6.25, cacheCreationInput12hPerMillion: 12.5, outputPerMillion: 30, reasoningOutputPerMillion: 30, note: "Standard rates from December 1, 2026, after the promotion that ran through November 30. GitHub Copilot requests use the gpt-5.6-sol-copilot card." },
+  "gpt-5.6-sol-copilot": { inputPerMillion: 4, cachedInputPerMillion: 0.4, cacheCreationInputPerMillion: 5, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "GitHub Copilot GPT-5.6 Sol rates, applied only to Copilot requests. RepoSpend pricing card, not a provider model ID." },
+  "gpt-5.6-sol-copilot-long-context": { inputPerMillion: 8, cachedInputPerMillion: 0.8, cacheCreationInputPerMillion: 10, outputPerMillion: 30, reasoningOutputPerMillion: 30, note: "GitHub Copilot GPT-5.6 Sol long-context rates for Copilot requests above 272K input tokens. RepoSpend pricing card, not a provider model ID." },
   "gpt-5.6-terra": { inputPerMillion: 2, cachedInputPerMillion: 0.2, cacheCreationInputPerMillion: 2.5, cacheCreationInput30mPerMillion: 2.5, cacheCreationInput12hPerMillion: 5, outputPerMillion: 12, reasoningOutputPerMillion: 12, note: "GPT-5.6 Terra reduced API pricing effective July 30, 2026. Cache reads are 90% below input and cache writes are 1.25x input." },
   "gpt-5.6-luna": { inputPerMillion: 0.2, cachedInputPerMillion: 0.02, cacheCreationInputPerMillion: 0.25, cacheCreationInput30mPerMillion: 0.25, cacheCreationInput12hPerMillion: 0.5, outputPerMillion: 1.2, reasoningOutputPerMillion: 1.2, note: "GPT-5.6 Luna reduced API pricing effective July 30, 2026. Cache reads are 90% below input and cache writes are 1.25x input." },
   "gpt-5.5": { inputPerMillion: 5, cachedInputPerMillion: 0.5, outputPerMillion: 30, reasoningOutputPerMillion: 30 },
@@ -62,7 +110,7 @@ export const defaultPricing: PricingTable = {
   "gpt-5.4-mini": { inputPerMillion: 0.75, cachedInputPerMillion: 0.075, outputPerMillion: 4.5, reasoningOutputPerMillion: 4.5 },
   "gpt-5.4-nano": { inputPerMillion: 0.2, cachedInputPerMillion: 0.02, outputPerMillion: 1.25, reasoningOutputPerMillion: 1.25 },
   "gpt-5.4-pro": { inputPerMillion: 30, outputPerMillion: 180, reasoningOutputPerMillion: 180 },
-  "gpt-5.6-sol-long-context": { inputPerMillion: 8, cachedInputPerMillion: 0.8, cacheCreationInputPerMillion: 10, cacheCreationInput30mPerMillion: 10, cacheCreationInput12hPerMillion: 20, outputPerMillion: 30, reasoningOutputPerMillion: 30, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole GPT-5.6 request when a single API call exceeds 272K input tokens: input and cache rates 2x, output 1.5x." },
+  "gpt-5.6-sol-long-context": { inputPerMillion: 10, cachedInputPerMillion: 1, cacheCreationInputPerMillion: 12.5, cacheCreationInput30mPerMillion: 12.5, cacheCreationInput12hPerMillion: 25, outputPerMillion: 45, reasoningOutputPerMillion: 45, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole GPT-5.6 request when a single API call exceeds 272K input tokens: input and cache rates 2x, output 1.5x." },
   "gpt-5.6-terra-long-context": { inputPerMillion: 4, cachedInputPerMillion: 0.4, cacheCreationInputPerMillion: 5, cacheCreationInput30mPerMillion: 5, cacheCreationInput12hPerMillion: 10, outputPerMillion: 18, reasoningOutputPerMillion: 18, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole GPT-5.6 Terra request when a single API call exceeds 272K input tokens: input and cache rates 2x, output 1.5x." },
   "gpt-5.6-luna-long-context": { inputPerMillion: 0.4, cachedInputPerMillion: 0.04, cacheCreationInputPerMillion: 0.5, cacheCreationInput30mPerMillion: 0.5, cacheCreationInput12hPerMillion: 1, outputPerMillion: 1.8, reasoningOutputPerMillion: 1.8, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole GPT-5.6 Luna request when a single API call exceeds 272K input tokens: input and cache rates 2x, output 1.5x." },
   "gpt-5.5-long-context": { inputPerMillion: 10, cachedInputPerMillion: 1, outputPerMillion: 45, reasoningOutputPerMillion: 45, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole GPT-5.5 request when a single API call exceeds 272K input tokens. No published cache-write rates." },
@@ -93,10 +141,13 @@ export const defaultPricing: PricingTable = {
   "gemini-3.6-flash": { inputPerMillion: 0.75, cachedInputPerMillion: 0.075, outputPerMillion: 3.75, note: "GitHub Copilot promotional rates through December 31, 2026; API-equivalent estimate." },
   "gemini-3.7-flash": { inputPerMillion: 0.75, cachedInputPerMillion: 0.075, outputPerMillion: 3.75, note: "GitHub Copilot promotional rates through December 31, 2026; API-equivalent estimate." },
   "gemini-3.8-flash": { inputPerMillion: 0.75, cachedInputPerMillion: 0.075, outputPerMillion: 3.75, note: "GitHub Copilot promotional rates through December 31, 2026; API-equivalent estimate." },
-  "gemini-4-argon": { inputPerMillion: 2, cachedInputPerMillion: 0.1, outputPerMillion: 10, reasoningOutputPerMillion: 10, note: "Introductory rates through November 30, 2026. From December 1: $4 input / $0.20 cached input / $20 output (including thinking) per 1M tokens. No explicit cache-write charge. Bundled prices are a dated snapshot, not an automatic future rate switch." },
+  "gemini-4-argon": { inputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "Standard rates from December 1, 2026 (introductory $2 / $0.10 / $10 through November 30); output includes thinking. Direct Gemini API cache writes become paid at 1.25x input from January 12, 2027; historical pricing applies that change by request date." },
   "grok-4.5": { inputPerMillion: 2, cachedInputPerMillion: 0.5, outputPerMillion: 6, note: "GitHub Copilot Standard rates up to 200K input tokens; longer requests use different rates." },
   "grok-4.6": { inputPerMillion: 2, cachedInputPerMillion: 0.5, outputPerMillion: 6, note: "GitHub Copilot Standard rates up to 200K input tokens; longer requests use different rates." },
   "grok-4.7": { inputPerMillion: 2, cachedInputPerMillion: 0.5, outputPerMillion: 6, note: "GitHub Copilot Standard rates up to 200K input tokens; longer requests use different rates." },
+  "grok-4.5-long-context": { inputPerMillion: 4, cachedInputPerMillion: 1, outputPerMillion: 12, note: "RepoSpend pricing card, not a provider model ID. GitHub Copilot rates for the whole request above 200K input tokens." },
+  "grok-4.6-long-context": { inputPerMillion: 4, cachedInputPerMillion: 1, outputPerMillion: 12, note: "RepoSpend pricing card, not a provider model ID. GitHub Copilot rates for the whole request above 200K input tokens." },
+  "grok-4.7-long-context": { inputPerMillion: 4, cachedInputPerMillion: 1, outputPerMillion: 12, note: "RepoSpend pricing card, not a provider model ID. GitHub Copilot rates for the whole request above 200K input tokens." },
   "mai-code-1.1-flash": { inputPerMillion: 0.2, cachedInputPerMillion: 0.02, outputPerMillion: 1.2, note: "GitHub Copilot Microsoft model; API-equivalent estimate." },
   "kimi-k3": { inputPerMillion: 3, cachedInputPerMillion: 0.3, outputPerMillion: 15, note: "GitHub Copilot Moonshot AI model; API-equivalent estimate." },
   "raptor-mini": { inputPerMillion: 0.25, cachedInputPerMillion: 0.025, outputPerMillion: 2, note: "GitHub Copilot fine-tuned model using GPT-5 mini pricing." },
@@ -131,6 +182,29 @@ export const defaultPricing: PricingTable = {
   "claude-haiku-5-5-long-context": { inputPerMillion: 0.5, cacheCreationInput5mPerMillion: 0.625, cacheCreationInput1hPerMillion: 1, cacheCreationInputPerMillion: 1, cachedInputPerMillion: 0.05, outputPerMillion: 2.5, note: "RepoSpend pricing card, not a provider model ID. Applied to the whole Haiku 5.5 request when total prompt length exceeds 100,000 tokens." },
   "claude-3-5-haiku": { inputPerMillion: 0.8, cacheCreationInput5mPerMillion: 1, cacheCreationInput1hPerMillion: 1.6, cacheCreationInputPerMillion: 1.6, cachedInputPerMillion: 0.08, outputPerMillion: 4 },
 };
+
+/** Published rate changes that take effect after the reviewed snapshot. The default table never switches by itself. */
+export const scheduledPricingChanges = pricingInfo.scheduledChanges;
+
+function isBundledRow(model: string, row: ModelPricing | undefined): boolean {
+  return pricingEntriesEqual(row, defaultPricing[model]) || PRICING_HISTORY.some((period) => period.model === model && pricingEntriesEqual(row, period.pricing));
+}
+
+/**
+ * Rates in effect on `isoDate` (UTC day of a YYYY-MM-DD or full ISO timestamp). Rows the user changed or added stay
+ * as they are; only bundled rows switch. Models without dated history keep their current row, including models
+ * released after that date. Copilot tables skip direct-API-only changes.
+ */
+export function pricingAtDate(pricing: PricingTable, isoDate: string, sourceClient?: SourceClient): PricingTable {
+  const day = isoDate.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return pricing;
+  const dated = { ...pricing };
+  for (const period of PRICING_HISTORY) {
+    if ((period.apiOnly && sourceClient === "copilot") || (period.from && day < period.from) || (period.to && day > period.to)) continue;
+    if (Object.hasOwn(pricing, period.model) && isBundledRow(period.model, pricing[period.model])) dated[period.model] = period.pricing;
+  }
+  return dated;
+}
 
 const legacyBundledPricing: PricingTable = {
   "claude-sonnet-5-5": { inputPerMillion: 2, cacheCreationInput5mPerMillion: 2.5, cacheCreationInput1hPerMillion: 4, cacheCreationInputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 10 },
@@ -216,39 +290,80 @@ export function calculateCostUsd(usage: CostUsage, pricing: PricingTable, reques
   return cost === undefined ? undefined : Number((cost + Number.EPSILON).toFixed(6));
 }
 
-export function calculateRequestCostsUsd(requests: Array<CostUsage & { requestInputTokens?: number | undefined }>, pricing: PricingTable): number | undefined {
-  return calculateRequestCosts(requests, pricing).costUsd;
+type PricingRequestInput = CostUsage & { requestInputTokens?: number | undefined; timestamp?: string | undefined; sourceClient?: SourceClient | undefined };
+
+export interface RequestCostOptions {
+  /** Reprice each request with the rates in effect on its own date. Requests without a timestamp use current rates. */
+  historical?: boolean | undefined;
 }
 
-export function calculateRequestCosts(requests: Array<CostUsage & { requestInputTokens?: number | undefined }>, pricing: PricingTable): { costUsd: number | undefined; requestCosts: Array<number | undefined>; warnings: string[]; assumptions: string[] } {
+export function calculateRequestCostsUsd(requests: PricingRequestInput[], pricing: PricingTable, options?: RequestCostOptions): number | undefined {
+  return calculateRequestCosts(requests, pricing, options).costUsd;
+}
+
+// GitHub Copilot publishes its own card for these models; direct API rows stay untouched.
+const COPILOT_CARDS: Record<string, string> = { "gpt-5.6": "gpt-5.6-sol-copilot", "gpt-5.6-sol": "gpt-5.6-sol-copilot" };
+
+function resolveForSource(model: string, pricing: PricingTable, sourceClient: SourceClient | undefined): PricingResolution {
+  const resolution = resolvePricingForModel(model, pricing);
+  const card = sourceClient === "copilot" && resolution.sourceModel ? COPILOT_CARDS[resolution.sourceModel] : undefined;
+  const copilotRow = card ? pricing[card] : undefined;
+  return card && isUsableModelPricing(copilotRow) ? { pricing: copilotRow, sourceModel: card, inherited: resolution.inherited } : resolution;
+}
+
+function inheritedAcrossModels(model: string, resolution: PricingResolution): boolean {
+  if (!resolution.inherited || !resolution.sourceModel) return false;
+  const withoutSnapshot = normalizePricingModelId(model).replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8})$/, "");
+  return withoutSnapshot !== normalizePricingModelId(resolution.sourceModel);
+}
+
+/** Model-level coverage for a pricing table, before any usage: exact, inherited, override or unknown (never partial). */
+export function pricingCoverageForModel(model: string, pricing: PricingTable, sourceClient?: SourceClient): PricingCoverageStatus {
+  const resolution = resolveForSource(model, pricing, sourceClient);
+  if (!isUsableModelPricing(resolution.pricing) || !resolution.sourceModel) return "unknown";
+  if (!isBundledRow(resolution.sourceModel, pricing[resolution.sourceModel])) return "override";
+  return inheritedAcrossModels(model, resolution) ? "inherited" : "exact";
+}
+
+export function calculateRequestCosts(requests: PricingRequestInput[], pricing: PricingTable, options: RequestCostOptions = {}): { costUsd: number | undefined; requestCosts: Array<number | undefined>; requestCoverage: PricingCoverageStatus[]; warnings: string[]; assumptions: string[] } {
+  const tables = new Map<string, PricingTable>();
   const resolutions = new Map<string, PricingResolution>();
   const warnings = new Set<string>();
   const assumptions = new Set<string>();
+  const requestCoverage: PricingCoverageStatus[] = [];
   let total = 0;
   const requestCosts = requests.map((request) => {
-    let resolution = request.model ? resolutions.get(request.model) : undefined;
+    const copilot = request.sourceClient === "copilot";
+    const day = options.historical ? request.timestamp?.slice(0, 10) : undefined;
+    if (options.historical && !day) assumptions.add("historical_pricing_untimed");
+    const tableKey = `${day ?? "current"}|${copilot}`;
+    let table = tables.get(tableKey);
+    if (!table) {
+      table = day ? pricingAtDate(pricing, day, request.sourceClient) : pricing;
+      tables.set(tableKey, table);
+    }
+    const resolutionKey = `${tableKey}|${request.model}`;
+    let resolution = request.model ? resolutions.get(resolutionKey) : undefined;
     if (request.model && !resolution) {
-      resolution = resolvePricingForModel(request.model, pricing);
-      resolutions.set(request.model, resolution);
+      resolution = resolveForSource(request.model, table, request.sourceClient);
+      resolutions.set(resolutionKey, resolution);
     }
-    if (request.model && resolution?.inherited && resolution.sourceModel) {
-      const model = normalizePricingModelId(request.model);
-      const source = normalizePricingModelId(resolution.sourceModel);
-      const withoutSnapshot = model.replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8})$/, "");
-      if (withoutSnapshot !== source) assumptions.add(`inherited_pricing:${model}:${source}`);
-    }
-    const context = requestContextPricing(request, pricing, resolution);
+    const inherited = request.model !== undefined && resolution !== undefined && inheritedAcrossModels(request.model, resolution);
+    if (inherited && request.model && resolution?.sourceModel) assumptions.add(`inherited_pricing:${normalizePricingModelId(request.model)}:${normalizePricingModelId(resolution.sourceModel)}`);
+    const context = requestContextPricing(request, table, resolution);
     if (context.assumption) assumptions.add(context.assumption);
     const cost = context.pricing === undefined ? undefined : costFromModelPricing(request, context.pricing);
     if (cost !== undefined) total += cost;
     else if (request.model && resolution) {
       warnings.add(context.unknownContext ? "unknown_request_context" : `unknown_pricing_model:${normalizePricingModelId(request.model)}`);
     } else warnings.add("unknown_pricing");
+    requestCoverage.push(cost === undefined ? "unknown" : context.assumption ? "partial" : context.card && !isBundledRow(context.card, table[context.card]) ? "override" : inherited ? "inherited" : "exact");
     return cost;
   });
   return {
     costUsd: requests.length && !warnings.size ? Number((total + Number.EPSILON).toFixed(6)) : undefined,
     requestCosts,
+    requestCoverage,
     warnings: [...warnings],
     assumptions: [...assumptions],
   };
@@ -268,9 +383,15 @@ interface RequestContextRule {
   inheritedModelPattern?: RegExp;
   /** When true, a canonical card the user intentionally re-priced stays flat above the threshold instead of silently swapping to the bundled long-context card. */
   canonicalFlatOverride?: boolean;
+  /** Source-specific rule, checked before rules without a source. */
+  sourceClient?: SourceClient;
 }
 
 const REQUEST_CONTEXT_RULES: RequestContextRule[] = [
+  // GitHub Copilot publishes a 200K threshold for GPT-5.6 Luna (direct API: 272K).
+  { baseModel: "gpt-5.6-luna", sourceClient: "copilot", thresholdInputTokens: 200_000, longContextModel: "gpt-5.6-luna-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
+  { baseModel: "gpt-5.6-sol-copilot", thresholdInputTokens: 272_000, longContextModel: "gpt-5.6-sol-copilot-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
+  { baseModel: "gpt-6.3-astra", thresholdInputTokens: 272_000, longContextModel: "gpt-6.3-astra-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "gpt-6.2-astra", thresholdInputTokens: 272_000, longContextModel: "gpt-6.2-astra-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "gpt-6.2-sol", thresholdInputTokens: 272_000, longContextModel: "gpt-6.2-sol-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "claude-haiku-5-5", thresholdInputTokens: 100_000, longContextModel: "claude-haiku-5-5-long-context", unknownRequestSize: "unpriced", missingLongContextCard: "unpriced", inheritedModelPattern: /^claude-haiku-5-5(?:$|[-.@[])/ },
@@ -288,11 +409,15 @@ const REQUEST_CONTEXT_RULES: RequestContextRule[] = [
   { baseModel: "gpt-5.5-pro", thresholdInputTokens: 272_000, longContextModel: "gpt-5.5-pro-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "gpt-5.4", thresholdInputTokens: 272_000, longContextModel: "gpt-5.4-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "gpt-5.4-pro", thresholdInputTokens: 272_000, longContextModel: "gpt-5.4-pro-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
+  { baseModel: "grok-4.5", thresholdInputTokens: 200_000, longContextModel: "grok-4.5-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
+  { baseModel: "grok-4.6", thresholdInputTokens: 200_000, longContextModel: "grok-4.6-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
+  { baseModel: "grok-4.7", thresholdInputTokens: 200_000, longContextModel: "grok-4.7-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
 ];
 
 /** Serialized copy of the request-context registry for API consumers (Settings labels). */
 export function pricingContextRules(): PricingContextRule[] {
-  return REQUEST_CONTEXT_RULES.map(({ baseModel, longContextModel, thresholdInputTokens }) => ({ baseModel, longContextModel, thresholdInputTokens }));
+  // Source-scoped rules last, so consumers that take the first match per base model show the direct API threshold.
+  return [...REQUEST_CONTEXT_RULES].sort((left, right) => Number(Boolean(left.sourceClient)) - Number(Boolean(right.sourceClient))).map(({ baseModel, longContextModel, thresholdInputTokens, sourceClient }) => (sourceClient ? { baseModel, longContextModel, thresholdInputTokens, sourceClient } : { baseModel, longContextModel, thresholdInputTokens }));
 }
 
 interface RequestContextOutcome {
@@ -301,14 +426,16 @@ interface RequestContextOutcome {
   unknownContext: boolean;
   /** Informational assumption worth surfacing without blocking the price. */
   assumption?: string;
+  /** Rate card id actually used (base or long-context). */
+  card?: string | undefined;
 }
 
-function requestContextPricing(request: CostUsage & { requestInputTokens?: number | undefined }, pricing: PricingTable, resolution: PricingResolution | undefined): RequestContextOutcome {
+function requestContextPricing(request: PricingRequestInput, pricing: PricingTable, resolution: PricingResolution | undefined): RequestContextOutcome {
   if (!request.model || !resolution) return { pricing: undefined, unknownContext: false };
   const normalizedModel = normalizePricingModelId(request.model);
-  const rule = REQUEST_CONTEXT_RULES.find((candidate) => candidate.baseModel === resolution.sourceModel
-    || (resolution.inherited && candidate.inheritedModelPattern?.test(normalizedModel)));
-  if (!rule) return { pricing: resolution.pricing, unknownContext: false };
+  const rule = REQUEST_CONTEXT_RULES.find((candidate) => (!candidate.sourceClient || candidate.sourceClient === request.sourceClient)
+    && (candidate.baseModel === resolution.sourceModel || (resolution.inherited && candidate.inheritedModelPattern?.test(normalizedModel))));
+  if (!rule) return { pricing: resolution.pricing, unknownContext: false, card: resolution.sourceModel };
   // When the rule matched through the inherited-model pattern the model resolved to an
   // older-generation card; use the rule's own base row (no inheritance) so an invalid
   // or absent base card stays unpriced rather than silently billing a different generation.
@@ -320,31 +447,31 @@ function requestContextPricing(request: CostUsage & { requestInputTokens?: numbe
   if (requestInputTokens === undefined || !Number.isFinite(requestInputTokens) || requestInputTokens < 0) {
     return rule.unknownRequestSize === "unpriced"
       ? { pricing: undefined, unknownContext: true }
-      : { pricing: basePricing, unknownContext: false, assumption: `assumed_short_context_rates:${rule.baseModel}` };
+      : { pricing: basePricing, unknownContext: false, assumption: `assumed_short_context_rates:${rule.baseModel}`, card: rule.baseModel };
   }
-  if (requestInputTokens <= rule.thresholdInputTokens) return { pricing: basePricing, unknownContext: false };
+  if (requestInputTokens <= rule.thresholdInputTokens) return { pricing: basePricing, unknownContext: false, card: rule.baseModel };
   // A canonical card the user intentionally re-priced is a flat override: keep it at
   // long-context sizes instead of silently swapping in the bundled tier card. This is a
   // GPT-only policy — Haiku's base/long cards stay separately editable at every size.
   // Alias forms (dated snapshots, compact dates, provider prefixes) resolve to the same
   // canonical row, so the policy follows resolution.sourceModel rather than the literal
   // request id. A custom `-long-context` row of their own still opts back into tiered pricing.
-  const bundledBase = defaultPricing[rule.baseModel];
+  // Dated bundled rows (pricingAtDate) are not user overrides.
   if (
     rule.canonicalFlatOverride &&
     resolution.sourceModel === rule.baseModel &&
-    bundledBase &&
+    defaultPricing[rule.baseModel] &&
     basePricing &&
-    !pricingEntriesEqual(basePricing, bundledBase) &&
-    pricingEntriesEqual(pricing[rule.longContextModel], defaultPricing[rule.longContextModel])
+    !isBundledRow(rule.baseModel, basePricing) &&
+    isBundledRow(rule.longContextModel, pricing[rule.longContextModel])
   ) {
-    return { pricing: basePricing, unknownContext: false };
+    return { pricing: basePricing, unknownContext: false, card: rule.baseModel };
   }
   const longContext = resolvePricingForModel(rule.longContextModel, pricing);
-  if (isUsableModelPricing(longContext.pricing)) return { pricing: longContext.pricing, unknownContext: false };
+  if (isUsableModelPricing(longContext.pricing)) return { pricing: longContext.pricing, unknownContext: false, card: rule.longContextModel };
   return rule.missingLongContextCard === "unpriced"
     ? { pricing: undefined, unknownContext: false }
-    : { pricing: basePricing, unknownContext: false, assumption: `missing_long_context_pricing:${rule.baseModel}` };
+    : { pricing: basePricing, unknownContext: false, assumption: `missing_long_context_pricing:${rule.baseModel}`, card: rule.baseModel };
 }
 
 function unroundedCostUsd(usage: CostUsage, pricing: PricingTable, requestInputTokens?: number): number | undefined {
@@ -370,7 +497,8 @@ function costFromModelPricing(usage: CostUsage, modelPricing: ModelPricing | und
   // Normalized inputTokens are total input tokens; cache reads/writes are split out so each can use its own rate.
   const billableInput = Math.max(usage.inputTokens - usage.cachedInputTokens - cacheCreationInput, 0);
   const cachedRate = modelPricing.cachedInputPerMillion ?? modelPricing.inputPerMillion;
-  const cacheCreationRate = firstPositiveRate(modelPricing.cacheCreationInputPerMillion, modelPricing.cacheCreationInput1hPerMillion, modelPricing.cacheCreationInput5mPerMillion, modelPricing.inputPerMillion);
+  // Writes without a TTL split use the provider's default lifetime (Claude/Gemini 5m, OpenAI 30m), not the longer TTL.
+  const cacheCreationRate = firstPositiveRate(modelPricing.cacheCreationInput5mPerMillion, modelPricing.cacheCreationInput30mPerMillion, modelPricing.cacheCreationInputPerMillion, modelPricing.cacheCreationInput1hPerMillion, modelPricing.inputPerMillion);
   const cacheCreation5mRate = firstPositiveRate(modelPricing.cacheCreationInput5mPerMillion, modelPricing.cacheCreationInputPerMillion, modelPricing.inputPerMillion);
   const cacheCreation1hRate = firstPositiveRate(modelPricing.cacheCreationInput1hPerMillion, modelPricing.cacheCreationInputPerMillion, modelPricing.inputPerMillion);
   const cacheCreation30mRate = firstPositiveRate(modelPricing.cacheCreationInput30mPerMillion, modelPricing.cacheCreationInputPerMillion, modelPricing.inputPerMillion);

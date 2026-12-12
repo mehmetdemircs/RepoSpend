@@ -14,6 +14,27 @@ afterEach(() => {
 });
 
 describe("Claude Code adapter", () => {
+  it("gives distinct detail links to transcripts with the same session ID", () => {
+    const claudeHome = makeTempDir();
+    const project = path.join(claudeHome, "projects", "shared");
+    fs.mkdirSync(project, { recursive: true });
+    for (const id of ["a", "b"]) {
+      fs.writeFileSync(path.join(project, `${id}.jsonl`), JSON.stringify({ type: "assistant", sessionId: "shared", requestId: id, message: { id, model: "claude-opus-5-5", usage: { input_tokens: 100, output_tokens: 1 } } }));
+    }
+    const now = Date.parse("2026-12-12T00:00:00Z");
+    const daysAgo = (days: number) => now - days * 86_400_000;
+    const older = new Date(daysAgo(10));
+    const recent = new Date(daysAgo(1));
+    fs.utimesSync(path.join(project, "a.jsonl"), older, older);
+    fs.utimesSync(path.join(project, "b.jsonl"), recent, recent);
+    const scan = (days: number) => scanClaude({ claudeHome, pricing: defaultPricing, scanWindow: { fromMs: daysAgo(days) } }).sessions;
+    const both = scan(14);
+    expect(new Set(both.map((session) => session.id)).size).toBe(2);
+    const week = scan(7);
+    expect(week).toHaveLength(1);
+    expect(week[0]?.id).toBe(both.find((session) => session.sourcePath.endsWith("b.jsonl"))?.id);
+  });
+
   it("emits only one unknown-pricing warning when a request has no model", () => {
     const claudeHome = makeTempDir();
     const project = path.join(claudeHome, "projects", "unknown-model");
@@ -21,6 +42,33 @@ describe("Claude Code adapter", () => {
     fs.writeFileSync(path.join(project, "unknown.jsonl"), JSON.stringify({ type: "assistant", sessionId: "unknown", timestamp: "2026-10-17T10:00:00Z", message: { role: "assistant", usage: { input_tokens: 10, output_tokens: 1 } } }));
     const result = scanClaude({ claudeHome, pricing: defaultPricing });
     expect(result.sessions[0]?.warnings.filter((warning) => warning === "unknown_pricing")).toHaveLength(1);
+  });
+
+  it("keeps untimed usage when splitting a multi-day session, dated by its transcript neighbour", () => {
+    const claudeHome = makeTempDir();
+    const project = path.join(claudeHome, "projects", "untimed");
+    fs.mkdirSync(project, { recursive: true });
+    const row = (id: string, timestamp: string | undefined, input: number) => ({ type: "assistant", sessionId: "untimed", requestId: id, ...(timestamp ? { timestamp } : {}), message: { id, role: "assistant", model: "claude-opus-5-5", usage: { input_tokens: input, output_tokens: 1 } } });
+    fs.writeFileSync(path.join(project, "untimed.jsonl"), [row("a", "2026-10-17T10:00:00Z", 100), row("b", undefined, 20), row("c", "2026-10-18T10:00:00Z", 300), row("d", undefined, 4)].map((r) => JSON.stringify(r)).join("\n"));
+    const result = scanClaude({ claudeHome, pricing: defaultPricing });
+    expect(result.sessions.map((session) => [session.startedAt?.slice(0, 10), session.inputTokens])).toEqual([["2026-10-17", 120], ["2026-10-18", 304]]);
+    expect(result.sessions.reduce((sum, session) => sum + (session.pricingRequests?.length ?? 0), 0)).toBe(4);
+    expect(result.sessions.every((session) => session.warnings.includes("claude_untimed_usage_dated_by_neighbour"))).toBe(true);
+    expect(result.sessions[0]?.pricingRequests?.map((request) => request.timestamp)).toEqual(["2026-10-17T10:00:00.000Z", undefined]);
+  });
+
+  it("flags cache writes without a TTL split instead of inventing one", () => {
+    const claudeHome = makeTempDir();
+    const project = path.join(claudeHome, "projects", "ttl");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "ttl.jsonl"), JSON.stringify({ type: "assistant", sessionId: "ttl", timestamp: "2026-10-17T10:00:00Z", message: { id: "m", role: "assistant", model: "claude-opus-5-5", usage: { input_tokens: 10, cache_creation_input_tokens: 1_000, cache_creation: { ephemeral_1h_input_tokens: 400 }, output_tokens: 1 } } }));
+    const session = scanClaude({ claudeHome, pricing: defaultPricing }).sessions[0]!;
+    expect(session.warnings).toContain("claude_cache_write_ttl_unknown");
+    expect(session.cacheCreationInputTokens).toBe(1_000);
+    expect(session.cacheCreationInputTokens1h).toBe(400);
+    expect(session.cacheCreationInputTokens5m).toBe(0);
+    expect((session.sourceMetadata?.claude as { cacheCreationInputTokensUnknownTtl?: number }).cacheCreationInputTokensUnknownTtl).toBe(600);
+    expect(session.pricingRequests?.[0]).toMatchObject({ cacheCreationInputTokens: 1_000, cacheCreationInputTokens1h: 400, sourceClient: "claude" });
   });
 
   it("preserves numeric-string input counts across deduplicated streaming records", () => {

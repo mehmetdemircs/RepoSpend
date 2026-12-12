@@ -16,7 +16,8 @@ For product context, domain terms, and UX principles, read `CONTEXT.md` first.
 
 ## Environment
 
-- Node `>=22.12`, pnpm `9.15.9` (pinned via `packageManager` — use corepack: `corepack enable`).
+- Node `>=22.12`, pnpm `10.34.9` (pinned via `packageManager` — use corepack: `corepack enable`).
+- Install scripts are approved only for `better-sqlite3` (native SQLite) and `esbuild` (Vite); keep other dependency build scripts blocked unless the product needs them.
 - Monorepo is plain pnpm workspaces — no turbo/nx. Root scripts orchestrate packages with `pnpm --filter`/`-r`.
 - `pnpm dev` builds `types`+`core`, then runs server + web in parallel via `pnpm --parallel`.
 
@@ -29,6 +30,7 @@ pnpm test         # pnpm -r test across all packages
 pnpm lint
 pnpm typecheck
 pnpm build
+pnpm test:e2e     # after pnpm build: packaged CLI + API + dashboard (desktop/mobile) against a disposable HOME
 ```
 
 Run `pnpm test`, `pnpm lint`, `pnpm typecheck`, and `pnpm build` before opening a PR.
@@ -86,7 +88,10 @@ RepoSpend captures Codex CLI usage from `~/.codex/`. The Codex **Desktop app** s
 - Missing, malformed, old-schema, or unreadable source files should warn, not crash scans.
 - Preserve repo-first grouping.
 - Do not invent token splits or costs when local data is incomplete.
-- Claude Code sessions with missing token data should remain visible with unknown cost.
+- Claude Code sessions with missing token data should remain visible with unknown cost. The same holds for Gemini CLI, Antigravity, and OpenCode sessions.
+- Open SQLite sources (Codex state, Antigravity, OpenCode, Cursor) read-only without creating journal, WAL, or shm sidecars; reuse the helper in `packages/core/src/sources/sqlite-snapshot.ts`.
+- Fill `pricingRequests` when a source records request-level usage. It stays in memory for Cost lab repricing; the API and exports must never return it.
+- Source-specific token rules: OpenCode `tokens.input` excludes cache reads/writes (add them into input); Gemini CLI `tokens.input` already includes cached tokens; Antigravity cache reads can exceed input and are additive.
 - Two token-accounting rules are load-bearing — see the **Pre-Commit Sanity Check** above for the full reasoning and file references:
   - Codex cumulative checkpoints are not naively summed: prefer per-turn `last_token_usage` deltas, fall back to max of `total_token_usage` only when no deltas exist.
   - `cached_input_tokens` is a subset of `input_tokens`, never an additive bucket — adding them on top silently doubles Codex cost.
@@ -101,7 +106,8 @@ Add adapter code under `packages/core/src/sources`. Convert source-specific data
 - Shared types: `pnpm --filter @repospend/types build`, then `pnpm typecheck`.
 - Web/UI: `pnpm --filter @repospend/web lint`, `pnpm --filter @repospend/web typecheck`, and `pnpm --filter @repospend/web build`.
 - Server/API: `pnpm --filter @repospend/server test`, then `pnpm --filter @repospend/server typecheck`.
-- Release/package changes: also read `docs/PUBLISHING.md`.
+- Pricing: change `packages/core/src/pricing.ts` and the reviewed `docs/pricing-data.json` together (the core parity test fails otherwise), then run `node scripts/check-pricing-data.mjs` (`--freshness` for review dates).
+- Release/package changes: also read `docs/PUBLISHING.md`, and run `pnpm build && pnpm test:e2e`.
 
 ## UX And Copy
 

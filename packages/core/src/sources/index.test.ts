@@ -24,10 +24,10 @@ describe("usage source scanning", () => {
     const claudeHome = makeTempDir();
     const copilotHome = makeTempDir();
 
-    const result = scanUsageSources({ codexHome, claudeHome, copilotHome, config: {}, pricing: {} });
+    const result = scanUsageSources({ codexHome, claudeHome, copilotHome, antigravityHome: makeTempDir(), geminiHome: makeTempDir(), opencodeHome: makeTempDir(), config: {}, pricing: {} });
 
-    expect(result.sources.map((source) => source.id)).toEqual(["codex", "claude", "copilot"]);
-    expect(result.sourceStats.map((source) => source.sourceId)).toEqual(["codex", "claude", "copilot"]);
+    expect(result.sources.map((source) => source.id)).toEqual(["codex", "claude", "copilot", "antigravity", "gemini-cli", "opencode"]);
+    expect(result.sourceStats.map((source) => source.sourceId)).toEqual(["codex", "claude", "copilot", "antigravity", "gemini-cli", "opencode"]);
     expect(result.sessions.some((session) => session.sourceClient === "cursor")).toBe(false);
   });
 });

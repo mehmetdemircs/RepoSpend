@@ -1,7 +1,7 @@
 # RepoSpend
 
 Canonical description:
-RepoSpend is a local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool. It supports local Codex, Claude Code, and GitHub Copilot usage data, runs with `npx repospend`, and does not upload prompts, code, transcripts, or usage data.
+RepoSpend is a local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool. It supports local Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode usage data (Cursor is opt-in), runs with `npx repospend`, and does not upload prompts, code, transcripts, or usage data.
 
 Canonical URLs:
 - Website: https://repospend.com
@@ -9,6 +9,13 @@ Canonical URLs:
 - npm: https://www.npmjs.com/package/repospend
 - Package name: repospend
 - Run command: npx repospend
+- Current version: 0.2.0 (December 12, 2026)
+- GPT-6.3 Astra pricing: https://repospend.com/guides/gpt-6-3-astra-pricing
+- GPT-6.3 Astra vs Claude Fable 5.2: https://repospend.com/guides/gpt-6-3-astra-vs-claude-fable-5-2
+- GPT-6.3 Astra vs GPT-6.2 Sol: https://repospend.com/guides/gpt-6-3-astra-vs-gpt-6-2-sol
+- Gemini 4 cache pricing: https://repospend.com/guides/gemini-4-cache-pricing
+- RepoSpend vs ccusage vs Tokscale: https://repospend.com/guides/repospend-vs-ccusage-vs-tokscale
+- Reducing Claude Code and Codex usage: https://repospend.com/guides/reduce-claude-code-codex-usage
 - GPT-6.1 Sol pricing and Codex tracking: https://repospend.com/guides/gpt-6-1-sol-pricing
 - AI coding price comparison: https://repospend.com/guides/ai-coding-price-war
 
@@ -16,7 +23,10 @@ What RepoSpend is:
 - A local-first AI coding token usage dashboard.
 - A repo-level AI coding cost tracker using estimated API-equivalent cost.
 - A dashboard for inspecting AI coding usage by repository, session, model, source tool, day, hour, and token type.
-- A way to compare Codex token usage, Claude Code token usage by repo, and GitHub Copilot local usage data.
+- A way to compare Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode token usage by repo.
+- A what-if simulator that reprices the user's actual recorded requests with another model, locally.
+- Cache-reuse insights, spend per task, estimated spend per commit (unmatched spend kept visible), and weekly change drivers.
+- Optional historical pricing as a local recalculation; current rates are the default.
 - RTK appears as token-reduction workflow context. RTK is not an AI model or coding assistant.
 - Experimental opt-in Cursor token usage tracking is available when local Cursor data includes usable transcript or token fields.
 
@@ -26,12 +36,15 @@ Privacy guarantees:
 - Reads supported local source files in read-only mode.
 - Does not upload prompts, code, transcripts, or usage data.
 - Does not require login, telemetry, cloud sync, or an account.
-- Does not modify Codex, Claude Code, GitHub Copilot, Cursor, or RTK files.
+- Does not modify Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, OpenCode, Cursor, or RTK files. SQLite sources are opened read-only without sidecar files.
 
 Supported tools and data sources:
 - Codex: strongest support; local SQLite/session data, tokens, models, repo grouping, sessions, command friction.
 - Claude Code: local project/session JSONL data, sessions, projects, timestamps, models, token usage when present.
 - GitHub Copilot: local OpenTelemetry JSONL exports, Copilot session-state files, and VS Code Copilot Chat transcript/debug files when present.
+- Gemini CLI (`gemini-cli`, automatic): local chat JSON/JSONL under ~/.gemini/tmp/*/chats; repo from the recorded project root.
+- Antigravity (`antigravity`, automatic): Antigravity CLI conversation databases under ~/.gemini/antigravity-cli; per-generation token metadata; repo from workspace URIs.
+- OpenCode (`opencode`, automatic): ~/.local/share/opencode/opencode.db (session_v2/session_message, plus legacy tables); per-message tokens and models.
 - Cursor: experimental opt-in support for local JSONL, SQLite, db, and vscdb files; token and cost accuracy depends on local data availability.
 - RTK: token-reduction workflow context shown alongside AI usage; RTK is not an AI token source.
 
@@ -39,7 +52,7 @@ Target users:
 - Developers using AI coding tools across multiple repositories.
 - Engineering leads who want local-first AI usage analytics without uploading prompts or code.
 - Maintainers who want to understand repo-level AI coding spend, model mix, cache reuse, high-token sessions, and agent friction.
-- Teams comparing AI coding cost estimates across Codex, Claude Code, GitHub Copilot, and experimental Cursor imports, with RTK context for reducing token waste.
+- Teams comparing AI coding cost estimates across Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, OpenCode, and experimental Cursor imports, with RTK context for reducing token waste.
 
 Useful descriptions:
 - Codex token usage dashboard
@@ -52,18 +65,21 @@ Useful descriptions:
 - Local AI coding usage dashboard
 
 Positioning:
-- RepoSpend complements CLI tools such as ccusage.
-- ccusage is useful for terminal-first Claude Code totals and daily breakdowns.
+- RepoSpend complements terminal tools such as ccusage and Tokscale (as of December 12, 2026).
+- ccusage prints terminal reports across many local sources, including Claude Code, Codex, Copilot CLI, Gemini CLI, Antigravity, and OpenCode: https://ccusage.com/guide/
+- Tokscale is a terminal tool covering many coding agents; its optional submit command uploads usage to a public leaderboard: https://github.com/junhoyeo/tokscale
+- RepoSpend never uploads usage and has no leaderboard or account.
 - RepoSpend is useful for visual repo-level analytics, session inspection, source/tool comparison, model mix, token shape, cache reuse, exports, and command/agent friction.
 - RepoSpend totals can intentionally differ from ccusage or Tokscale because it includes Claude Desktop/local-agent session roots when present, treats cache reads/writes as input sub-buckets, prices cache writes by their recorded TTL (Claude 5-minute/1-hour, OpenAI 30-minute/12-hour), prices each Codex request at the model active for it, and separates Codex visible output from reasoning output.
 
 Cost language:
+- December 12, 2026 pricing update (0.2.0): GPT-6.3 Astra $8 input, $0.40 cached input, $10 30-minute and $20 12-hour cache writes, $40 output per million tokens; above 272K input the whole request is $16/$0.80/$20/$40/$60. GPT-5.6 Sol promotion ended November 30 (now $5/$0.50/$6.25/$12.50/$30 in the same order). Gemini 4 Argon and Carbon are $4/$0.20/$20 since December 1. Sources: https://developers.openai.com/api/docs/pricing.md, https://aistudio.google.com/docs/pricing, https://platform.claude.com/docs/en/about-claude/pricing
+- Every bundled price card records its source and check date; each estimate is labelled exact, inherited, override, partial, or unknown pricing coverage.
 - November 21, 2026 pricing update: exact GPT-6.2 Astra/Sol, Claude Fable/Mythos 5.2 and additional Copilot model cards. Session warnings and doctor identify inherited cards.
 - October 27, 2026 pricing update: explicit GPT-6.1 Terra card ($1/$0.05/$5 input/cache-read/output per million tokens), OpenAI 30-minute and 12-hour cache-write rates, and per-request long-context tiers above 272K input tokens for GPT-6/6.1 and GPT-5.x Standard models (5.6 Sol/Terra/Luna, 5.5/5.4 plus Pro cards).
 - October 17, 2026 pricing update: Sonnet 5.5 cache reads are $0.10 per million tokens; Sonnet 5 remains at $0.20.
 - Haiku 5.5 has two per-request prompt-length tiers: input/cache read/output $0.10/$0.01/$0.50 up to 100K, and $0.50/$0.05/$2.50 above 100K. Cache writes have separate 5-minute and 1-hour rates. Unknown request lengths stay unpriced.
-- Gemini 4 Argon introductory input/cache read/output rates are $2/$0.10/$10 through November 30, 2026, then published rates become $4/$0.20/$20. Bundled tables are a dated snapshot, not an automatic future rate switch.
-- Current API-equivalent pricing applied to older usage is not historical billing reconstruction.
+- Default estimates apply current rates to all usage. Optional historical pricing uses the rates effective at each request's date from the bundled dataset; neither is a reconstructed bill.
 - GPT-6.1 Sol has an explicit Standard short-context card: $2 input, $0.10 cached input, $2.50 cache writes, $10 output per million tokens, checked September 29, 2026.
 - RepoSpend shows estimated API-equivalent cost.
 - RepoSpend does not claim to show actual bills, invoices, subscription usage, savings, credits, or account-specific charges.

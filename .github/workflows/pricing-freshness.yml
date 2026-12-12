@@ -1,0 +1,29 @@
+name: Pricing freshness
+
+# Weekly reminder that bundled API-equivalent rates need a human review. Fails when the reviewed
+# snapshot is too old, a dated provider change has taken effect, a promotion recheck is due, or a
+# public provider pricing page lists a model id without a bundled card. Reads public pages only.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  freshness:
+    name: Check pricing freshness and provider drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Check reviewed pricing data
+        run: node scripts/check-pricing-data.mjs --freshness --drift

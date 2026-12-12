@@ -239,3 +239,206 @@ it.each([true, false])("matches legacy deltas across record order even without a
 
   expect(aggregateTokens(records).totalTokens).toBe(200);
 });
+
+describe("Codex cross-format duplicate requests with offset thread totals", () => {
+  const usage = { input_tokens: 273411, cached_input_tokens: 7040, output_tokens: 654, reasoning_output_tokens: 60, total_tokens: 274065 };
+  const nextUsage = { input_tokens: 274200, cached_input_tokens: 273000, output_tokens: 300, reasoning_output_tokens: 20, total_tokens: 274500 };
+  const at = (offsetMs: number) => new Date(Date.parse("2026-12-11T11:41:26.165Z") + offsetMs).toISOString();
+  const thread = (total: number) => ({ input_tokens: total - 1000, cached_input_tokens: 0, output_tokens: 1000, reasoning_output_tokens: 0, total_tokens: total });
+  const response = (offsetMs: number, u: typeof usage, threadTotal: number, responseId?: string) => ({
+    timestamp: at(offsetMs),
+    type: "token_usage_record",
+    payload: { ...(responseId ? { response_id: responseId } : {}), usage: u, thread_token_usage: thread(threadTotal) },
+  });
+  const legacy = (offsetMs: number, u: typeof usage, threadTotal: number) => ({
+    timestamp: at(offsetMs),
+    type: "event_msg",
+    payload: { type: "token_count", info: { last_token_usage: u, total_token_usage: thread(threadTotal) } },
+  });
+
+  it("counts each request once when the legacy delta trails the response record with an offset thread total", () => {
+    const aggregation = aggregateTokens([
+      response(0, usage, 92506681, "resp-1"),
+      legacy(1291, usage, 92053618),
+      response(14000, nextUsage, 92506681 + 274500, "resp-2"),
+      legacy(15291, nextUsage, 92053618 + 274500),
+    ]);
+
+    expect(aggregation.totalTokens).toBe(274065 + 274500);
+    expect(aggregation.requestUsages).toHaveLength(2);
+    expect(aggregation.warnings).toContain("duplicate_or_stale_token_snapshots_skipped");
+  });
+
+  it("keeps the direct response model when the legacy delta comes first", () => {
+    const first = legacy(-1291, usage, 92053618);
+    const aggregation = aggregateTokens([first, response(0, usage, 92506681, "resp-1")], (record) => record === first ? "gpt-6.2-astra" : "gpt-6.3-astra");
+
+    expect(aggregation.requestUsages.map(({ model, requestInputTokens }) => [model, requestInputTokens])).toEqual([["gpt-6.3-astra", 273411]]);
+  });
+
+  it("dedupes rebroadcast legacy and ID-less response records", () => {
+    const aggregation = aggregateTokens([
+      response(0, usage, 92506681),
+      legacy(1291, usage, 92053618),
+      response(1500, usage, 92506681),
+      legacy(1800, usage, 92053618),
+    ]);
+
+    expect(aggregation.totalTokens).toBe(274065);
+  });
+
+  it("matches identical legitimate requests one-to-one", () => {
+    const aggregation = aggregateTokens([
+      response(0, usage, 92506681, "resp-1"),
+      legacy(1291, usage, 92053618),
+      response(3000, usage, 92506681 + 274065, "resp-2"),
+      legacy(4291, usage, 92053618 + 274065),
+      legacy(6000, usage, 92053618 + 2 * 274065),
+    ]);
+
+    expect(aggregation.totalTokens).toBe(3 * 274065);
+    expect(aggregation.requestUsages).toHaveLength(3);
+  });
+
+  it("does not pair records that are far apart, untimed, or differ in request usage", () => {
+    const far = aggregateTokens([response(0, usage, 92506681, "resp-1"), legacy(60_000, usage, 92053618)]);
+    const untimed = aggregateTokens([
+      { ...response(0, usage, 92506681, "resp-1"), timestamp: undefined },
+      { ...legacy(1291, usage, 92053618), timestamp: undefined },
+    ]);
+    const different = aggregateTokens([response(0, usage, 92506681, "resp-1"), legacy(1291, { ...usage, output_tokens: 655, total_tokens: 274066 }, 92053618)]);
+
+    expect(far.totalTokens).toBe(2 * 274065);
+    expect(untimed.totalTokens).toBe(2 * 274065);
+    expect(different.totalTokens).toBe(274065 + 274066);
+  });
+
+  it("keeps post-compaction legacy deltas whose cumulative total resets", () => {
+    const aggregation = aggregateTokens([
+      response(0, usage, 92506681, "resp-1"),
+      legacy(1291, usage, 92053618),
+      legacy(20_000, nextUsage, 274500),
+    ]);
+
+    expect(aggregation.totalTokens).toBe(274065 + 274500);
+  });
+});
+
+describe("Codex delayed cross-format duplicates in long tasks", () => {
+  const usage = { input_tokens: 235700, cached_input_tokens: 235520, output_tokens: 77, reasoning_output_tokens: 0, total_tokens: 235777 };
+  const nextUsage = { input_tokens: 236100, cached_input_tokens: 235776, output_tokens: 140, reasoning_output_tokens: 12, total_tokens: 236240 };
+  const at = (offsetMs: number) => new Date(Date.parse("2026-12-10T15:21:51.697Z") + offsetMs).toISOString();
+  const totals = (total: number) => ({ input_tokens: total - 1000, cached_input_tokens: 0, output_tokens: 1000, reasoning_output_tokens: 0, total_tokens: total });
+  const response = (offsetMs: number, u: typeof usage, threadTotal: number) => ({
+    timestamp: at(offsetMs), type: "token_usage_record", payload: { usage: u, thread_token_usage: totals(threadTotal) },
+  });
+  const legacy = (offsetMs: number, u: typeof usage, legacyTotal: number) => ({
+    timestamp: at(offsetMs), type: "event_msg", payload: { type: "token_count", info: { last_token_usage: u, total_token_usage: totals(legacyTotal) } },
+  });
+  const thread = 97149868;
+  const legacyTotal = 96693906;
+
+  it("pairs strictly adjacent delayed legacy deltas when another adjacent pair confirms the offset", () => {
+    const aggregation = aggregateTokens([
+      response(0, usage, thread),
+      legacy(47854, usage, legacyTotal),
+      response(60_000, nextUsage, thread + 236240),
+      legacy(70_010, nextUsage, legacyTotal + 236240),
+    ]);
+
+    expect(aggregation.totalTokens).toBe(235777 + 236240);
+    expect(aggregation.requestUsages).toHaveLength(2);
+  });
+
+  it("keeps legitimate repeated identical requests and legacy-only repeats", () => {
+    const aggregation = aggregateTokens([
+      response(0, usage, thread),
+      legacy(30_000, usage, legacyTotal),
+      response(40_000, usage, thread + 235777),
+      legacy(75_000, usage, legacyTotal + 235777),
+      legacy(90_000, usage, legacyTotal + 2 * 235777),
+    ]);
+
+    expect(aggregation.totalTokens).toBe(3 * 235777);
+  });
+
+  it("does not pair delayed records without a confirmed offset, adjacency, or within the delay cap", () => {
+    const unconfirmed = aggregateTokens([response(0, usage, thread), legacy(47854, usage, legacyTotal)]);
+    const inconsistent = aggregateTokens([
+      response(0, usage, thread),
+      legacy(47854, usage, legacyTotal),
+      response(60_000, nextUsage, thread + 236240),
+      legacy(80_000, nextUsage, legacyTotal + 236240 + 5),
+    ]);
+    const notAdjacent = aggregateTokens([
+      response(0, usage, thread),
+      response(10_000, nextUsage, thread + 236240),
+      legacy(47854, usage, legacyTotal),
+      legacy(60_000, nextUsage, legacyTotal + 236240 + 235777),
+    ]);
+    const tooLate = aggregateTokens([
+      response(0, usage, thread),
+      legacy(200_000, usage, legacyTotal),
+      response(210_000, nextUsage, thread + 236240),
+      legacy(220_000, nextUsage, legacyTotal + 236240),
+    ]);
+
+    expect(unconfirmed.totalTokens).toBe(2 * 235777);
+    expect(inconsistent.totalTokens).toBe(2 * 235777 + 2 * 236240);
+    expect(notAdjacent.totalTokens).toBe(2 * 235777 + 2 * 236240);
+    expect(tooLate.totalTokens).toBe(2 * 235777 + 236240);
+  });
+});
+
+describe("Codex cross-format pairing respects established offsets", () => {
+  const block = (input: number, output: number) => ({ input_tokens: input, cached_input_tokens: 0, output_tokens: output, reasoning_output_tokens: 0, total_tokens: input + output });
+  const u = block(5000, 100);
+  const v = block(7000, 200);
+  const w = block(9000, 300);
+  const at = (ms: number) => new Date(Date.parse("2026-12-12T09:00:00.000Z") + ms).toISOString();
+  const totals = (total: number) => ({ input_tokens: total - 1000, cached_input_tokens: 0, output_tokens: 1000, reasoning_output_tokens: 0, total_tokens: total });
+  const response = (ms: number, usage: typeof u, thread: number, id: string) => ({ timestamp: at(ms), type: "token_usage_record", payload: { response_id: id, usage, thread_token_usage: totals(thread) } });
+  const legacy = (ms: number, usage: typeof u, total: number) => ({ timestamp: at(ms), type: "event_msg", payload: { type: "token_count", info: { last_token_usage: usage, total_token_usage: totals(total) } } });
+  const X = 453063;
+  const T = 10_000_000;
+
+  it("keeps separate identical requests recorded once in each format when their offset conflicts", () => {
+    // R1/L1 aligned; legacy-only B and response-only A share buckets within 10s; later pairs stay consistent.
+    const aggregation = aggregateTokens([
+      response(0, w, T, "r1"),
+      legacy(500, w, T - X),
+      legacy(2000, u, T - X + 5100),
+      response(3000, v, T + 7200, "r2"),
+      legacy(3500, v, T - X + 5100 + 7200),
+      response(5000, u, T + 7200 + 5100, "ra"),
+      response(6000, w, T + 7200 + 5100 + 9300, "r3"),
+      legacy(6500, w, T - X + 5100 + 7200 + 9300),
+    ]);
+
+    expect(aggregation.totalTokens).toBe(9300 + 5100 + 7200 + 5100 + 9300);
+    expect(aggregation.requestUsages).toHaveLength(5);
+  });
+
+  it("does not let repeated accidental offsets override surrounding aligned pairs", () => {
+    const aggregation = aggregateTokens([
+      response(0, u, T, "1"), legacy(100, u, T),
+      response(200, u, T + 5100, "2"), legacy(300, u, T + 10200),
+      response(400, u, T + 15300, "4"), legacy(500, u, T + 15300),
+      response(600, u, T + 20400, "5"), legacy(700, u, T + 25500),
+      response(800, u, T + 30600, "7"), legacy(900, u, T + 30600),
+    ]);
+    expect(aggregation.totalTokens).toBe(7 * 5100);
+    expect(aggregation.requestUsages).toHaveLength(7);
+  });
+
+  it("still pairs nearby duplicates after a legacy counter reset", () => {
+    const aggregation = aggregateTokens([
+      response(0, w, T, "r1"),
+      legacy(500, w, T - X),
+      response(3000, v, T + 7200, "r2"),
+      legacy(3500, v, 7200),
+    ]);
+
+    expect(aggregation.totalTokens).toBe(9300 + 7200);
+  });
+});

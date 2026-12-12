@@ -1,6 +1,7 @@
-import { buildDashboardSnapshot, calculateCostUsd } from "@repospend/core";
-import type { DashboardSnapshot, NormalizedUsage, UsageFilters } from "@repospend/types";
-import { displaySessions, type DashboardReadOptions } from "../data.js";
+import { createHash } from "node:crypto";
+import { buildCostAnalysis, buildDashboardSnapshot, calculateRequestCostsUsd, commitScanTargets, filterUsage, isDashboardVisibleSession, upperBound, type GitCommit } from "@repospend/core";
+import type { CostAnalysisResponse, DashboardSnapshot, NormalizedUsage, PricingRequest, UsageFilters } from "@repospend/types";
+import { displaySessions, type AnalysisReadOptions, type DashboardReadOptions } from "../data.js";
 import { baseDate, demoInputs, demoPricing, demoSources, demoSourceStats, type DemoSessionInput } from "./fixtures.js";
 
 export { readDemoRtkGain } from "./rtk.js";
@@ -15,13 +16,65 @@ export function readDemoDashboardData(filters: UsageFilters = {}, options: Dashb
     sourceStats: demoSourceStats,
     sessions: displaySessions(demoSessions, options),
     filters,
+    pricing: demoPricing,
   });
 }
 
+const dayMs = 24 * 60 * 60 * 1000;
 const demoSessions = demoInputs.map(toSession);
 
+export async function readDemoCostAnalysis(filters: UsageFilters = {}, options: AnalysisReadOptions = { pricingMode: "current" }): Promise<CostAnalysisResponse> {
+  const weekEndMs = (filters.to ? upperBound(filters.to) : undefined) ?? Date.parse(`${baseDate}T23:59:59.999Z`);
+  const displayed = displaySessions(demoSessions, options);
+  const sessions = filterUsage(displayed, filters, demoPricing).filter(isDashboardVisibleSession);
+  const weeklySessions = filterUsage(displayed, { ...filters, from: new Date(weekEndMs - 14 * dayMs).toISOString(), to: new Date(weekEndMs).toISOString() }, demoPricing).filter(isDashboardVisibleSession);
+  const targets = commitScanTargets(sessions);
+  return buildCostAnalysis({
+    sessions,
+    weeklySessions,
+    pricing: demoPricing,
+    pricingMode: options.pricingMode,
+    ...(options.whatIfModel ? { whatIf: { targetModel: options.whatIfModel, replayModels: options.whatIfFrom ?? [] } } : {}),
+    weekEndMs,
+    commits: { byRepo: new Map(targets.repos.map(({ repoRoot }) => [repoRoot, demoCommits.get(repoRoot) ?? []])), reposConsidered: targets.reposConsidered, reposSkipped: 0, windowHours: 24 },
+    now: new Date(weekEndMs),
+  });
+}
+
+// Seeded commits: sessions that edited files commit a few minutes after they end; research sessions never do, so some spend stays unmatched.
+const demoCommits = demoSessions.reduce((commits, session) => {
+  if (!session.fileEditCount || !session.endedAt || session.sessionOutcome === "failed") return commits;
+  const commit: GitCommit = {
+    sha: createHash("sha1").update(session.id).digest("hex"),
+    committedAtMs: Date.parse(session.endedAt) + 4 * 60_000,
+    subject: session.title ?? "Demo commit",
+  };
+  commits.set(session.repoRoot, [...(commits.get(session.repoRoot) ?? []), commit]);
+  return commits;
+}, new Map<string, GitCommit[]>());
+
+/** Splits a fixture into evenly timed requests small enough to stay under long-context thresholds. */
+function demoRequests(input: DemoSessionInput, start: string): PricingRequest[] {
+  const count = Math.max(3, Math.ceil(input.inputTokens / 200_000));
+  const part = (total: number, index: number) => Math.floor((total * (index + 1)) / count) - Math.floor((total * index) / count);
+  return Array.from({ length: count }, (_value, index) => {
+    const request: PricingRequest = {
+      model: input.model,
+      inputTokens: part(input.inputTokens, index),
+      cachedInputTokens: part(input.cachedInputTokens, index),
+      outputTokens: part(input.outputTokens, index),
+      reasoningTokens: part(input.reasoningTokens, index),
+      requestInputTokens: part(input.inputTokens, index),
+      timestamp: new Date(Date.parse(start) + ((index + 0.5) / count) * input.durationMinutes * 60_000).toISOString(),
+      sourceClient: input.sourceClient,
+    };
+    if (input.cacheWriteTokens) request.cacheCreationInputTokens = part(input.cacheWriteTokens, index);
+    return request;
+  });
+}
+
 function toSession(input: DemoSessionInput): NormalizedUsage {
-  const start = timestamp(input.hour, input.minute);
+  const start = timestamp(input.hour, input.minute, input.dayOffset);
   const end = new Date(new Date(start).getTime() + input.durationMinutes * 60_000).toISOString();
   const repoRoot = `/demo/middle-earth/${input.repo}`;
   const totalTokens = input.inputTokens + input.outputTokens + input.reasoningTokens;
@@ -31,13 +84,8 @@ function toSession(input: DemoSessionInput): NormalizedUsage {
   const repeatedClusters = input.repeatedClusters ?? 0;
   const failedToolCalls = importantFailures + repeatedClusters;
   const nonZeroCommandEvents = importantFailures + harmlessNonZero + exploratoryMisses;
-  const cost = calculateCostUsd({
-    model: input.model,
-    inputTokens: input.inputTokens,
-    cachedInputTokens: input.cachedInputTokens,
-    outputTokens: input.outputTokens,
-    reasoningTokens: input.reasoningTokens,
-  }, demoPricing);
+  const pricingRequests = demoRequests(input, start);
+  const cost = calculateRequestCostsUsd(pricingRequests, demoPricing);
 
   return {
     id: input.id,
@@ -64,11 +112,13 @@ function toSession(input: DemoSessionInput): NormalizedUsage {
     surfaceReason: "Demo fixture includes an explicit fictional source app.",
     promptTimeline: [
       { role: "user", text: input.title, timestamp: start },
-      { role: "assistant", text: demoReply(input.repo, input.edits, importantFailures), timestamp: timestamp(input.hour, Math.min(input.minute + 7, 59)) },
+      { role: "assistant", text: demoReply(input.repo, input.edits, importantFailures), timestamp: timestamp(input.hour, Math.min(input.minute + 7, 59), input.dayOffset) },
     ],
     sessionOutcome: input.outcome,
     inputTokens: input.inputTokens,
     cachedInputTokens: input.cachedInputTokens,
+    cacheCreationInputTokens: input.cacheWriteTokens,
+    pricingRequests,
     outputTokens: input.outputTokens,
     reasoningTokens: input.reasoningTokens,
     reasoningOutputTokens: input.reasoningTokens,
@@ -103,12 +153,13 @@ function detectedSurfaceForApp(sourceApp: string): NormalizedUsage["detectedSurf
   if (sourceApp === "VS Code") return "vscode_extension";
   if (sourceApp === "Terminal") return "terminal_cli";
   if (sourceApp === "Codex app") return "codex_app_cloud";
-  if (sourceApp === "Claude Desktop App") return "local_agent";
+  if (sourceApp === "Claude Desktop App" || sourceApp === "Antigravity") return "local_agent";
   return "terminal_cli";
 }
 
-function timestamp(hour: number, minute: number): string {
-  return `${baseDate}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00.000Z`;
+function timestamp(hour: number, minute: number, dayOffset = 0): string {
+  const day = new Date(Date.parse(`${baseDate}T00:00:00.000Z`) + dayOffset * dayMs).toISOString().slice(0, 10);
+  return `${day}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:00.000Z`;
 }
 
 function demoReply(repo: string, edits: number, importantFailures: number): string {
