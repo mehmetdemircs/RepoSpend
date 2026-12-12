@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import Database from "better-sqlite3";
+import { DatabaseSync as Database } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { defaultPricing } from "../pricing.js";
 import { scanCodex } from "./codex.js";

@@ -49,7 +49,12 @@ jobs:
         run: pnpm run typecheck
 
       - name: Test
+        env:
+          NODE_OPTIONS: ${{ matrix.node-version == '22.12.0' && '--experimental-sqlite' || '' }}
         run: pnpm run test
 
       - name: Build
         run: pnpm run build
+
+      - name: Smoke-test packaged launcher without install scripts
+        run: node --experimental-sqlite scripts/test-packed.mjs

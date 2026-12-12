@@ -1,7 +1,8 @@
+import type { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import Database from "better-sqlite3";
+import { withSqliteSnapshot } from "./sqlite-snapshot.js";
 import type { NormalizedUsage, PromptTimelineItem, RepoSpendConfig, SourceStatus } from "@repospend/types";
 import { calculateRequestCosts, type PricingTable } from "../pricing.js";
 import { resolveRepoInfo } from "../repo.js";
@@ -332,30 +333,28 @@ function cursorJsonlToCandidate(filePath: string, cursorHome: string): CursorSes
 
 function cursorDatabaseToCandidates(filePath: string, cursorHome: string, warnings: string[]): CursorSessionCandidate[] {
   const candidates: CursorSessionCandidate[] = [];
-  let db: Database.Database | undefined;
   try {
-    db = new Database(filePath, { readonly: true, fileMustExist: true });
-    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>;
-    for (const table of tables) {
-      const columns = safeColumns(db, table.name, warnings);
-      if (!columns.length) continue;
-      const selectedColumns = columns.filter((column) => isLikelyTextColumn(column.name, column.type));
-      if (!selectedColumns.length) continue;
-      const rows = safeRows(db, table.name, selectedColumns.map((column) => column.name), warnings);
-      for (const row of rows) {
-        const match = candidateFromDatabaseRow(filePath, cursorHome, table.name, row);
-        if (match) candidates.push(match);
+    withSqliteSnapshot(filePath, (db) => {
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>;
+      for (const table of tables) {
+        const columns = safeColumns(db, table.name, warnings);
+        if (!columns.length) continue;
+        const selectedColumns = columns.filter((column) => isLikelyTextColumn(column.name, column.type));
+        if (!selectedColumns.length) continue;
+        const rows = safeRows(db, table.name, selectedColumns.map((column) => column.name), warnings);
+        for (const row of rows) {
+          const match = candidateFromDatabaseRow(filePath, cursorHome, table.name, row);
+          if (match) candidates.push(match);
+        }
       }
-    }
+    });
   } catch (error) {
     warnings.push(`Unable to read Cursor SQLite database at ${filePath}: ${errorMessage(error)}`);
-  } finally {
-    db?.close();
   }
   return candidates;
 }
 
-function safeColumns(db: Database.Database, table: string, warnings: string[]): Array<{ name: string; type: string }> {
+function safeColumns(db: DatabaseSync, table: string, warnings: string[]): Array<{ name: string; type: string }> {
   try {
     return db.prepare(`PRAGMA table_info(${quoteIdentifier(table)})`).all() as Array<{ name: string; type: string }>;
   } catch (error) {
@@ -364,7 +363,7 @@ function safeColumns(db: Database.Database, table: string, warnings: string[]): 
   }
 }
 
-function safeRows(db: Database.Database, table: string, columns: string[], warnings: string[]): Array<Record<string, unknown>> {
+function safeRows(db: DatabaseSync, table: string, columns: string[], warnings: string[]): Array<Record<string, unknown>> {
   try {
     const select = columns.map(quoteIdentifier).join(", ");
     return db.prepare(`SELECT ${select} FROM ${quoteIdentifier(table)} LIMIT 500`).all() as Array<Record<string, unknown>>;
@@ -965,7 +964,7 @@ function stringValue(value: unknown): string | undefined {
 
 function textValue(value: unknown): string | undefined {
   if (typeof value === "string") return value;
-  if (Buffer.isBuffer(value)) return value.toString("utf8");
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("utf8");
   return undefined;
 }
 

@@ -141,7 +141,7 @@ try {
 
   // ---------- Live API ----------
   const port = await freePort();
-  server = spawn(process.execPath, [cli, "serve"], { env: { ...env, REPOSPEND_PORT: String(port) }, cwd: home });
+  server = spawn(process.execPath, [cli], { env: { ...env, REPOSPEND_PORT: String(port) }, cwd: home });
   const url = await serverUrl(server);
   check("serve prints a localhost URL", /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(url), url);
   const api = async (pathName) => {
@@ -426,7 +426,7 @@ function checkPackageContents() {
   check("npm pack lists files", files.length > 0, packed.stderr);
   const forbidden = files.filter((file) => /^(\.logs|\.local|\.claude|\.codex|scripts|marketing|coverage|apps|packages)\/|e2e|fixture|\.env|\.tgz$|summary\.json$/i.test(file));
   check("npm package has no private/QA/generated files", forbidden.length === 0, forbidden.join(", "));
-  for (const required of ["dist/cli.js", "web-dist/index.html", "README.md", "CHANGELOG.md", "docs/llms.txt", "docs/pricing.md", "docs/pricing-data.json"]) check(`npm package includes ${required}`, files.includes(required));
+  for (const required of ["dist/cli.js", "dist/main.js", "web-dist/index.html", "README.md", "CHANGELOG.md", "docs/llms.txt", "docs/pricing.md", "docs/pricing-data.json"]) check(`npm package includes ${required}`, files.includes(required));
 }
 
 function freePort() {

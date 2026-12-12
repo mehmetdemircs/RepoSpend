@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import Database from "better-sqlite3";
+import { DatabaseSync as Database } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { normalizeAntigravityModel, scanAntigravity } from "./antigravity.js";
 
@@ -55,12 +55,12 @@ const usage = (fields: { modelId?: number; input: number; output: number; cacheW
 ];
 const timestamp = (iso: string): Array<[number, Value]> => [[1, Math.floor(Date.parse(iso) / 1000)]];
 
-function createConversation(root: string, id: string, build: (db: Database.Database) => void): string {
+function createConversation(root: string, id: string, build: (db: Database) => void): string {
   const dir = path.join(root, "conversations");
   fs.mkdirSync(dir, { recursive: true });
   const dbPath = path.join(dir, `${id}.db`);
   const db = new Database(dbPath);
-  db.pragma("journal_mode = WAL");
+  db.exec("PRAGMA journal_mode = WAL");
   db.exec("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob); CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer); CREATE TABLE trajectory_metadata_blob (id text PRIMARY KEY, data blob);");
   build(db);
   db.close();
@@ -168,7 +168,7 @@ describe("Antigravity adapter", () => {
     const root = makeTempDir();
     const dbPath = createConversation(root, "active", () => undefined);
     const writer = new Database(dbPath);
-    writer.pragma("wal_autocheckpoint = 0");
+    writer.exec("PRAGMA wal_autocheckpoint = 0");
     writer.prepare("INSERT INTO steps VALUES (?, ?, ?)").run(1, 15, encode([[8, timestamp("2026-12-12T00:05:00Z")], [9, usage({ input: 30, output: 3, responseId: "wal" })], [24, [[12, "gemini-4-neon"]]]]));
     const old = new Date("2026-12-11T23:00:00Z");
     fs.utimesSync(dbPath, old, old);

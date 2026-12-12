@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import Database from "better-sqlite3";
+import { DatabaseSync as Database } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { scanOpenCode } from "./opencode.js";
 
@@ -24,7 +24,7 @@ const assistant = (model: string, tokens: Record<string, unknown>, created: numb
 
 function createV2Database(dbPath: string, wal = false): void {
   const db = new Database(dbPath);
-  if (wal) db.pragma("journal_mode = WAL");
+  if (wal) db.exec("PRAGMA journal_mode = WAL");
   db.exec(`CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, directory text NOT NULL, title text, time_created integer NOT NULL, time_updated integer NOT NULL);
     CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);`);
   db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?)").run("ses_1", "p", null, "/work/opencode-repo", "Fix tests", 1_790_000_000_000, 1_790_000_100_000);
@@ -124,11 +124,11 @@ describe("OpenCode adapter", () => {
     const home = makeTempDir();
     const dbPath = path.join(home, "opencode.db");
     const writer = new Database(dbPath);
-    writer.pragma("journal_mode = WAL");
+    writer.exec("PRAGMA journal_mode = WAL");
     writer.close();
     createV2Database(dbPath, true);
     const keep = new Database(dbPath);
-    keep.pragma("wal_autocheckpoint = 0");
+    keep.exec("PRAGMA wal_autocheckpoint = 0");
     keep.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)").run("m_wal", "ses_1", "assistant", 9, 1_790_000_009_000, 0, assistant("claude-sonnet-4-5", { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, 1_790_000_009_000));
     const before = snapshotDir(home);
     const result = scanOpenCode({ opencodeHome: home, pricing });

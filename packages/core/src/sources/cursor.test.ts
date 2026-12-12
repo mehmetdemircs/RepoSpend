@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import Database from "better-sqlite3";
+import { DatabaseSync as Database } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { scanCursor } from "./cursor.js";
 
@@ -139,10 +139,10 @@ describe("Cursor adapter", () => {
     db.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)");
     db.prepare("INSERT INTO ItemTable VALUES (?, ?)").run(
       "cursor.composerData",
-      JSON.stringify([
+      Buffer.from(JSON.stringify([
         { role: "user", conversationId: "sqlite-session", timestamp: "2026-05-18T10:00:00.000Z", text: "sqlite prompt", workspacePath: "/tmp/sqlite-workspace" },
         { role: "assistant", conversationId: "sqlite-session", timestamp: "2026-05-18T10:00:03.000Z", text: "sqlite reply", model: "claude-haiku-4-5", usage: { inputTokens: 120, outputTokens: 30 } },
-      ]),
+      ])),
     );
     db.close();
 

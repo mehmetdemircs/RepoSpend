@@ -1,12 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type Database from "better-sqlite3";
+import type { DatabaseSync } from "node:sqlite";
 import type { NormalizedUsage, PricingRequest, RepoSpendConfig, SourceStatus } from "@repospend/types";
 import { readJsonCache, writeJsonCache } from "../cache.js";
 import type { PricingTable } from "../pricing.js";
 import { buildRequestSession, errorMessage, isoFromMs, nonNegative } from "./request-session.js";
-import { sqliteFileSignature, tableColumns, tableExists, withSqliteSnapshot } from "./sqlite-snapshot.js";
+import { sqliteFileSignature, sqliteRows, tableColumns, tableExists, withSqliteSnapshot } from "./sqlite-snapshot.js";
 import type { SourceScanWindow } from "./types.js";
 
 // v2: records sessions with message rows so missing-usage sessions stay visible.
@@ -194,7 +194,7 @@ function readDatabase(dbPath: string): OpenCodeDatabase {
   return parsed;
 }
 
-export function parseOpenCodeDatabase(db: Database.Database): OpenCodeDatabase {
+export function parseOpenCodeDatabase(db: DatabaseSync): OpenCodeDatabase {
   const hasV2 = tableExists(db, "session_message");
   const hasLegacy = tableExists(db, "message");
   const out: OpenCodeDatabase = { schema: hasV2 && hasLegacy ? "session_v2+legacy" : hasV2 ? "session_v2" : hasLegacy ? "legacy" : "unsupported", sessions: [], messages: [], userPrompts: [], activeSessionIds: [], malformedRows: 0 };
@@ -217,7 +217,7 @@ export function parseOpenCodeDatabase(db: Database.Database): OpenCodeDatabase {
   }
   if (hasV2 && hasColumns(db, "session_message", ["id", "session_id", "type", "data"])) {
     const timeColumn = tableColumns(db, "session_message").has("time_created") ? "time_created" : "NULL AS time_created";
-    for (const row of db.prepare(`SELECT id, session_id, type, ${timeColumn}, CASE WHEN type IN ('assistant','compaction') THEN data END AS data FROM session_message WHERE type IN ('assistant','compaction','user')`).iterate() as Iterable<Record<string, unknown>>) {
+    for (const row of sqliteRows(db, `SELECT id, session_id, type, ${timeColumn}, CASE WHEN type IN ('assistant','compaction') THEN data END AS data FROM session_message WHERE type IN ('assistant','compaction','user')`) as Iterable<Record<string, unknown>>) {
       active.add(String(row.session_id));
       if (row.type === "user") {
         out.userPrompts.push({ sessionId: String(row.session_id), id: String(row.id) });
@@ -228,7 +228,7 @@ export function parseOpenCodeDatabase(db: Database.Database): OpenCodeDatabase {
   }
   if (hasLegacy && hasColumns(db, "message", ["id", "session_id", "data"])) {
     const timeColumn = tableColumns(db, "message").has("time_created") ? "time_created" : "NULL AS time_created";
-    for (const row of db.prepare(`SELECT id, session_id, ${timeColumn}, data FROM message`).iterate() as Iterable<Record<string, unknown>>) {
+    for (const row of sqliteRows(db, `SELECT id, session_id, ${timeColumn}, data FROM message`) as Iterable<Record<string, unknown>>) {
       const data = parseJson(row.data);
       if (data === undefined) {
         out.malformedRows += 1;
@@ -293,7 +293,7 @@ function pricingModel(model: string | undefined): string | undefined {
   return last ? last : undefined;
 }
 
-function hasColumns(db: Database.Database, table: string, columns: string[]): boolean {
+function hasColumns(db: DatabaseSync, table: string, columns: string[]): boolean {
   const existing = tableColumns(db, table);
   return columns.every((column) => existing.has(column));
 }

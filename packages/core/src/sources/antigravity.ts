@@ -2,12 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type Database from "better-sqlite3";
+import type { DatabaseSync } from "node:sqlite";
 import type { NormalizedUsage, PricingRequest, RepoSpendConfig, SourceStatus } from "@repospend/types";
 import { readJsonCache, writeJsonCache } from "../cache.js";
 import type { PricingTable } from "../pricing.js";
 import { buildRequestSession, errorMessage } from "./request-session.js";
-import { sqliteFileSignature, tableExists, withSqliteSnapshot } from "./sqlite-snapshot.js";
+import { sqliteFileSignature, sqliteRows, tableExists, withSqliteSnapshot } from "./sqlite-snapshot.js";
 import type { SourceScanWindow } from "./types.js";
 
 // v2: undated requests keep no timestamp; step fallback survives empty generations.
@@ -260,7 +260,7 @@ function readConversation(filePath: string): AntigravityConversation {
  * repeats the usage with the step timestamp. Generations are the source of truth, steps supply
  * timestamps and any usage missing from generations; shared response ids dedupe the two.
  */
-export function parseAntigravityConversation(db: Database.Database, conversationId: string): AntigravityConversation {
+export function parseAntigravityConversation(db: DatabaseSync, conversationId: string): AntigravityConversation {
   const out: AntigravityConversation = { events: [], trajectoryTimestamp: undefined, stepCount: 0, malformedRows: 0, unsupported: false };
   if (!tableExists(db, "gen_metadata")) {
     out.unsupported = tableExists(db, "steps");
@@ -280,7 +280,7 @@ export function parseAntigravityConversation(db: Database.Database, conversation
   const stepEvents: Array<{ idx: number; event: AntigravityUsageEvent }> = [];
   const stepsCoveredByGenerations = new Set<number>();
   if (tableExists(db, "steps")) {
-    for (const row of db.prepare("SELECT idx, metadata FROM steps ORDER BY idx").iterate() as Iterable<{ idx: number; metadata: unknown }>) {
+    for (const row of sqliteRows(db, "SELECT idx, metadata FROM steps ORDER BY idx") as Iterable<{ idx: number; metadata: unknown }>) {
       out.stepCount += 1;
       if (!(row.metadata instanceof Uint8Array)) continue;
       try {
@@ -304,7 +304,7 @@ export function parseAntigravityConversation(db: Database.Database, conversation
     }
   }
   const keys = new Set<string>();
-  for (const row of db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx").iterate() as Iterable<{ idx: number; data: unknown }>) {
+  for (const row of sqliteRows(db, "SELECT idx, data FROM gen_metadata ORDER BY idx") as Iterable<{ idx: number; data: unknown }>) {
     if (!(row.data instanceof Uint8Array)) continue;
     try {
       const root = decodeFields(row.data);

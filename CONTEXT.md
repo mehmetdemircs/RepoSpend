@@ -4,7 +4,7 @@ RepoSpend is a local-first AI coding usage dashboard. The product promise is rep
 
 ## Current Release
 
-- Version: `0.2.0`
+- Version: `0.2.1`
 - Gemini CLI, Antigravity, and OpenCode sources, what-if simulator, cache insights, task/commit spend, weekly change drivers, optional historical pricing, and GPT-6.3 Astra pricing released December 12, 2026
 - Scope: early debug release
 - Source clients (automatic): Codex (`codex`), Claude Code (`claude`), GitHub Copilot (`copilot`), Gemini CLI (`gemini-cli`), Antigravity (`antigravity`), OpenCode (`opencode`); Cursor (`cursor`) is opt-in and experimental

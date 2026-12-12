@@ -1,9 +1,7 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import Database from "better-sqlite3";
+import { withSqliteSnapshot } from "./sqlite-snapshot.js";
 import type { CommandCategory, CommandIssueClassification, CommandIssueImpact, CommandIssueSample, CommandIssueSeverity, CompactionStats, NormalizedUsage, PricingRequest, PromptTimelineItem, RepoSpendConfig, SourceStatus } from "@repospend/types";
 import { readJsonCache, writeJsonCache } from "../cache.js";
 import type { PricingTable } from "../pricing.js";
@@ -31,7 +29,6 @@ type ImportedModel = { model: string; provider: string | undefined };
 
 // v4: request usages carry timestamps for historical repricing.
 const codexSessionCacheVersion = "codex-session-v8";
-let nativeSqliteRebuildAttempted = false;
 
 interface SessionTokenBreakdown extends CodexTokenAggregation {
   id: string | undefined;
@@ -179,32 +176,30 @@ function readCodexServiceTier(configPath: string): string | undefined {
 }
 
 function readThreads(statePath: string, sessionFiles: Map<string, string>, options: CodexAdapterOptions, warnings: string[]): NormalizedUsage[] {
-  let db: Database.Database | undefined;
   try {
-    db = openCodexStateDatabase(statePath, warnings);
-    const tableNames = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>;
-    if (!tableNames.some((table) => table.name === "threads")) {
-      warnings.push("Codex SQLite state does not contain a threads table.");
-      return [];
-    }
+    return withSqliteSnapshot(statePath, (db) => {
+      const tableNames = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>;
+      if (!tableNames.some((table) => table.name === "threads")) {
+        warnings.push("Codex SQLite state does not contain a threads table.");
+        return [];
+      }
 
-    const columns = (db.prepare("PRAGMA table_info(threads)").all() as Array<{ name: string }>).map((column) => column.name);
-    const selectedColumns = ["id", "rollout_path", "created_at", "updated_at", "cwd", "title", "model_provider", "model", "tokens_used", "source", "thread_source"].filter((column) => columns.includes(column));
-    if (!selectedColumns.length) {
-      warnings.push("Codex threads table has no recognized columns.");
-      return [];
-    }
+      const columns = (db.prepare("PRAGMA table_info(threads)").all() as Array<{ name: string }>).map((column) => column.name);
+      const selectedColumns = ["id", "rollout_path", "created_at", "updated_at", "cwd", "title", "model_provider", "model", "tokens_used", "source", "thread_source"].filter((column) => columns.includes(column));
+      if (!selectedColumns.length) {
+        warnings.push("Codex threads table has no recognized columns.");
+        return [];
+      }
 
-    const importedModels = readImportedModelMap(options.codexHome ?? path.join(os.homedir(), ".codex"), warnings);
-    const rows = (db.prepare(`SELECT ${selectedColumns.map((column) => `"${column}"`).join(", ")} FROM threads`).all() as CodexThreadRow[])
-      .filter((row) => rowMatchesScanWindow(row, options.scanWindow));
-    const sessions = rows.map((row, index) => threadToUsage(row, index, sessionFiles, options, importedModels));
-    return attributeSubagentsToParentSurfaces(sessions, rows);
+      const importedModels = readImportedModelMap(options.codexHome ?? path.join(os.homedir(), ".codex"), warnings);
+      const rows = (db.prepare(`SELECT ${selectedColumns.map((column) => `"${column}"`).join(", ")} FROM threads`).all() as CodexThreadRow[])
+        .filter((row) => rowMatchesScanWindow(row, options.scanWindow));
+      const sessions = rows.map((row, index) => threadToUsage(row, index, sessionFiles, options, importedModels));
+      return attributeSubagentsToParentSurfaces(sessions, rows);
+    });
   } catch (error) {
     warnings.push(`Unable to read Codex SQLite state at ${statePath}: ${errorMessage(error)}`);
     return [];
-  } finally {
-    db?.close();
   }
 }
 
@@ -240,80 +235,6 @@ function codexParentThreadId(source: string | undefined): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function openCodexStateDatabase(statePath: string, warnings: string[]): Database.Database {
-  try {
-    return new Database(statePath, { readonly: true, fileMustExist: true });
-  } catch (error) {
-    if (isNativeSqliteMismatch(error) && attemptNativeSqliteRebuild(warnings)) {
-      return new Database(statePath, { readonly: true, fileMustExist: true });
-    }
-    throw error;
-  }
-}
-
-function attemptNativeSqliteRebuild(warnings: string[]): boolean {
-  if (nativeSqliteRebuildAttempted || process.env.REPOSPEND_SKIP_NATIVE_REBUILD === "1") return false;
-  nativeSqliteRebuildAttempted = true;
-
-  const packageRoot = findRepoSpendPackageRoot();
-  if (!packageRoot) {
-    warnings.push("Codex SQLite native module mismatch detected, but RepoSpend could not locate its package root for an automatic rebuild.");
-    return false;
-  }
-
-  const packageManager = fs.existsSync(path.join(packageRoot, "pnpm-lock.yaml")) ? "pnpm" : "npm";
-  const result = spawnSync(packageManager, ["rebuild", "better-sqlite3"], {
-    cwd: packageRoot,
-    encoding: "utf8",
-    stdio: "pipe",
-    timeout: 120_000,
-  });
-  if (result.status === 0) return true;
-
-  const detail = [result.stderr, result.stdout].filter(Boolean).join("\n").split("\n").map((line) => line.trim()).filter(Boolean).slice(-3).join(" ");
-  warnings.push(`Codex SQLite native module mismatch detected. RepoSpend tried to rebuild better-sqlite3 automatically with ${packageManager}, but it failed${exitLabel(result.status)}.${detail ? ` ${detail}` : ""}`);
-  return false;
-}
-
-function findRepoSpendPackageRoot(): string | undefined {
-  const starts = [
-    process.argv[1] ? path.dirname(fs.realpathSync(process.argv[1])) : undefined,
-    path.dirname(fileURLToPath(import.meta.url)),
-    process.cwd(),
-  ].filter((item): item is string => Boolean(item));
-  for (const start of starts) {
-    const root = findPackageRootNamedRepoSpend(start);
-    if (root) return root;
-  }
-  return undefined;
-}
-
-function findPackageRootNamedRepoSpend(start: string): string | undefined {
-  let current = path.resolve(start);
-  while (true) {
-    const packagePath = path.join(current, "package.json");
-    if (fs.existsSync(packagePath)) {
-      try {
-        const packageJson = JSON.parse(fs.readFileSync(packagePath, "utf8")) as { name?: unknown };
-        if (packageJson.name === "repospend") return current;
-      } catch {
-        // Keep walking; a malformed package.json should not stop a scan.
-      }
-    }
-    const parent = path.dirname(current);
-    if (parent === current) return undefined;
-    current = parent;
-  }
-}
-
-function isNativeSqliteMismatch(error: unknown): boolean {
-  return errorMessage(error).includes("NODE_MODULE_VERSION");
-}
-
-function exitLabel(status: number | null): string {
-  return status === null ? "" : ` with exit code ${status}`;
 }
 
 function threadToUsage(row: CodexThreadRow, index: number, sessionFiles: Map<string, string>, options: CodexAdapterOptions, importedModels = new Map<string, ImportedModel>()): NormalizedUsage {
@@ -1060,11 +981,5 @@ function timestampMs(value: unknown): number | undefined {
 }
 
 function errorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  if (message.includes("NODE_MODULE_VERSION") && message.includes("better_sqlite3.node")) {
-    const builtAbi = message.match(/NODE_MODULE_VERSION\s+(\d+)/)?.[1] ?? "unknown";
-    const requiredAbi = message.match(/requires\s+NODE_MODULE_VERSION\s+(\d+)/)?.[1] ?? "unknown";
-    return `SQLite native module mismatch: better-sqlite3 was built for Node ABI ${builtAbi}, but RepoSpend is running with ABI ${requiredAbi}. Run "node -p \\"process.version + ' ABI=' + process.versions.modules\\"" in the same terminal you use for RepoSpend, then reinstall or rebuild better-sqlite3 with that same Node version. From source, run "pnpm rebuild:native". For a global npm install, run "npm rebuild -g better-sqlite3" or reinstall RepoSpend.`;
-  }
-  return message;
+  return error instanceof Error ? error.message : String(error);
 }

@@ -24,12 +24,12 @@ const aliases = new Map([
 
 await esbuild.build({
   entryPoints: [path.join(root, "apps", "server", "src", "cli.ts")],
-  outfile: path.join(distDir, "cli.js"),
+  outfile: path.join(distDir, "main.js"),
   bundle: true,
   platform: "node",
   format: "esm",
   target: "node22",
-  external: ["@fastify/static", "better-sqlite3", "fastify"],
+  external: ["@fastify/static", "fastify"],
   plugins: [
     {
       name: "repospend-workspace-aliases",
@@ -42,4 +42,5 @@ await esbuild.build({
   ],
 });
 
+fs.copyFileSync(path.join(root, "scripts", "cli-entry.mjs"), path.join(distDir, "cli.js"));
 fs.chmodSync(path.join(distDir, "cli.js"), 0o755);

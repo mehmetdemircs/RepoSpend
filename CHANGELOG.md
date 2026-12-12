@@ -2,6 +2,14 @@
 
 All notable changes to RepoSpend will be documented in this file.
 
+## 0.2.1
+
+Run `npx repospend` with Node.js 22.12 or newer.
+
+- Use Node’s built-in SQLite reader for Antigravity, OpenCode, Codex and opt-in Cursor. All six automatic sources now work when npm skips dependency install scripts.
+- Remove native rebuilds. SQLite reads use private temporary copies so opening a database cannot create journal files beside your originals.
+- Check the published package layout in CI with install scripts disabled.
+
 ## 0.2.0
 
 - Import Gemini CLI, Antigravity, and OpenCode usage automatically (source ids `gemini-cli`, `antigravity`, `opencode`). SQLite sources are opened read-only without journal or WAL sidecars; malformed, missing, or old-schema files warn instead of stopping the scan. Cursor stays opt-in.

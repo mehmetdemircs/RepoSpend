@@ -8,8 +8,8 @@ Canonical URLs:
 - GitHub: https://github.com/mehmetdemircs/RepoSpend
 - npm: https://www.npmjs.com/package/repospend
 - Package name: repospend
-- Run command: npx --allow-scripts=better-sqlite3 repospend@latest (allow the SQLite installer on npm 12)
-- Current version: 0.2.0 (December 12, 2026)
+- Run command: npx repospend
+- Current version: 0.2.1 (December 12, 2026)
 - GPT-6.3 Astra pricing: https://repospend.com/guides/gpt-6-3-astra-pricing
 - GPT-6.3 Astra vs Claude Fable 5.2: https://repospend.com/guides/gpt-6-3-astra-vs-claude-fable-5-2
 - GPT-6.3 Astra vs GPT-6.2 Sol: https://repospend.com/guides/gpt-6-3-astra-vs-gpt-6-2-sol

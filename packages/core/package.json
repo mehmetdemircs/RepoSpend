@@ -1,6 +1,6 @@
 {
   "name": "@repospend/core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "license": "Apache-2.0",
   "main": "dist/index.js",
@@ -19,11 +19,9 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@repospend/types": "workspace:^",
-    "better-sqlite3": "^12.10.0"
+    "@repospend/types": "workspace:^"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
     "memfs": "^4.51.0"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "repospend",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool across Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode.",
   "license": "Apache-2.0",
   "author": "Mehmet Mustafa Demir",
@@ -37,7 +37,6 @@
   },
   "scripts": {
     "dev": "pnpm --filter @repospend/types --filter @repospend/core build && pnpm --parallel --filter @repospend/server --filter @repospend/web dev",
-    "predev": "pnpm doctor:native",
     "build": "pnpm --filter @repospend/web build && node scripts/build-package.mjs",
     "pack:prepare": "pnpm build",
     "prepack": "pnpm pack:prepare",
@@ -45,8 +44,6 @@
     "lint": "pnpm -r lint",
     "typecheck": "pnpm --filter @repospend/types --filter @repospend/core build && pnpm --stream --filter @repospend/types --filter @repospend/core --filter @repospend/server --filter @repospend/web typecheck",
     "clean": "pnpm -r clean && rm -rf dist web-dist",
-    "rebuild:native": "pnpm rebuild better-sqlite3",
-    "doctor:native": "node scripts/check-native.mjs",
     "media:capture": "node scripts/capture-release-media.mjs",
     "media:producthunt": "node scripts/generate-producthunt-media.mjs",
     "test:e2e": "node scripts/e2e.mjs"
@@ -80,7 +77,6 @@
   "packageManager": "pnpm@10.34.9",
   "dependencies": {
     "@fastify/static": "^10.1.8",
-    "better-sqlite3": "^12.10.0",
     "fastify": "^5.12.7"
   },
   "devDependencies": {

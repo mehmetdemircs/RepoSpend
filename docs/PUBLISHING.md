@@ -4,6 +4,11 @@ These notes are for RepoSpend maintainers.
 
 ## Before Publishing
 
+We recommend Node.js 24 for development and release checks. If you use Node.js
+22.12 or 23.0–23.3, set `NODE_OPTIONS=--experimental-sqlite` in your shell
+before running the development server or tests from source. The published CLI
+handles this automatically.
+
 Run the release checks from the repository root:
 
 ```bash
@@ -11,6 +16,8 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
+node scripts/test-packed.mjs
+pnpm test:e2e
 npm publish --dry-run
 ```
 

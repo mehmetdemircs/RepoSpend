@@ -17,7 +17,7 @@ For product context, domain terms, and UX principles, read `CONTEXT.md` first.
 ## Environment
 
 - Node `>=22.12`, pnpm `10.34.9` (pinned via `packageManager` — use corepack: `corepack enable`).
-- Install scripts are approved only for `better-sqlite3` (native SQLite) and `esbuild` (Vite); keep other dependency build scripts blocked unless the product needs them.
+- Only `esbuild` (Vite) needs a development install script. The shipped CLI uses built-in `node:sqlite` and must work with npm install scripts disabled.
 - Monorepo is plain pnpm workspaces — no turbo/nx. Root scripts orchestrate packages with `pnpm --filter`/`-r`.
 - `pnpm dev` builds `types`+`core`, then runs server + web in parallel via `pnpm --parallel`.
 
@@ -107,7 +107,7 @@ Add adapter code under `packages/core/src/sources`. Convert source-specific data
 - Web/UI: `pnpm --filter @repospend/web lint`, `pnpm --filter @repospend/web typecheck`, and `pnpm --filter @repospend/web build`.
 - Server/API: `pnpm --filter @repospend/server test`, then `pnpm --filter @repospend/server typecheck`.
 - Pricing: change `packages/core/src/pricing.ts` and the reviewed `docs/pricing-data.json` together (the core parity test fails otherwise), then run `node scripts/check-pricing-data.mjs` (`--freshness` for review dates).
-- Release/package changes: also read `docs/PUBLISHING.md`, and run `pnpm build && pnpm test:e2e`.
+- Release/package changes: also read `docs/PUBLISHING.md`, and run `pnpm build && pnpm test:e2e` and `node scripts/test-packed.mjs`. For source tests on Node 22.12 or 23.0–23.3 set `NODE_OPTIONS=--experimental-sqlite`. The packaged launcher handles these versions automatically.
 
 ## UX And Copy
 
