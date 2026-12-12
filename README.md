@@ -1,6 +1,6 @@
 # RepoSpend — local AI coding cost tracker
 
-RepoSpend is a local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool. It supports local Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode usage data (Cursor is opt-in), runs with `npx repospend`, and does not upload prompts, code, transcripts, or usage data.
+RepoSpend is a local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool. It supports local Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode usage data (Cursor is opt-in), runs with `npx`, and does not upload prompts, code, transcripts, or usage data.
 
 [![npm version](https://img.shields.io/npm/v/repospend)](https://www.npmjs.com/package/repospend)
 [![npm downloads](https://img.shields.io/npm/dm/repospend)](https://www.npmjs.com/package/repospend)
@@ -61,7 +61,7 @@ Estimates describe local token usage, not your ChatGPT or Codex subscription bil
 - [Token accounting: input, caching, output, and reasoning](docs/token-accounting.md)
 
 ```bash
-npx repospend
+npx --allow-scripts=better-sqlite3 repospend@latest
 ```
 
 RepoSpend opens a local dashboard, usually at
@@ -114,16 +114,17 @@ Everything stays local.
 
 ## Quick Start
 
-Run without installing globally:
+Run without installing globally. The flag lets npm 12 run the native installer for
+`better-sqlite3`, which RepoSpend needs to read Antigravity, OpenCode and Codex SQLite data.
 
 ```bash
-npx repospend
+npx --allow-scripts=better-sqlite3 repospend@latest
 ```
 
 Or install it once:
 
 ```bash
-npm install -g repospend
+npm install -g --allow-scripts=better-sqlite3 repospend@latest
 repospend
 ```
 
@@ -157,8 +158,11 @@ files alone.
 - Optional RTK data if you want token-reduction workflow context
 - Cursor data only if you enable experimental Cursor import
 
-RepoSpend uses `better-sqlite3`, so npm may install a native SQLite package for
-your platform.
+If Antigravity or OpenCode files are found but no sessions import, check
+`npx --allow-scripts=better-sqlite3 repospend@latest doctor`. A previous plain `npx repospend`
+run can leave a cached install without SQLite support. Use the full command
+above, including `@latest`, or use the global install. Older npm versions that
+already run dependency install scripts can use `npx repospend`.
 
 ## What It Shows
 
@@ -309,7 +313,7 @@ complete path.
 Run it with:
 
 ```bash
-npx repospend
+npx --allow-scripts=better-sqlite3 repospend@latest
 ```
 
 RepoSpend starts a localhost dashboard, usually at

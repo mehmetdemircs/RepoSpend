@@ -1,14 +1,14 @@
 # RepoSpend
 
 Canonical description:
-RepoSpend is a local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool. It supports local Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode usage data (Cursor is opt-in), runs with `npx repospend`, and does not upload prompts, code, transcripts, or usage data.
+RepoSpend is a local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool. It supports local Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode usage data (Cursor is opt-in), runs with `npx`, and does not upload prompts, code, transcripts, or usage data.
 
 Canonical URLs:
 - Website: https://repospend.com
 - GitHub: https://github.com/mehmetdemircs/RepoSpend
 - npm: https://www.npmjs.com/package/repospend
 - Package name: repospend
-- Run command: npx repospend
+- Run command: npx --allow-scripts=better-sqlite3 repospend@latest (allow the SQLite installer on npm 12)
 - Current version: 0.2.0 (December 12, 2026)
 - GPT-6.3 Astra pricing: https://repospend.com/guides/gpt-6-3-astra-pricing
 - GPT-6.3 Astra vs Claude Fable 5.2: https://repospend.com/guides/gpt-6-3-astra-vs-claude-fable-5-2
