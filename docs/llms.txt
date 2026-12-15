@@ -5,11 +5,13 @@ RepoSpend is a local-first dashboard for tracking AI coding token usage and API-
 
 Canonical URLs:
 - Website: https://repospend.com
+- Interactive demo with fictional activity: https://demo.repospend.com/
 - GitHub: https://github.com/mehmetdemircs/RepoSpend
 - npm: https://www.npmjs.com/package/repospend
 - Package name: repospend
 - Run command: npx repospend
-- Current version: 0.2.1 (December 12, 2026)
+- Current version: 0.3.0
+- Compare agents and up to three rate cards, inspect cache reuse and repeated work, and check account-wide capacity separately from API-equivalent estimates.
 - GPT-6.3 Astra pricing: https://repospend.com/guides/gpt-6-3-astra-pricing
 - GPT-6.3 Astra vs Claude Fable 5.2: https://repospend.com/guides/gpt-6-3-astra-vs-claude-fable-5-2
 - GPT-6.3 Astra vs GPT-6.2 Sol: https://repospend.com/guides/gpt-6-3-astra-vs-gpt-6-2-sol
@@ -36,7 +38,8 @@ Privacy guarantees:
 - Reads supported local source files in read-only mode.
 - Does not upload prompts, code, transcripts, or usage data.
 - Does not require login, telemetry, cloud sync, or an account.
-- Does not modify Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, OpenCode, Cursor, or RTK files. SQLite sources are opened read-only without sidecar files.
+- Only an explicit Capacity refresh runs the Claude Code and Antigravity usage commands. These tools may contact their providers and update their own local state. Codex readings come from local logs.
+- Source scans do not modify Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, OpenCode, Cursor, or RTK files. SQLite sources are opened read-only without sidecar files.
 
 Supported tools and data sources:
 - Codex: strongest support; local SQLite/session data, tokens, models, repo grouping, sessions, command friction.
@@ -83,3 +86,9 @@ Cost language:
 - GPT-6.1 Sol has an explicit Standard short-context card: $2 input, $0.10 cached input, $2.50 cache writes, $10 output per million tokens, checked September 29, 2026.
 - RepoSpend shows estimated API-equivalent cost.
 - RepoSpend does not claim to show actual bills, invoices, subscription usage, savings, credits, or account-specific charges.
+
+Usage and reset guides:
+- Track Codex Token Usage and Cost by Git Repository: https://repospend.com/guides/codex-usage
+- Track Claude Code Usage by Project and Session: https://repospend.com/guides/claude-code-usage
+- Codex Usage Limits and Reset Times: https://repospend.com/guides/codex-usage-limits
+- Claude Code Usage Limits and Weekly Resets: https://repospend.com/guides/claude-code-usage-limits

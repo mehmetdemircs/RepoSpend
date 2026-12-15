@@ -1,3 +1,4 @@
+import { attachSignals } from "../efficiency.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,7 +29,7 @@ interface CodexThreadRow {
 type ImportedModel = { model: string; provider: string | undefined };
 
 // v4: request usages carry timestamps for historical repricing.
-const codexSessionCacheVersion = "codex-session-v8";
+const codexSessionCacheVersion = "codex-session-v12";
 
 interface SessionTokenBreakdown extends CodexTokenAggregation {
   id: string | undefined;
@@ -417,6 +418,7 @@ function readStandaloneSessions(sessionFiles: Map<string, string>, options: Code
 
 function sessionEstimate(requestUsages: CodexRequestUsage[], fallbackModel: string | undefined, pricing: PricingTable): { result: PricedRequests; pricingRequests: PricingRequest[] } {
   const pricingRequests: PricingRequest[] = requestUsages.map((request) => ({
+    signals: request.signals,
     model: request.model ?? fallbackModel,
     inputTokens: request.inputTokens,
     cachedInputTokens: request.cachedInputTokens,
@@ -595,6 +597,7 @@ function readSessionBreakdown(filePath: string): SessionTokenBreakdown {
       ...tokenAggregation,
       warnings: [...breakdown.warnings, ...tokenAggregation.warnings],
     });
+    attachSignals(records,breakdown.requestUsages,breakdown.cwd ?? "");
     Object.assign(breakdown, analyzeAgentFriction(records, breakdown.totalTokens));
   } catch (error) {
     const message = `unable_to_read_session_file:${errorMessage(error)}`;

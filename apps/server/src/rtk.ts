@@ -148,7 +148,7 @@ function percentFromText(value?: string): number | undefined {
 }
 
 function commandRows(lines: string[]): RtkCommand[] {
-  const start = lines.findIndex((line) => line.trim() === "By Command");
+  const start = lines.findIndex((line) => line.trim() === "By Command" || line.trim() === "By Command (unfiltered)");
   const end = lines.findIndex((line, index) => index > start && line.trim() === "Recent Commands");
   if (start < 0) return [];
   return lines

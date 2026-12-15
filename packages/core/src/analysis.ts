@@ -1,3 +1,4 @@
+import { efficiency } from "./efficiency-report.js";
 import type {
   AnalysisCost,
   AnalysisGranularity,
@@ -49,7 +50,7 @@ export interface CostAnalysisInput {
   weeklySessions?: NormalizedUsage[];
   pricing: PricingTable;
   pricingMode?: AnalysisPricingMode;
-  whatIf?: { targetModel: string; replayModels?: string[] };
+  whatIf?: { targetModel: string; compare?: string[]; replayModels?: string[] };
   /** End of the "current" week. Defaults to now. */
   weekEndMs?: number;
   commits?: CommitInput;
@@ -101,6 +102,10 @@ export function buildCostAnalysis(input: CostAnalysisInput): CostAnalysisRespons
     whatIf: input.whatIf && whatIfModels.includes(input.whatIf.targetModel)
       ? simulateWhatIf(items, costs, pricing, mode, input.whatIf.targetModel, input.whatIf.replayModels ?? [])
       : undefined,
+    comparisons: input.whatIf && whatIfModels.includes(input.whatIf.targetModel)
+      ? [...new Set(input.whatIf.compare)].filter(id => id !== input.whatIf?.targetModel && whatIfModels.includes(id))
+          .slice(0, 2).map(id => simulateWhatIf(items, costs, pricing, mode, id, input.whatIf?.replayModels ?? []))
+      : [],
     whatIfModels,
     cache: cacheInsights(items, costs, pricing, mode),
     weekly: weeklyChange(weeklyItems, weeklyCosts, input.weekEndMs ?? (input.now ?? new Date()).getTime()),
@@ -618,4 +623,15 @@ function quantile(sorted: number[], q: number): number | undefined {
 
 function round(value: number): number {
   return Number((value + Number.EPSILON).toFixed(6));
+}
+
+// Efficiency has no weekly lookback, alternate model replay or Git dependency.
+export function buildEfficiency(sessions: NormalizedUsage[], pricing: PricingTable) {
+  const items = sessions.flatMap(sessionAnalysisItems);
+  const { costs } = priceItems(items, pricing, "current");
+  return {
+    totals: costTotals(items, costs),
+    cache: cacheInsights(items, costs, pricing, "current"),
+    efficiency: efficiency(sessions, items, costs),
+  };
 }

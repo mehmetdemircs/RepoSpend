@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { repospendHome } from "./pricing.js";
+import { repospendHome } from "./pricing-storage.js";
 
 const activeCacheVersion = "parse-v2";
 let preparedCacheRoot: string | undefined;

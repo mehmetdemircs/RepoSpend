@@ -2,7 +2,14 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: "sample-week",
+    apply: "serve",
+    transformIndexHtml(html) {
+      return process.env.REPOSPEND_DEMO_DATA === "lotr"
+        ? html.replace("<html ", `<html data-demo-now="${Date.parse("2026-12-15T23:59:59.999Z")}" `) : html;
+    },
+  }],
   build: {
     chunkSizeWarningLimit: 800,
   },

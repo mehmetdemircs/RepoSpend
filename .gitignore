@@ -4,6 +4,7 @@
 node_modules
 dist
 web-dist
+apps/web/demo-dist/
 marketing/
 coverage
 .DS_Store

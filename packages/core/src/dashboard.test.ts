@@ -3,6 +3,14 @@ import { buildDashboardSnapshot, buildRepoRollups, buildUsageHealth } from "./in
 import type { NormalizedUsage } from "@repospend/types";
 
 describe("dashboard snapshot", () => {
+  it("repairs split emoji in cached previews without changing valid pairs or the source", () => {
+    const session = usage({ totalTokens: 10, promptTimeline: [{ role: "user", text: "🐱\uD83D" }] });
+    const snapshot = buildDashboardSnapshot({ sources: [], sourceStats: [], sessions: [session] });
+    expect(snapshot.sessions[0]?.promptTimeline?.[0]?.text).toBe("🐱\uFFFD");
+    expect(snapshot.repos[0]?.sessions[0]?.promptTimeline?.[0]?.text).toBe("🐱\uFFFD");
+    expect(session.promptTimeline?.[0]?.text).toBe("🐱\uD83D");
+  });
+
   it("owns filtered sessions, skipped zero-token sessions, repo rollups, and health", () => {
     const sessions = [
       usage({ id: "a", repoRoot: "/repo/a", repoName: "A", totalTokens: 1_000_000, fileEditCount: 2, estimatedCostUsd: 2, startedAt: "2026-05-18T10:00:00.000Z" }),
@@ -19,6 +27,7 @@ describe("dashboard snapshot", () => {
 
     expect(dashboard.sessions.map((session) => session.id)).toEqual(["a", "b"]);
     expect(dashboard.skippedZeroTokenSessions).toBe(1);
+    expect(dashboard.modelDays).toEqual([{ model:"gpt-5", days:[{id:"2026-05-18", totalTokens:1500000}] }]);
     expect(dashboard.repos).toHaveLength(1);
     expect(dashboard.repos[0]?.fileEditCount).toBe(2);
     expect(dashboard.repos[0]?.failedCommandCount).toBe(2);

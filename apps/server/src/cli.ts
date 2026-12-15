@@ -11,7 +11,8 @@ const [command = "serve", ...args] = process.argv.slice(2);
 try {
   if (command === "--help" || command === "-h" || command === "help") {
     printHelp();
-  } else if (command === "serve") {
+  } else if (command === "serve" || command === "demo") {
+    if (command === "demo") process.env.REPOSPEND_DEMO_DATA = "lotr";
     const requestedPort = Number(process.env.REPOSPEND_PORT ?? 2005);
     const { url, port } = await startServer({ port: requestedPort, serveWeb: true });
     if (port !== requestedPort) console.log(`Port ${requestedPort} is already in use; using ${port} instead.`);
@@ -113,6 +114,7 @@ function sourcePrimaryDataFound(source: ReturnType<typeof readDashboardData>["so
 function printHelp(): void {
   console.log(`RepoSpend commands:
   repospend serve
+  repospend demo   Open the dashboard with fictional data, without scanning local activity
   repospend doctor
   repospend scan
   repospend by-repo
@@ -122,6 +124,8 @@ function printHelp(): void {
   repospend by-app
   repospend export --format json
   repospend export --format csv
+
+Interactive demo: https://demo.repospend.com/ (fictional data, no installation)
 
 Options:
   --source all|codex|claude|copilot|antigravity|gemini-cli|opencode|cursor

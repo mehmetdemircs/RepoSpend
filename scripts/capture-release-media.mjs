@@ -1,30 +1,34 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
-const viewport = { width: 2560, height: 1440 };
+const viewport = { width: 2048, height: 1152 };
 const outputDir = path.resolve("docs/screenshots");
 const baseUrl = process.env.REPOSPEND_CAPTURE_URL ?? "http://localhost:2005";
 const dependencyCommand = "REPOSPEND_DEMO_DATA=lotr pnpm dev";
 const captureCommand = "REPOSPEND_DEMO_DATA=lotr pnpm media:capture";
 
 const stills = [
-  { file: "dashboard-overview.png", path: "/?range=all" },
-  { file: "repos-view.png", path: "/repos?range=all" },
-  { file: "repo-detail.png", path: "/repos/%2Fdemo%2Fmiddle-earth%2Fone-ring-infra?range=all" },
-  { file: "models-view.png", path: "/models?range=all" },
-  { file: "sessions-view.png", path: "/sessions?range=all" },
-  { file: "session-detail.png", path: "/sessions/lotr-session-004?range=all" },
-  { file: "agent-friction.png", path: "/agent-friction?range=all" },
+  { file: "dashboard-overview.png", path: "/?range=custom&from=2026-12-09&to=2026-12-15" },
+  { file: "capacity.png", path: "/capacity" },
+  { file: "efficiency.png", path: "/efficiency" },
+  { file: "agents.png", path: "/agents?range=custom&from=2026-12-09&to=2026-12-15" },
+  { file: "cost-lab.png", path: "/cost-lab?range=custom&from=2026-12-09&to=2026-12-15" },
+  { file: "repos-view.png", path: "/repos?range=custom&from=2026-12-09&to=2026-12-15" },
+  { file: "repo-detail.png", path: "/repos/%2Fdemo%2Fmiddle-earth%2Fone-ring-infra?range=custom&from=2026-12-09&to=2026-12-15" },
+  { file: "models-view.png", path: "/models?range=custom&from=2026-12-09&to=2026-12-15" },
+  { file: "sessions-view.png", path: "/sessions?range=custom&from=2026-12-09&to=2026-12-15" },
+  { file: "session-detail.png", path: "/sessions/lotr-session-001?range=custom&from=2026-12-09&to=2026-12-15" },
+  { file: "agent-friction.png", path: "/agent-friction?range=custom&from=2026-12-09&to=2026-12-15" },
 ];
 
 const gifs = [
   {
     file: "overview-sessions-tour.gif",
     steps: [
-      { path: "/?range=all", hold: 5 },
+      { path: "/?range=custom&from=2026-12-09&to=2026-12-15", hold: 5 },
       { scrollTo: 560, frames: 6 },
-      { path: "/repos?range=all", hold: 5 },
-      { path: "/sessions?range=all", hold: 7 },
+      { path: "/repos?range=custom&from=2026-12-09&to=2026-12-15", hold: 5 },
+      { path: "/sessions?range=custom&from=2026-12-09&to=2026-12-15", hold: 7 },
     ],
   },
 ];
@@ -47,7 +51,9 @@ await fs.mkdir(outputDir, { recursive: true });
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext({
   viewport,
-  deviceScaleFactor: 1,
+  deviceScaleFactor: 1.25,
+  locale: "en-US",
+  timezoneId: "UTC",
   colorScheme: "dark",
 });
 await context.addInitScript(() => {
@@ -55,15 +61,32 @@ await context.addInitScript(() => {
 });
 
 const page = await context.newPage();
+// Compare two complete UTC weeks regardless of when the release media is regenerated.
+await page.clock.setFixedTime(new Date("2026-12-16T00:00:00Z"));
 
 try {
   for (const still of stills) {
     await goto(page, still.path);
+    if (still.file === "cost-lab.png") {
+      for (const [index, model] of ["gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon"].entries()) {
+        const name = index ? "Compare model " + (index + 1) : "As if it ran on";
+        await page.getByRole("combobox", { name }).fill(model);
+        await page.getByRole("option", { name: new RegExp("^" + model + " ") }).click();
+        await page.locator(".sim-row").nth(index).waitFor();
+      }
+      await page.evaluate(() => window.scrollTo(0, 0));
+    }
     await page.screenshot({
       path: path.join(outputDir, still.file),
       fullPage: false,
       animations: "disabled",
     });
+    if (still.file === "dashboard-overview.png") {
+      await page.getByText("7 active days", { exact: true }).first().waitFor();
+      await page.getByRole("button", { name: "Split by agent" }).click();
+      await page.locator(".timeline-chart-panel .recharts-bar-rectangle path").first().waitFor();
+      await page.screenshot({ path: path.join(outputDir, "usage-by-agent.png"), animations: "disabled" });
+    }
     console.log(`wrote ${path.join(outputDir, still.file)}`);
   }
 
@@ -92,15 +115,21 @@ try {
 async function goto(targetPage, urlPath) {
   await targetPage.goto(new URL(urlPath, baseUrl).toString(), { waitUntil: "networkidle" });
   await targetPage.waitForSelector(".app-shell");
-  await targetPage.waitForFunction(() => !document.body.innerText.includes("Loading local usage"));
+  await targetPage.waitForFunction(() => !document.body.innerText.includes("Loading local AI coding usage"));
   await assertDemoContent(targetPage);
   await targetPage.waitForTimeout(350);
 }
 
+function urlIsSummary(page) {
+  return ["/capacity", "/efficiency", "/cost-lab", "/models", "/agent-friction", "/agents"].includes(new URL(page.url()).pathname);
+}
+
 async function assertDemoContent(targetPage) {
   const bodyText = await targetPage.locator("body").innerText();
-  const demoSignals = ["/demo/middle-earth", "Middle-earth", "one-ring-infra", "shire-mobile", "lotr-session"];
-  if (!demoSignals.some((signal) => bodyText.includes(signal))) {
+  const demoSignals = ["/demo/middle-earth", "Middle-earth", "one-ring-infra", "shire-mobile", "palantir event stream", "lotr-session"];
+  const { repos } = await (await targetPage.request.get(new URL("/api/dashboard",baseUrl).href)).json();
+  if (!repos?.length || !repos.every(repo => repo.id.startsWith("/demo/middle-earth/")) ||
+      (!urlIsSummary(targetPage) && !demoSignals.some(signal => bodyText.includes(signal)))) {
     throw new Error(`Release media capture requires the LOTR demo dataset. Start the app with:\n\n  ${dependencyCommand}\n\nThen run:\n\n  ${captureCommand}\n`);
   }
 }

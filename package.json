@@ -1,7 +1,7 @@
 {
   "name": "repospend",
-  "version": "0.2.1",
-  "description": "Local-first dashboard for tracking AI coding token usage and API-equivalent spend by repository, session, model, and tool across Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, and OpenCode.",
+  "version": "0.3.0",
+  "description": "Track AI coding tokens and estimated costs by Git repository, agent and model. Local dashboard for Codex, Claude Code, Copilot, Gemini CLI, Antigravity and OpenCode.",
   "license": "Apache-2.0",
   "author": "Mehmet Mustafa Demir",
   "type": "module",
@@ -13,7 +13,7 @@
   "bugs": {
     "url": "https://github.com/mehmetdemircs/RepoSpend/issues"
   },
-  "homepage": "https://github.com/mehmetdemircs/RepoSpend#readme",
+  "homepage": "https://repospend.com/",
   "bin": {
     "repospend": "dist/cli.js"
   },
@@ -38,6 +38,8 @@
   "scripts": {
     "dev": "pnpm --filter @repospend/types --filter @repospend/core build && pnpm --parallel --filter @repospend/server --filter @repospend/web dev",
     "build": "pnpm --filter @repospend/web build && node scripts/build-package.mjs",
+    "build:demo": "pnpm --filter @repospend/types build && pnpm --filter @repospend/web exec vite build --config vite.demo.config.ts",
+    "preview:demo": "pnpm --filter @repospend/web exec vite preview --config vite.demo.config.ts",
     "pack:prepare": "pnpm build",
     "prepack": "pnpm pack:prepare",
     "test": "pnpm --filter @repospend/types --filter @repospend/core build && pnpm -r test",
@@ -46,6 +48,7 @@
     "clean": "pnpm -r clean && rm -rf dist web-dist",
     "media:capture": "node scripts/capture-release-media.mjs",
     "media:producthunt": "node scripts/generate-producthunt-media.mjs",
+    "test:demo": "node scripts/test-demo.mjs",
     "test:e2e": "node scripts/e2e.mjs"
   },
   "keywords": [

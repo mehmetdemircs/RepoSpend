@@ -38,6 +38,7 @@ interface ExtractedTokenUsage {
 }
 
 export interface CodexRequestUsage {
+  signals?: import("@repospend/types").ToolSignals;
   /** Model active for this request when the log records one; falls back to the session model at pricing time. */
   model: string | undefined;
   /** Exact request input size when this entry is a single API request; undefined when it is an aggregate snapshot. */

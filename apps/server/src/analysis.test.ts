@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { CostAnalysisResponse, DashboardResponse } from "@repospend/types";
+import type { CapacityReport, EfficiencyResponse, ReductionReport, CostAnalysisResponse, DashboardResponse } from "@repospend/types";
 import { parseGitLog, readCommitInput, readGitCommits } from "./git-commits.js";
 import { createServer } from "./server.js";
 
@@ -34,6 +34,14 @@ describe("cost analysis API (seeded demo)", () => {
     expect(status).toBe(200);
     expect(dashboard.sessions.some((session) => "pricingRequests" in session)).toBe(false);
     expect(new Set(dashboard.sessions.map((session) => session.sourceClient))).toEqual(new Set(["codex", "claude", "copilot", "antigravity", "gemini-cli", "opencode"]));
+    // The public walkthrough uses these seeded values. Recheck its copy and media when rates change.
+    const demo = dashboard.sessions.filter(session => session.repoName === "one-ring-infra");
+    expect(demo).toHaveLength(3);
+    for (const stats of dashboard.sourceStats) {
+      expect(stats.sessionsImported).toBe(dashboard.sessions.filter(row => row.sourceClient === stats.sourceId).length);
+    }
+    expect(demo.reduce((sum, session) => sum + (session.estimatedCostUsd ?? 0), 0).toFixed(2)).toBe("75.15");
+    expect(demo.find(session => session.id === "lotr-session-001")?.estimatedCostUsd?.toFixed(2)).toBe("47.17");
     expect(body.totals.sessionCount).toBe(dashboard.sessions.length);
     expect(body.totals.knownCostUsd).toBeCloseTo(body.totals.dashboardKnownCostUsd, 4);
     expect(body.granularity.request.sessions).toBe(body.totals.sessionCount);
@@ -47,12 +55,67 @@ describe("cost analysis API (seeded demo)", () => {
     expect(body.whatIf).toBeUndefined();
   });
 
+  it("shows a complete demo week with priced sessions and a quieter weekend", async () => {
+    const { body } = await get<DashboardResponse>("/api/dashboard?from=2026-12-09&to=2026-12-15");
+    expect(body.days).toHaveLength(7);
+    expect(body.sessions.every(session => session.estimatedCostUsd !== undefined)).toBe(true);
+    const days = new Map(body.days.map(day => [day.id, day.totalTokens]));
+    expect(days.get("2026-12-14")).toBeGreaterThan(days.get("2026-12-13")!);
+  });
+
+  it("uses simulated account windows and filtered diagnostic evidence", async () => {
+    const { body: capacity } = await get<CapacityReport>("/api/capacity");
+    expect(new Set(capacity.windows.filter(w => w.window === "Weekly").map(w => w.provider)).size).toBe(3);
+    expect(capacity.windows.every(w => w.reset && w.reset > w.observed)).toBe(true);
+    const scope = "?repo=one-ring-infra&from=2026-12-09&to=2026-12-15";
+    const { body: report } = await get<EfficiencyResponse>("/api/efficiency" + scope);
+    expect(report.totals.knownCostUsd).toBeCloseTo(75.15, 2);
+    expect(report.efficiency.tracked).toBeGreaterThan(0);
+    const { body: rtk } = await get<ReductionReport>("/api/rtk" + scope);
+    expect(rtk.repos.map(row => row.label)).toEqual(["one-ring-infra"]);
+    expect(rtk.total.oversized).toBeGreaterThan(0);
+    expect(rtk.total.eligible).toBeGreaterThan(0);
+  });
+
+  it("rejects stale browser tabs in either direction before reading or writing data", async () => {
+    const app = createServer({ serveWeb: false });
+    try {
+      for (const mode of ["local", "demo"]) {
+        if (mode === "demo") delete process.env.REPOSPEND_DEMO_DATA;
+        for (const url of ["/api/dashboard", "/api/capacity", "/api/efficiency", "/api/rtk", "/api/analysis", "/api/export.json"]) {
+          const reply = await app.inject({ url, headers: { "x-repospend-mode": mode } });
+          expect(reply.statusCode).toBe(409);
+        }
+        const response = await app.inject({ method: "DELETE", url: "/api/settings/local-data", headers: { "x-repospend-mode": mode } });
+        expect(response.statusCode).toBe(409);
+      }
+    } finally { await app.close(); }
+  });
+
+  it("exports only demo sessions and refuses writes to local settings", async () => {
+    const app = createServer({ serveWeb: false });
+    try {
+      for (const ext of ["csv", "json"]) {
+        const response = await app.inject({ url: "/api/export." + ext + "?repo=one-ring-infra" });
+        expect(response.body).toContain("one-ring-infra");
+        expect(response.body).not.toContain("pricingRequests");
+        expect(response.body).not.toContain("shire-mobile");
+      }
+      for (const key of ["pricing", "config", "cache", "local-data"]) {
+        const response = await app.inject({ method: ["pricing", "config"].includes(key) ? "PUT" : "DELETE",
+          url: "/api/settings/" + key, headers: { host: "localhost:2005", origin: "http://localhost:2005" } });
+        expect(response.statusCode).toBe(403);
+        expect(response.body).toContain("read-only");
+      }
+    } finally { await app.close(); }
+  });
+
   it("simulates a target model, switches to historical pricing, and keeps filters", async () => {
-    const { body } = await get<CostAnalysisResponse>("/api/analysis?whatIf=gpt-6.2-astra&whatIfFrom=GPT-5.4&pricing=historical&source=codex");
+    const { body } = await get<CostAnalysisResponse>("/api/analysis?whatIf=gpt-6.2-sol&whatIfFrom=gpt-6.3-astra&pricing=historical&source=codex");
 
     expect(body.pricingMode).toBe("historical");
-    expect(body.whatIf?.targetModel).toBe("gpt-6.2-astra");
-    expect(body.whatIf?.rows.map((row) => row.model)).toEqual(["GPT-5.4"]);
+    expect(body.whatIf?.targetModel).toBe("gpt-6.2-sol");
+    expect(body.whatIf?.rows.map((row) => row.model)).toEqual(["gpt-6.3-astra"]);
     expect(body.cache.bySource.map((row) => row.id)).toEqual(["codex"]);
   });
 
@@ -84,7 +147,8 @@ describe("git commit reader", () => {
     execFileSync("git", ["init", "-q", repo]);
     fs.writeFileSync(path.join(repo, "a.txt"), "a");
     execFileSync("git", ["-C", repo, "add", "a.txt"]);
-    execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Add a"], { env });
+    // Keep background Git maintenance from racing the read-only file snapshot.
+    execFileSync("git", ["-C", repo, "-c", "maintenance.auto=false", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Add a"], { env });
   });
 
   afterEach(() => {

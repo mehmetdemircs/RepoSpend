@@ -1,10 +1,17 @@
-import { createHash } from "node:crypto";
-import { buildCostAnalysis, buildDashboardSnapshot, calculateRequestCostsUsd, commitScanTargets, filterUsage, isDashboardVisibleSession, upperBound, type GitCommit } from "@repospend/core";
+import { buildEfficiency, buildCostAnalysis, buildDashboardSnapshot, calculateRequestCostsUsd, commitScanTargets, filterUsage, isDashboardVisibleSession, upperBound, type GitCommit } from "@repospend/core";
 import type { CostAnalysisResponse, DashboardSnapshot, NormalizedUsage, PricingRequest, UsageFilters } from "@repospend/types";
-import { displaySessions, type AnalysisReadOptions, type DashboardReadOptions } from "../data.js";
+import { displaySessions, type AnalysisReadOptions, type DashboardReadOptions } from "../dashboard-query.js";
 import { baseDate, demoInputs, demoPricing, demoSources, demoSourceStats, type DemoSessionInput } from "./fixtures.js";
 
-export { readDemoRtkGain } from "./rtk.js";
+import { demoGain, demoReductions } from "./rtk.js";
+
+export function readDemoRtkGain() { return demoGain(demoSessions); }
+export function readDemoReductions(filters: UsageFilters) { return demoReductions(demoSessions, filters); }
+
+export function readDemoEfficiency(filters: UsageFilters, options: DashboardReadOptions) {
+  const sessions = filterUsage(displaySessions(demoSessions, options), filters, demoPricing).filter(isDashboardVisibleSession);
+  return buildEfficiency(sessions, demoPricing);
+}
 
 export function demoModeEnabled(): boolean {
   return process.env.REPOSPEND_DEMO_DATA === "lotr";
@@ -34,7 +41,7 @@ export async function readDemoCostAnalysis(filters: UsageFilters = {}, options: 
     weeklySessions,
     pricing: demoPricing,
     pricingMode: options.pricingMode,
-    ...(options.whatIfModel ? { whatIf: { targetModel: options.whatIfModel, replayModels: options.whatIfFrom ?? [] } } : {}),
+    ...(options.whatIfModel ? { whatIf: { targetModel: options.whatIfModel, compare: options.compare ?? [], replayModels: options.whatIfFrom ?? [] } } : {}),
     weekEndMs,
     commits: { byRepo: new Map(targets.repos.map(({ repoRoot }) => [repoRoot, demoCommits.get(repoRoot) ?? []])), reposConsidered: targets.reposConsidered, reposSkipped: 0, windowHours: 24 },
     now: new Date(weekEndMs),
@@ -45,7 +52,7 @@ export async function readDemoCostAnalysis(filters: UsageFilters = {}, options: 
 const demoCommits = demoSessions.reduce((commits, session) => {
   if (!session.fileEditCount || !session.endedAt || session.sessionOutcome === "failed") return commits;
   const commit: GitCommit = {
-    sha: createHash("sha1").update(session.id).digest("hex"),
+    sha: session.id.replace(/\D/g, "").padEnd(40, "0"),
     committedAtMs: Date.parse(session.endedAt) + 4 * 60_000,
     subject: session.title ?? "Demo commit",
   };
@@ -68,6 +75,19 @@ function demoRequests(input: DemoSessionInput, start: string): PricingRequest[] 
       timestamp: new Date(Date.parse(start) + ((index + 0.5) / count) * input.durationMinutes * 60_000).toISOString(),
       sourceClient: input.sourceClient,
     };
+    request.ordinal = index;
+    if (input.sourceClient === "codex" || input.sourceClient === "claude") {
+      const retry = index === 1 && !!input.repeatedClusters;
+      request.effort = input.durationMinutes > 50 ? "high" : "medium";
+      request.signals = {
+        effort: request.effort, opaqueCalls: 0,
+        reads: input.reads > index ? [input.repo + "/file-" + (retry ? 0 : index)] : [],
+        commands: input.commands > index ? [input.repo + "/check-" + (retry ? 0 : index)] : [],
+        large: index === 0 && input.tools > 35 ? 1 : 0,
+        errors: index === 0 ? input.importantFailures ?? 0 : 0,
+        compactions: index === count - 1 && input.durationMinutes > 90 ? 1 : 0,
+      };
+    }
     if (input.cacheWriteTokens) request.cacheCreationInputTokens = part(input.cacheWriteTokens, index);
     return request;
   });

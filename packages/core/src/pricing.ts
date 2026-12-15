@@ -1,7 +1,4 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { isUsableModelPricing, normalizePricingModelId, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type RepoSpendConfig, type SourceClient } from "@repospend/types";
+import { isUsableModelPricing, normalizePricingModelId, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type SourceClient } from "@repospend/types";
 
 export type { ModelPricing } from "@repospend/types";
 
@@ -230,20 +227,6 @@ const legacyFullTableModelIds = [
   "claude-haiku-4-5", "claude-3-5-haiku",
 ] as const;
 
-export function loadPricingTable(pricingPath?: string): PricingTable {
-  if (!pricingPath) {
-    return defaultPricing;
-  }
-
-  try {
-    const resolved = path.resolve(pricingPath);
-    const stored = JSON.parse(fs.readFileSync(resolved, "utf8")) as PricingTable;
-    return { ...defaultPricing, ...migrateLegacyBundledPricing(stored) };
-  } catch {
-    return defaultPricing;
-  }
-}
-
 export function pricingOverrides(pricing: PricingTable): PricingTable {
   return Object.fromEntries(
     Object.entries(pricing).filter(([model, modelPricing]) => {
@@ -253,7 +236,7 @@ export function pricingOverrides(pricing: PricingTable): PricingTable {
   );
 }
 
-function migrateLegacyBundledPricing(stored: PricingTable): PricingTable {
+export function migrateLegacyBundledPricing(stored: PricingTable): PricingTable {
   const isLegacyFullTable = legacyFullTableModelIds.every((model) => Object.hasOwn(stored, model));
   if (!isLegacyFullTable) return stored;
 
@@ -268,19 +251,6 @@ function pricingEntriesEqual(left: ModelPricing | undefined, right: ModelPricing
   if (!left || !right) return left === right;
   const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
   return [...keys].every((key) => left[key as keyof ModelPricing] === right[key as keyof ModelPricing]);
-}
-
-export function resolvePricingPath(config: RepoSpendConfig = {}): string {
-  return config.pricingPath ? path.resolve(repospendHome(), config.pricingPath) : path.join(repospendHome(), "pricing.json");
-}
-
-export function savePricingTable(pricingPath: string, pricing: PricingTable): void {
-  fs.mkdirSync(path.dirname(pricingPath), { recursive: true });
-  fs.writeFileSync(pricingPath, `${JSON.stringify(pricing, null, 2)}\n`);
-}
-
-export function repospendHome(): string {
-  return process.env.REPOSPEND_HOME || path.join(os.homedir(), ".repospend");
 }
 
 type CostUsage = Pick<NormalizedUsage, "model" | "inputTokens" | "cachedInputTokens" | "cacheCreationInputTokens" | "cacheCreationInputTokens5m" | "cacheCreationInputTokens1h" | "cacheCreationInputTokens30m" | "cacheCreationInputTokens12h" | "outputTokens" | "reasoningTokens">;

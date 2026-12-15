@@ -41,12 +41,12 @@ export function importantCommandFailures(session: Session): number {
   return session.importantCommandFailures ?? session.failedToolCallCount ?? 0;
 }
 
-export function sessionDisplayTitle(session: Session): string {
+export function sessionDisplayTitle(session: Session, fallback?: string): string {
   const explicitTitle = cleanSessionTitleText(session.title?.trim() ?? "");
   if (explicitTitle) return explicitTitle;
   const firstPrompt = session.promptTimeline?.find((item) => item.role === "user" && item.text.trim())?.text.trim();
   if (firstPrompt) return truncateText(cleanSessionTitleText(firstPrompt).replace(/\s+/g, " "), 120);
-  return `Session ${session.id.slice(0, 8)}`;
+  return fallback ?? `Session ${session.id.slice(0, 8)}`;
 }
 
 export function polishCostLanguage(value: string): string {
@@ -204,6 +204,8 @@ export function modelProviderLabel(model: string): string {
   const provider = pricingProvider(model);
   if (provider === "openai") return "OpenAI";
   if (provider === "claude") return "Claude";
+  if (provider === "google") return "Google";
+  if (provider === "copilot") return "GitHub Copilot";
   return "Custom";
 }
 
@@ -212,7 +214,8 @@ type DashboardAction = { label: string; detail: string; icon: React.ReactElement
 export function topDashboardActions(data: ApiData): DashboardAction[] {
   const actions: DashboardAction[] = [];
   const topIssueSession = [...data.sessions].sort((a, b) => importantCommandFailures(b) - importantCommandFailures(a) || b.totalTokens - a.totalTokens)[0];
-  const topRepo = repoRows(data)[0];
+  const byTokens = [...data.repos].sort((a,b) => b.totalTokens - a.totalTokens);
+  const topRepo = byTokens[0];
   const unpriced = data.sessions.filter((session) => session.estimatedCostUsd === undefined && session.totalTokens > 0).length;
   if (topIssueSession && importantCommandFailures(topIssueSession) > 0) {
     actions.push({
@@ -227,8 +230,8 @@ export function topDashboardActions(data: ApiData): DashboardAction[] {
   }
   if (topRepo) {
     actions.push({
-      label: "Inspect top repo / folder",
-      detail: `${topRepo.label} has ${tokens(topRepo.totalTokens)} and ${money(topRepo.estimatedCostUsd)} API-equivalent cost`,
+      label: "Repository concentration",
+      detail: `${topRepo.label} accounts for ${(100*topRepo.totalTokens/Math.max(1,data.summary.totalTokens)).toFixed(1)}% of tokens in this view`,
       icon: <FolderGit2 />,
       tone: "neutral",
       view: "repoDetail",
@@ -246,17 +249,19 @@ export function topDashboardActions(data: ApiData): DashboardAction[] {
   }
   if (actions.length < 3 && data.health.attentionCount > 0) {
     actions.push({
-      label: "Open usage health",
+      label: "Review data quality",
       detail: `${count(data.health.attentionCount, "attention item")} in the current filter`,
       icon: <Info />,
       tone: "attention",
       view: "insights",
     });
   }
-  if (actions.length < 3) {
+  const largest = data.sessions.reduce<Session|undefined>((best,s)=>!best||s.totalTokens>best.totalTokens?s:best,undefined);
+  if (actions.length < 3 && largest && largest.totalTokens>0 && largest.id!==actions[0]?.sessionId) {
     actions.push({
-      label: "Scan recent sessions",
-      detail: `${count(data.sessions.length, "session")} loaded for this filter`,
+      label: "Largest session",
+      sessionId:largest.id,
+      detail: `${largest.repoName} · ${tokens(largest.totalTokens)} · ${money(largest.estimatedCostUsd)}`,
       icon: <Terminal />,
       tone: "good",
       view: "sessions",
@@ -294,7 +299,8 @@ export function topSessionsToReview(sessions: Session[], repo: RepoRow): RepoRev
   add(costSorted[0], "Highest estimated cost");
   add([...sessions].sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0))[0], "Longest duration");
   add(sessions.find((session) => session.sessionOutcome === "partial" || session.sessionOutcome === "failed"), "Partial or failed outcome");
-  add([...sessions].sort((a, b) => importantCommandFailures(b) - importantCommandFailures(a))[0], "Possible failed commands");
+  const failure = [...sessions].sort((a, b) => importantCommandFailures(b) - importantCommandFailures(a))[0];
+  if (failure && importantCommandFailures(failure) > 0) add(failure, "Possible failed commands");
   const tokenOutlier = [...sessions].sort((a, b) => b.totalTokens - a.totalTokens)[0];
   if (tokenOutlier && isTokenOutlier(tokenOutlier, sessions)) add(tokenOutlier, "Unusual token volume");
   return [...picks.values()]
@@ -875,6 +881,9 @@ export function sessionMatchesSearch(session: Session, search: string): boolean 
 
 export function sessionMatchesQuickFilter(session: Session, filter: QuickSessionFilter | ""): boolean {
   if (!filter) return true;
+  if (filter === "long") return (session.durationMs??0)>=3600000;
+  if (filter === "mixed") return (session.modelUsage?.length??0)>1;
+  if (filter === "expensive") return (session.estimatedCostUsd??0)>=10;
   if (filter === "highToken") return session.totalTokens >= 1_000_000;
   if (filter === "failedCommands") return importantCommandFailures(session) > 0;
   if (filter === "noEdits") return (session.fileEditCount ?? 0) === 0;

@@ -1,6 +1,6 @@
 # Data Sources
 
-RepoSpend only reads local files. It never mutates source client data.
+Usage scans read local files without modifying them. An explicit Capacity refresh can run Claude Code and Antigravity usage commands that contact providers and update their own local state.
 
 ## Codex
 
@@ -195,3 +195,11 @@ The Settings page includes a reset action for RepoSpend-owned files under
 `~/.repospend/`. It does not delete or edit anything under source client paths
 such as `~/.codex`, `~/.claude`, `~/.copilot`, `~/.gemini`, `~/.local/share/opencode`, or Cursor
 storage directories.
+
+## Capacity, efficiency and RTK
+
+Capacity checks the latest quota event found in the last 256 KiB of up to 32 recently modified Codex rollouts. This may be an earlier account or an incomplete window. The page marks observations older than 30 minutes stale. Expired readings do not reset to 100%. Explicit refresh runs the installed Claude Code and Antigravity usage commands. They may contact their providers. RepoSpend checks Claude subscription sign-in first, keeps results in server memory and never sends transcripts to these commands. The subscription policy is advisory.
+
+Efficiency associates recognised Codex and Claude tool events with the following timed request in that transcript, falling back to the final request. Matching read ranges and shell commands use local fingerprints. Files may have changed between reads. Cross-client overlap does not establish redundant work. Compaction and command-failure counts on Codex cover whole matched sessions. Retry totals use distinct Antigravity retry usage after normal deduplication. Other clients may not expose retries. A cache drop is a reason to investigate, never a guaranteed saving.
+
+RTK reads a private SQLite snapshot of the standard local history database. Repository and date filters apply to the primary tables. Gross reduction follows the RTK 1.3 rule of excluding commands above 7,500 input tokens and ignoring negative reductions. Signed reduction includes expansions. Linked recalls require a unique eligible origin in the same project and period. Other recoveries are shown separately. Command and hook matches within three seconds are inferred only when unique in both directions. The optional global report from the installed CLI ignores filters. Its command rankings can include oversized commands.

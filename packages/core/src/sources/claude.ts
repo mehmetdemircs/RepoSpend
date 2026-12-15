@@ -1,3 +1,4 @@
+import { attachSignals } from "../efficiency.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -37,6 +38,8 @@ interface ClaudeTokenTotals {
 }
 
 interface ClaudeUsageEvent {
+  ordinal?: number;
+  signals?: import("@repospend/types").ToolSignals;
   timestamp: string | undefined;
   model: string | undefined;
   usage: Record<string, unknown>;
@@ -114,6 +117,8 @@ interface ClaudeSessionFile {
 }
 
 interface ClaudeUsageSelection {
+  parsed: Map<string, ReturnType<typeof parseJsonLines>>;
+  signalIds: Set<string>;
   usageByOccurrence: Map<string, Record<string, unknown>>;
 }
 
@@ -373,6 +378,8 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
     const totals = emptyBreakdown();
     applyUsage(totals, event.usage);
     return {
+      ordinal: event.ordinal,
+      signals: event.signals,
       model: pricingModel, inputTokens: totals.inputTokens, cachedInputTokens: totals.cachedInputTokens,
       cacheCreationInputTokens: totals.cacheCreationInputTokens, cacheCreationInputTokens5m: totals.cacheCreationInputTokens5m,
       cacheCreationInputTokens1h: totals.cacheCreationInputTokens1h, outputTokens: totals.outputTokens,
@@ -399,14 +406,15 @@ function inferClaudeEntrypointFromPath(filePath: string): string | undefined {
 function readClaudeBreakdown(filePath: string, usageSelection: ClaudeUsageSelection): ClaudeSessionBreakdown {
   const breakdown = emptyBreakdown();
   try {
-    const text = fs.readFileSync(filePath, "utf8");
-    const parse = parseJsonLines(text);
+    const parse = usageSelection.parsed.get(filePath) ?? parseJsonLines(fs.readFileSync(filePath, "utf8"));
+    usageSelection.parsed.delete(filePath);
     breakdown.rawEventCount = parse.records.length;
     breakdown.parseErrors = parse.errors;
     breakdown.parseStatus = parse.errors.length ? (parse.records.length ? "partial" : "failed") : "ok";
     for (const [recordIndex, record] of parse.records.entries()) {
       applyClaudeRecord(breakdown, record, usageSelection, occurrenceKey(filePath, recordIndex));
     }
+    attachSignals(parse.records,breakdown.usageEvents,breakdown.cwd ?? "",true,usageSelection.signalIds);
     breakdown.totalTokens = breakdown.inputTokens + breakdown.outputTokens;
   } catch (error) {
     const message = `unable_to_read_session_file:${errorMessage(error)}`;
@@ -447,7 +455,7 @@ function applyClaudeRecord(breakdown: ClaudeSessionBreakdown, record: ClaudeReco
     const selectedUsage = usageTokens > 0 ? usageSelection.usageByOccurrence.get(usageOccurrenceKey) : undefined;
     if (selectedUsage) {
       applyUsage(breakdown, selectedUsage);
-      breakdown.usageEvents.push({ timestamp, model, usage: selectedUsage });
+      breakdown.usageEvents.push({ ordinal: breakdown.usageEvents.length, timestamp, model, usage: selectedUsage });
     }
     applyContentSignals(breakdown, message.content);
   }
@@ -459,10 +467,19 @@ function selectClaudeUsageOccurrences(files: ClaudeSessionFile[]): ClaudeUsageSe
   const usageByOccurrence = new Map<string, Record<string, unknown>>();
   const selectedByDedupKey = new Map<string, { occurrence: string; usage: Record<string, unknown> }>();
 
+  // Reuse a bounded set within this scan only. Deduplication still runs across all files.
+  const parsed: ClaudeUsageSelection["parsed"] = new Map();
+  let remainingBytes = 48 * 1024 * 1024;
   for (const file of files) {
-    let parse: { records: ClaudeRecord[] };
+    let parse: ReturnType<typeof parseJsonLines>;
     try {
-      parse = parseJsonLines(fs.readFileSync(file.filePath, "utf8"));
+      const text = fs.readFileSync(file.filePath, "utf8");
+      parse = parseJsonLines(text);
+      const size = Buffer.byteLength(text);
+      if (size <= remainingBytes) {
+        parsed.set(file.filePath, parse);
+        remainingBytes -= size;
+      }
     } catch {
       continue;
     }
@@ -492,7 +509,7 @@ function selectClaudeUsageOccurrences(files: ClaudeSessionFile[]): ClaudeUsageSe
     usageByOccurrence.set(selected.occurrence, selected.usage);
   }
 
-  return { usageByOccurrence };
+  return { parsed, usageByOccurrence, signalIds:new Set() };
 }
 
 function usageDedupKey(record: ClaudeRecord, message: Record<string, unknown>): string | undefined {

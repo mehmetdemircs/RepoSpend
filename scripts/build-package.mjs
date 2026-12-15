@@ -23,8 +23,8 @@ const aliases = new Map([
 ]);
 
 await esbuild.build({
-  entryPoints: [path.join(root, "apps", "server", "src", "cli.ts")],
-  outfile: path.join(distDir, "main.js"),
+  entryPoints: { main: path.join(root, "apps/server/src/cli.ts"), "scan-worker": path.join(root, "apps/server/src/scan-worker.ts") },
+  outdir: distDir,
   bundle: true,
   platform: "node",
   format: "esm",

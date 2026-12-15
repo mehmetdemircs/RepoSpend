@@ -1,3 +1,4 @@
+import { demoNow, preferenceKey } from "./demo";
 import type { DisplaySettings, Filters, FilterSortMode, MetricKey, PickerIcon, PickerOption, RangePreset, Session, Source, UsageGroup } from "./app-types";
 import { chartLimitOptions, defaultDisplaySettings, metricOptions, pageSizeOptions } from "./app-types";
 import { currencyCompact, moneyExact, tokensCompact, tokensExact } from "./format";
@@ -60,7 +61,7 @@ export function buildGroupPickerOptions(groups: UsageGroup[], selected: string[]
 
 export function readFilterSortMode(): FilterSortMode {
   try {
-    return window.localStorage.getItem("repospend.filterSortMode") === "name" ? "name" : "usage";
+    return window.localStorage.getItem(preferenceKey("repospend.filterSortMode")) === "name" ? "name" : "usage";
   } catch {
     return "usage";
   }
@@ -68,7 +69,7 @@ export function readFilterSortMode(): FilterSortMode {
 
 export function readDisplaySettings(): DisplaySettings {
   try {
-    const parsed = JSON.parse(window.localStorage.getItem("repospend.displaySettings.v2") ?? "{}") as Partial<DisplaySettings>;
+    const parsed = JSON.parse(window.localStorage.getItem(preferenceKey("repospend.displaySettings.v2")) ?? "{}") as Partial<DisplaySettings>;
     const chartGroupLimit = chartLimitOptions.includes(parsed.chartGroupLimit ?? 0) ? parsed.chartGroupLimit! : defaultDisplaySettings.chartGroupLimit;
     const tablePageSize = pageSizeOptions.includes(parsed.tablePageSize ?? 0) ? parsed.tablePageSize! : defaultDisplaySettings.tablePageSize;
     const splitSourceApps = typeof parsed.splitSourceApps === "boolean" ? parsed.splitSourceApps : defaultDisplaySettings.splitSourceApps;
@@ -88,7 +89,7 @@ export function uniquePickerOptions(options: PickerOption[]): PickerOption[] {
 }
 
 export function presetRange(preset: RangePreset): Pick<Filters, "from" | "to"> {
-  const now = new Date();
+  const now = demoNow ? new Date(demoNow) : new Date();
   const rollingHours: Partial<Record<RangePreset, number>> = {
     lastHour: 1,
     last6: 6,
@@ -110,7 +111,7 @@ export function presetRange(preset: RangePreset): Pick<Filters, "from" | "to"> {
   const days = rollingDays[preset];
   if (days) {
     return {
-      from: dateOnly(new Date(now.getTime() - days * 24 * 60 * 60 * 1000)),
+      from: dateOnly(new Date(now.getTime() - (demoNow ? days - 1 : days) * 24 * 60 * 60 * 1000)),
       to: dateOnly(now),
     };
   }

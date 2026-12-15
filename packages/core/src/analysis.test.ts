@@ -54,7 +54,7 @@ describe("cost analysis", () => {
     const analysis = buildCostAnalysis({
       sessions: [usage({ pricingRequests: [original, other] })],
       pricing: defaultPricing,
-      whatIf: { targetModel: "gpt-6.2-astra", replayModels: ["gpt-5.4"] },
+      whatIf: { targetModel: "gpt-6.2-astra", compare:["gpt-6.2-astra","missing-model","gpt-5.4","gpt-5.4","gpt-6.3-astra","gpt-5-mini"], replayModels: ["gpt-5.4"] },
       now,
     });
 
@@ -62,6 +62,8 @@ describe("cost analysis", () => {
     expect(analysis.whatIf?.simulatedCostUsd).toBeCloseTo(4.86, 6);
     expect(analysis.whatIf?.actualCostUsd).toBeCloseTo(calculateRequestCosts([original], defaultPricing).costUsd ?? Number.NaN, 6);
     expect(analysis.whatIf?.targetPriced).toBe(true);
+    expect(analysis.comparisons?.map(r=>r.targetModel)).toEqual(["gpt-5.4","gpt-6.3-astra"]);
+    expect(analysis.comparisons?.every(r=>r.actualCostUsd===analysis.whatIf?.actualCostUsd)).toBe(true);
     expect(analysis.whatIfModels).toContain("gpt-6.2-astra");
     expect(analysis.whatIfModels).not.toContain("gpt-6.2-astra-long-context");
   });

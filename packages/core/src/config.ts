@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { RepoSpendConfig } from "@repospend/types";
-import { repospendHome } from "./pricing.js";
+import { repospendHome } from "./pricing-storage.js";
 
 export function configPath(): string {
   return path.join(repospendHome(), "config.json");

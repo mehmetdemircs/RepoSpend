@@ -4,7 +4,8 @@ RepoSpend is a local-first AI coding usage dashboard. The product promise is rep
 
 ## Current Release
 
-- Version: `0.2.1`
+- Version: `0.3.0`
+- Version 0.3.0 includes Agents, Capacity, Efficiency, searchable Cost lab comparisons and background scans.
 - Gemini CLI, Antigravity, and OpenCode sources, what-if simulator, cache insights, task/commit spend, weekly change drivers, optional historical pricing, and GPT-6.3 Astra pricing released December 12, 2026
 - Scope: early debug release
 - Source clients (automatic): Codex (`codex`), Claude Code (`claude`), GitHub Copilot (`copilot`), Gemini CLI (`gemini-cli`), Antigravity (`antigravity`), OpenCode (`opencode`); Cursor (`cursor`) is opt-in and experimental
@@ -13,14 +14,22 @@ RepoSpend is a local-first AI coding usage dashboard. The product promise is rep
 - Storage: reads Codex from `~/.codex`, Claude Code from local Claude paths, GitHub Copilot from local Copilot paths, Gemini CLI from `~/.gemini/tmp`, Antigravity from `~/.gemini/antigravity-cli`, OpenCode from `~/.local/share/opencode`, and opt-in experimental Cursor data from local Cursor paths; stores RepoSpend-owned local settings and parse cache files under `~/.repospend`
 - License: Apache-2.0
 
+## Interactive demo
+
+The local demo runs with `npx repospend demo`. A separate static build uses the same fictional week, with browser-only filtering, in-memory repricing and simulated capacity. See `docs/PUBLISHING.md` for preview and release checks.
+
 ## Main Navigation
 
 - **Overview**: high-level token, API-equivalent cost, top repo, session, edit, chart, and insight summary.
+- **Agents** groups activity by coding client. A session can represent a subagent or part of a task.
 - **Repos**: primary repo-first analysis. Repo rows open focused `/repos/:repo` detail pages.
 - **Sessions**: searchable, paginated session inventory. Rows open focused `/sessions/:sessionId` detail pages.
-- **Agent Friction**: important command issues separated from harmless non-zero shell exits.
-- **Insights**: actionable health and attention signals.
-- **RTK**: token savings from the local `rtk` command proxy when available.
+- **Models** groups usage by model.
+- **Cost lab** compares API estimates by session, commit and model.
+- **Capacity**: account quota observations, resets and subscription-only guidance.
+- **Diagnostics** groups Command failures, RTK and Data quality. Existing report links still open directly. Overview shows account-wide weekly capacity without requesting new provider readings.
+- **Efficiency**: effort, repeated reads, tool output, cache changes and retries.
+  - **RTK**: token savings from the local `rtk` command proxy when available.
 - **Settings**: pricing assumptions, display settings, data sources, token counting, and privacy notes.
 
 ## Domain Terms

@@ -39,7 +39,7 @@ describe("Cursor adapter", () => {
         "{not valid json",
         JSON.stringify({ type: "assistant_message", sessionId: "session-a", timestamp: "2026-05-18T10:00:02.000Z", model: "gpt-5.1-codex", message: "synthetic Cursor reply", usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 300, reasoning_tokens: 50 } }),
         JSON.stringify({ type: "tool_call", name: "terminal_command", status: "ok" }),
-        JSON.stringify({ type: "tool_call", name: "edit_file", status: "ok" }),
+        JSON.stringify({ type: "tool_call", name: "edit_file", status: "failed" }),
       ].join("\n"),
     );
 
@@ -61,6 +61,8 @@ describe("Cursor adapter", () => {
     expect(session?.parseStatus).toBe("partial");
     expect(session?.parseErrors?.[0]).toContain("jsonl_line_2");
     expect(session?.toolCallCount).toBe(2);
+    expect(session?.failedToolCallCount).toBe(1);
+    expect(session?.importantCommandFailures).toBe(0);
     expect(session?.shellCommandCount).toBe(1);
     expect(session?.fileEditCount).toBe(1);
     expect(session?.promptTimeline).toEqual([

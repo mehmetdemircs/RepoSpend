@@ -83,6 +83,8 @@ function healthSignalContext(input: UsageHealthInput): HealthSignalContext {
   const topSession = [...sessions].filter((session) => session.estimatedCostUsd !== undefined).sort((a, b) => (b.estimatedCostUsd ?? 0) - (a.estimatedCostUsd ?? 0))[0];
   const topSessionShare = topSession?.estimatedCostUsd && totalKnownCost > 0 ? topSession.estimatedCostUsd / totalKnownCost : 0;
   const totals = tokenTotals(sessions);
+  const classified = sessions.filter(s=>s.sourceClient==="codex");
+  const shellCount = classified.reduce((n,s)=>n+(s.shellCommandCount??0),0);
   return {
     ...input,
     topSession,
@@ -90,12 +92,12 @@ function healthSignalContext(input: UsageHealthInput): HealthSignalContext {
     totals,
     outputShare: totals.totalTokens > 0 ? totals.outputTokens / totals.totalTokens : 0,
     unverifiedRepos: sessions.filter((session) => session.warnings.includes("repo_unverified_no_git_root")),
-    commandIssueSessions: sessions.filter((session) => importantCommandFailures(session) > 0),
+    commandIssueSessions: classified.filter((session) => importantCommandFailures(session) > 0),
     unknownSurfaceSessions: sessions.filter((session) => session.detectedSurface === "unknown"),
-    unknownCostSessions: sessions.filter((session) => session.estimatedCostUsd === undefined),
+    unknownCostSessions: sessions.filter((session) => session.totalTokens > 0 && session.estimatedCostUsd === undefined),
     parseFailureSessions: sessions.filter((session) => session.parseStatus === "failed" || (session.parseErrors?.length ?? 0) > 0),
     noCodeSessions: sessions.filter((session) => session.fileEditCount === 0),
-    commandIssueRate: summary.shellCommandCount > 0 ? (summary.importantCommandFailures || summary.failedToolCallCount) / summary.shellCommandCount : 0,
+    commandIssueRate: shellCount > 0 ? classified.reduce((n,s)=>n+(s.importantCommandFailures??0),0) / shellCount : 0,
     noCodeRate: summary.sessionCount > 0 ? summary.noCodeChangeSessions / summary.sessionCount : 0,
   };
 }
@@ -193,7 +195,7 @@ const healthSignalDetectors: HealthSignalDetector[] = [
       id: "command-friction",
       tone: "attention",
       title: "Possible failed command rate looks high",
-      detail: `${percent(commandIssueRate)} of detected shell commands look like blocking, repeated, or token-expensive issues in this filtered view.`,
+      detail: `${percent(commandIssueRate)} of detected Codex shell commands look like blocking, repeated, or token-expensive issues in this filtered view.`,
       action: "Look for repeated setup, dependency, permission, test, or build issues in the Sessions page.",
       actionTarget: "sessions",
       actionLabel: "Open affected sessions",
@@ -261,8 +263,8 @@ const healthSignalDetectors: HealthSignalDetector[] = [
       return {
       id: "unknown-cost",
       tone: "attention",
-      title: "Some sessions cannot be priced",
-      detail: `${count(unknownCostSessions.length, "session")} are missing a model price or detailed token split.`,
+      title: "Some token-bearing sessions cannot be priced",
+      detail: `${count(unknownCostSessions.length, "session")} with recorded tokens lack a usable rate or token split.`,
       action: "Review the affected sessions first. Add a model rate only when the session has token details but no usable price.",
       actionTarget: "sessions",
       actionLabel: "Review unpriced sessions",

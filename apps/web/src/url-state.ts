@@ -1,10 +1,16 @@
+import { publicDemo } from "./demo";
 import type { Filters, MetricKey, RangePreset, ViewKey } from "./app-types";
 import { metricOptions, rangeOptions } from "./app-types";
 import { dateInputValue, presetRange } from "./ui-utils";
 
 export function parseUrlState(): { activeView: ViewKey; filters: Filters; rangePreset: RangePreset; metric: MetricKey; selectedRepo: string | null; selectedSessionId: string | null } {
   const params = new URLSearchParams(window.location.search);
-  const pathParts = window.location.pathname.split("/").filter(Boolean).map((part) => decodeURIComponent(part));
+  const pathParts = window.location.pathname.split("/").filter(Boolean).map((part) => {
+    try { return decodeURIComponent(part); } catch { return part; }
+  });
+  // Static hosts can decode %2F and collapse consecutive slashes before serving the SPA.
+  const repoPath = pathParts[0] === "repos" && pathParts[1] ? pathParts.slice(1).join("/") : null;
+  const selectedRepo = publicDemo && repoPath?.startsWith("demo/") ? "/" + repoPath : repoPath;
   const rangePreset = parseRangePreset(params.get("range"));
   const range = rangePreset === "custom"
     ? { from: params.get("from") ?? "", to: params.get("to") ?? "" }
@@ -15,25 +21,29 @@ export function parseUrlState(): { activeView: ViewKey; filters: Filters; rangeP
     filters: {
       source: parseListParam(params, "source"),
       sourceApp: parseListParam(params, "sourceApp"),
-      repo: parseListParam(params, "repo"),
+      repo: selectedRepo && !params.has("repo") ? [selectedRepo] : parseListParam(params, "repo"),
       model: parseListParam(params, "model"),
       ...range,
     },
     metric: parseMetric(params.get("metric")),
-    selectedRepo: pathParts[0] === "repos" && pathParts[1] ? pathParts.slice(1).join("/") : null,
+    selectedRepo,
     selectedSessionId: pathParts[0] === "sessions" && pathParts[1] ? pathParts.slice(1).join("/") : null,
   };
 }
 
 export function buildUrlPath({ activeView, selectedRepo, selectedSessionId }: { activeView: ViewKey; selectedRepo: string | null; selectedSessionId: string | null }): string {
   if (activeView === "sessionDetail" && selectedSessionId) return `/sessions/${encodeURIComponent(selectedSessionId)}`;
-  if (activeView === "repoDetail" && selectedRepo) return `/repos/${encodeURIComponent(selectedRepo)}`;
+  if (activeView === "repoDetail" && selectedRepo) {
+    if (publicDemo && selectedRepo.startsWith("/demo/")) return "/repos" + selectedRepo.split("/").map(encodeURIComponent).join("/");
+    return `/repos/${encodeURIComponent(selectedRepo)}`;
+  }
   if (activeView === "sessions") return "/sessions";
   if (activeView === "repos") return "/repos";
   if (activeView === "models") return "/models";
   if (activeView === "costLab") return "/cost-lab";
   if (activeView === "commands") return "/agent-friction";
   if (activeView === "insights") return "/insights";
+  if (activeView === "agents" || activeView === "efficiency" || activeView === "capacity") return "/"+activeView;
   if (activeView === "rtk") return "/rtk";
   if (activeView === "settings") return "/settings";
   return "/";
@@ -71,6 +81,7 @@ export function parsePathView(pathParts: string[]): ViewKey | undefined {
   if (pathParts[0] === "cost-lab") return "costLab";
   if (pathParts[0] === "agent-friction" || pathParts[0] === "commands") return "commands";
   if (pathParts[0] === "insights") return "insights";
+  if (pathParts[0] === "agents" || pathParts[0] === "efficiency" || pathParts[0] === "capacity") return pathParts[0];
   if (pathParts[0] === "rtk") return "rtk";
   if (pathParts[0] === "settings") return "settings";
   return undefined;

@@ -135,22 +135,39 @@ export function groupBySourceApp(sessions: NormalizedUsage[]): UsageGroup[] {
   return groupBy(sessions, (session) => session.sourceApp, (session) => session.sourceApp);
 }
 
+export type ModelDays = Map<string, Map<string, number>>;
+export type AgentBuckets = Map<NormalizedUsage["sourceClient"], Map<string, number>>;
+
 /** Groups by UTC day of each request when request times are complete, else by session start; `pricing` reprices split sessions (pass the scan's table). */
-export function groupByDay(sessions: NormalizedUsage[], pricing: PricingTable = defaultPricing): UsageGroup[] {
-  return groupByTime(sessions, dateKey, pricing);
+export function groupByDay(sessions: NormalizedUsage[], pricing: PricingTable = defaultPricing, agents?: AgentBuckets, models?: ModelDays): UsageGroup[] {
+  return groupByTime(sessions, dateKey, pricing, agents, models);
 }
 
 /** Groups by UTC hour of each request when request times are complete, else by session start. */
-export function groupByHour(sessions: NormalizedUsage[], pricing: PricingTable = defaultPricing): UsageGroup[] {
-  return groupByTime(sessions, hourKey, pricing);
+export function groupByHour(sessions: NormalizedUsage[], pricing: PricingTable = defaultPricing, agents?: AgentBuckets): UsageGroup[] {
+  return groupByTime(sessions, hourKey, pricing, agents);
 }
 
 // A session active on several days counts once per day; its tokens and cost split by request time.
-function groupByTime(sessions: NormalizedUsage[], keyOf: (date?: string) => string, pricing: PricingTable): UsageGroup[] {
+function groupByTime(sessions: NormalizedUsage[], keyOf: (date?: string) => string, pricing: PricingTable, agents?: AgentBuckets, models?: ModelDays): UsageGroup[] {
   const groups = new Map<string, UsageGroup>();
   for (const session of sessions) {
     timeSlices(session, keyOf, pricing).forEach(([id, slice], index) => {
       const group = groups.get(id) ?? emptyGroup(id, id);
+      // Reuse the exact chart slice instead of repricing every request a second time.
+      if (agents) {
+        const buckets = agents.get(session.sourceClient) ?? new Map<string, number>();
+        buckets.set(id, (buckets.get(id) ?? 0) + slice.totalTokens);
+        agents.set(session.sourceClient, buckets);
+      }
+      if (models) {
+        for (const part of sessionModelSlices(slice)) {
+          const key = part.model ?? "unknown-model";
+          const series = models.get(key) ?? new Map<string, number>();
+          series.set(id, (series.get(id) ?? 0) + part.totalTokens);
+          models.set(key, series);
+        }
+      }
       // Messages can't be split by request, so they stay on the session's first bucket.
       accumulateGroup(group, index === 0 ? slice : { ...slice, messageCount: 0 }, slice);
       groups.set(id, group);

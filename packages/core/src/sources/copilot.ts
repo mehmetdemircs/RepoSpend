@@ -35,6 +35,7 @@ export interface CopilotScanStats {
   otelPath: string;
   workspaceStoragePath: string;
   otelExists: boolean;
+  detectedBeforeDateFilter: boolean;
   sessionsExists: boolean;
   sessionFileCount: number;
   otelFileCount: number;
@@ -196,6 +197,7 @@ export function scanCopilot(options: CopilotAdapterOptions): CopilotScanResult {
       otelPath: discovery.otelPath,
       workspaceStoragePath: discovery.workspaceStoragePath,
       otelExists: fs.existsSync(discovery.otelPath),
+      detectedBeforeDateFilter: discovery.files.length > 0,
       sessionsExists: files.length > 0,
       sessionFileCount: files.length,
       otelFileCount: otelFiles,

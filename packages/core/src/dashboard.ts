@@ -1,5 +1,5 @@
 import type { DashboardSnapshot, DashboardSourceStats, NormalizedUsage, SourceStatus, UsageFilters } from "@repospend/types";
-import { groupByDay, groupByHour, groupByModel, groupBySourceApp, summarize } from "./aggregate.js";
+import { type AgentBuckets, type ModelDays, groupByDay, groupByHour, groupByModel, groupBySourceApp, summarize } from "./aggregate.js";
 import { buildDataConfidence } from "./data-confidence.js";
 import { filterUsage } from "./filters.js";
 import { buildRepoRollups } from "./repo-rollup.js";
@@ -39,7 +39,40 @@ export function buildDashboardSnapshot(input: DashboardSnapshotInput): Dashboard
     sessionFileCount: input.sourceStats.reduce((sum, source) => sum + source.sessionFileCount, 0),
     lastScannedAt: input.sourceStats.map((source) => source.lastScannedAt).sort().at(-1) ?? new Date().toISOString(),
   };
+  const daily: AgentBuckets = new Map();
+  const byHour: AgentBuckets = new Map();
+  const models: ModelDays = new Map();
+  const days = groupByDay(visibleSessions, input.pricing, daily, models);
+  const hours = groupByHour(visibleSessions, input.pricing, byHour);
+  const hourly = days.length <= 3 && hours.length >= 4;
+  const agentActivity = [...new Set(visibleSessions.map(s => s.sourceClient))].map(client => {
+    const subset = visibleSessions.filter(s => s.sourceClient === client);
+    const groups = new Map<string, {model:string; effort:string; requests:number; tokens:number}>();
+    for (const session of subset) {
+      for (const unit of session.pricingRequests ?? []) {
+        const effort = unit.effort ?? unit.signals?.effort ?? "Unknown";
+        const model = unit.model ?? "Unknown";
+        const key = JSON.stringify([model, effort]);
+        const row = groups.get(key) ?? {model, effort, requests:0, tokens:0};
+        row.requests++;
+        row.tokens += unit.inputTokens + unit.outputTokens + unit.reasoningTokens;
+        groups.set(key,row);
+      }
+    }
+    const series = (hourly ? byHour : daily).get(client);
+    return {
+      client,
+      interval: hourly ? "hour" as const : "day" as const,
+      buckets: Array.from(series ?? [], ([id,totalTokens])=>({id,totalTokens})).sort((a,b)=>a.id.localeCompare(b.id)),
+      efforts: [...groups.values()].sort((a,b)=>b.tokens-a.tokens),
+    };
+  });
   return {
+    agentActivity,
+    modelDays: Array.from(models, ([model, series]) => ({
+      model,
+      days: Array.from(series, ([id, totalTokens]) => ({ id, totalTokens })),
+    })),
     sources: input.sources,
     sourceStats: input.sourceStats,
     scan,
@@ -47,8 +80,8 @@ export function buildDashboardSnapshot(input: DashboardSnapshotInput): Dashboard
     skippedZeroTokenSessions: filteredSessions.length - sessions.length,
     summary,
     repos,
-    days: groupByDay(visibleSessions, input.pricing),
-    hours: groupByHour(visibleSessions, input.pricing),
+    days,
+    hours,
     models: groupByModel(sessions),
     sourceApps,
     health: buildUsageHealth({ sessions, summary, repos, sourceApps, scan }),
@@ -57,8 +90,15 @@ export function buildDashboardSnapshot(input: DashboardSnapshotInput): Dashboard
 }
 
 function withoutPricingRequests(session: NormalizedUsage): NormalizedUsage {
-  if (!session.pricingRequests) return session;
+  // Cached previews can end halfway through an emoji. Keep exports readable by strict JSON clients.
+  const hasBrokenPreview = session.promptTimeline?.some((item) => /[\uD800-\uDFFF]/u.test(item.text));
+  if (!session.pricingRequests && !hasBrokenPreview) return session;
   const copy = { ...session };
+  if (hasBrokenPreview && session.promptTimeline) {
+    copy.promptTimeline = session.promptTimeline.map((item) => ({
+      ...item, text: item.text.replace(/[\uD800-\uDFFF]/gu, "\uFFFD"),
+    }));
+  }
   delete copy.pricingRequests;
   return copy;
 }

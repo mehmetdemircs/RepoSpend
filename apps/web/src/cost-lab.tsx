@@ -1,3 +1,5 @@
+import { apiFetch, demoNow, publicDemo } from "./demo";
+import { ModelPicker } from "./model-picker";
 import React from "react";
 import { FlaskConical, GitCommitHorizontal, History, RefreshCw, Sparkles, TriangleAlert } from "lucide-react";
 import type { CacheInsightRow, CostAnalysisResponse, PricingCoverageStatus, WeeklyDriverRow } from "@repospend/types";
@@ -23,7 +25,10 @@ const coverageLabels: Record<PricingCoverageStatus, { label: string; tone: strin
  */
 export function CostLabPage({ query, refreshKey, onOpenSession }: { query: string; refreshKey: number; onOpenSession: (sessionId: string) => void }) {
   const [pricingMode, setPricingMode] = React.useState<PricingMode>("current");
-  const [whatIfTarget, setWhatIfTarget] = React.useState("");
+  const [targets, setTargets] = React.useState<string[]>(publicDemo ? ["gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon"] : []);
+  const [section, setSection] = React.useState("Simulator");
+  const whatIfTarget = targets[0];
+  const comparisonKey = JSON.stringify(targets.slice(1));
   const [whatIfFrom, setWhatIfFrom] = React.useState("");
   const [analysis, setAnalysis] = React.useState<CostAnalysisResponse | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -33,18 +38,20 @@ export function CostLabPage({ query, refreshKey, onOpenSession }: { query: strin
     const params = new URLSearchParams(query);
     if (pricingMode === "historical") params.set("pricing", "historical");
     if (whatIfTarget) params.set("whatIf", whatIfTarget);
+    for (const target of JSON.parse(comparisonKey) as string[]) params.append("compare",target);
     if (whatIfTarget && whatIfFrom) params.set("whatIfFrom", whatIfFrom);
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    fetch(`/api/analysis?${params.toString()}`, { signal: controller.signal })
+    apiFetch(`/api/analysis?${params.toString()}`, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
         const next = await response.json() as CostAnalysisResponse;
+        if(controller.signal.aborted)return;
         setAnalysis(next);
         // A filter change can remove the replayed model or target; drop the stale choice instead of showing zero comparisons.
         if (whatIfFrom && !next.coverage.rows.some((row) => row.model === whatIfFrom)) setWhatIfFrom("");
-        if (whatIfTarget && !next.whatIfModels.includes(whatIfTarget)) setWhatIfTarget("");
+        if (!controller.signal.aborted) setTargets(old => old.filter(t=>next.whatIfModels.includes(t)));
       })
       .catch((fetchError: unknown) => {
         if (!controller.signal.aborted) setError(fetchError instanceof Error ? fetchError.message : String(fetchError));
@@ -53,7 +60,7 @@ export function CostLabPage({ query, refreshKey, onOpenSession }: { query: strin
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [query, pricingMode, whatIfTarget, whatIfFrom, refreshKey]);
+  }, [query, pricingMode, whatIfTarget, comparisonKey, whatIfFrom, refreshKey]);
 
   if (error && !analysis) {
     return (
@@ -105,27 +112,34 @@ export function CostLabPage({ query, refreshKey, onOpenSession }: { query: strin
         </div>
       ) : (
         <>
-          <WhatIfPanel analysis={analysis} target={whatIfTarget} setTarget={setWhatIfTarget} from={whatIfFrom} setFrom={setWhatIfFrom} />
-          <div className="cost-lab-grid">
-            <WeeklyPanel weekly={analysis.weekly} />
-            <CachePanel cache={analysis.cache} />
+          <div className="breakdown-tabs lab-tabs" role="group" aria-label="Cost lab reports">
+            {["Simulator","Weekly changes","Cache","Cost per session & commit","Historical rates"].map(name=>
+              <button key={name} className={section===name?"active":""} aria-pressed={section===name} onClick={()=>setSection(name)}>{name}</button>)}
           </div>
-          <div className="cost-lab-grid">
+          {section==="Simulator" && <WhatIfPanel analysis={analysis} targets={targets} setTargets={setTargets} from={whatIfFrom} setFrom={setWhatIfFrom} pending={loading||!!error}/>}
+          {section==="Weekly changes" && <WeeklyPanel weekly={analysis.weekly} />}
+          {section==="Cache" && <CachePanel cache={analysis.cache} />}
+          {section==="Cost per session & commit" && <div className="cost-lab-grid">
             <TaskPanel tasks={analysis.tasks} onOpenSession={onOpenSession} />
             <CommitPanel commits={analysis.commits} />
-          </div>
-          <div className="cost-lab-grid">
+          </div>}
+          {section==="Historical rates" && <div className="cost-lab-grid">
             <HistoricalPanel analysis={analysis} />
             <CoveragePanel coverage={analysis.coverage} />
-          </div>
+          </div>}
         </>
       )}
     </section>
   );
 }
 
-function WhatIfPanel({ analysis, target, setTarget, from, setFrom }: { analysis: CostAnalysisResponse; target: string; setTarget: (value: string) => void; from: string; setFrom: (value: string) => void }) {
-  const result = analysis.whatIf;
+function WhatIfPanel({ analysis, targets, setTargets, from, setFrom, pending }: {
+  analysis: CostAnalysisResponse; targets: string[]; setTargets: (values: string[]) => void;
+  from: string; setFrom: (value: string) => void; pending:boolean;
+}) {
+  const result = pending || analysis.whatIf?.targetModel !== targets[0] ? undefined : analysis.whatIf;
+  const simulations = result ? [result, ...(analysis.comparisons ?? [])] : [];
+  const maximum = Math.max(0,...simulations.flatMap(r=>[r.actualCostUsd,r.simulatedCostUsd]));
   const usedModels = analysis.coverage.rows.map((row) => row.model).filter((model, index, all) => all.indexOf(model) === index);
   const delta = result ? result.simulatedCostUsd - result.actualCostUsd : 0;
   return (
@@ -133,31 +147,38 @@ function WhatIfPanel({ analysis, target, setTarget, from, setFrom }: { analysis:
       <div className="panel-heading">
         <div>
           <h2 className="cost-lab-title"><FlaskConical className="h-4 w-4" aria-hidden />What-if model simulator</h2>
-          <p className="text-sm text-slate-400">Replays your real requests on another rate card, keeping token counts, cache reads and writes, and request size.</p>
+          <p className="text-sm text-slate-400">Replays {demoNow ? "sample requests" : "your real requests"} on another rate card, keeping token counts, cache reads and writes, and request size.</p>
         </div>
       </div>
       <div className="cost-lab-controls p-4">
-        <label className="field">
-          <span>Replay usage from</span>
-          <select value={from} onChange={(event) => setFrom(event.target.value)}>
-            <option value="">All models</option>
-            {usedModels.map((model) => <option key={model} value={model}>{model}</option>)}
-          </select>
-        </label>
-        <label className="field">
-          <span>As if it ran on</span>
-          <select value={target} onChange={(event) => setTarget(event.target.value)}>
-            <option value="">Choose a model…</option>
-            {analysis.whatIfModels.map((model) => <option key={model} value={model}>{model}</option>)}
-          </select>
-        </label>
+        <ModelPicker label="Replay usage from" value={from} change={setFrom} options={usedModels} observed={usedModels} placeholder="All observed models"/>
+        {Array.from({length:Math.min(3,targets.length+1)},(_,i)=>
+          <ModelPicker key={i} label={i===0?"As if it ran on":"Compare model "+(i+1)} value={targets[i]??""}
+            options={analysis.whatIfModels.filter(x=>x===targets[i]||!targets.includes(x))}
+            observed={usedModels} placeholder={i===0?"Choose a model…":"Add another model…"}
+            change={value=>{const next=targets.slice();next[i]=value;setTargets(next.filter(Boolean))}}/>)}
       </div>
       {!result ? (
-        <p className="px-4 pb-4 text-sm text-slate-400">Choose a target model to see what the same work would cost at its rates.</p>
+        <p className="px-4 pb-4 text-sm text-slate-400">{pending?"Comparison unavailable while results are out of date.":"Choose up to three rate cards. This simulation uses no provider credits."}</p>
       ) : (
         <div className="px-4 pb-4">
+          <h3 className="font-semibold">API-equivalent estimates</h3>
+          <div className="sim-key"><span>Recorded</span><span>Simulated</span></div>
+          {simulations.map(r=>{
+            const diff = r.simulatedCostUsd-r.actualCostUsd;
+            return <div className="sim-row" key={r.targetModel}>
+              <strong>{r.targetModel}</strong>
+              {r.comparableRequests ? <>
+                <span>{money(r.simulatedCostUsd)} · {signedMoney(diff)} {r.actualCostUsd>0 && "("+percent(Math.abs(diff)/r.actualCostUsd)+(diff<0?" lower":diff>0?" higher":" change")+")"}</span>
+                <div className="sim-bars" aria-hidden><i style={{width:(maximum?100*r.actualCostUsd/maximum:0)+"%"}}/><i style={{width:(maximum?100*r.simulatedCostUsd/maximum:0)+"%"}}/></div>
+                <small>Recorded estimate {money(r.actualCostUsd)} · {count(r.comparableRequests,"comparable request")} · {r.excludedRequests} excluded</small>
+              </>:<span>No comparable priced requests · {r.excludedRequests} excluded</span>}
+            </div>
+          })}
+          {simulations.some(r=>r.excludedRequests>0)&&<p className="scope-note">Missing prices can change the request set for each target. Compare each estimate with its own recorded baseline.</p>}
+          {result.comparableRequests>0 && <details className="mt-4"><summary className="cursor-pointer">Breakdown for {result.targetModel}</summary>
           <div className="page-summary-panel">
-            <Stat label="Actual" value={money(result.actualCostUsd)} detail={count(result.comparableRequests, "comparable request")} />
+            <Stat label="Recorded API-equivalent estimate" value={money(result.actualCostUsd)} detail={count(result.comparableRequests, "comparable request")} />
             <Stat label={`On ${result.targetModel}`} value={money(result.simulatedCostUsd)} />
             <Stat label="Difference" value={<span className={deltaClass(delta)}>{signedMoney(delta)}</span>} detail={result.actualCostUsd ? `${delta >= 0 ? "+" : "−"}${percent(Math.abs(delta) / result.actualCostUsd)}` : undefined} />
             <Stat label="Left out" value={compactNumber(result.excludedRequests)} detail="Requests missing a rate card on either side" />
@@ -165,7 +186,7 @@ function WhatIfPanel({ analysis, target, setTarget, from, setFrom }: { analysis:
           <div className="table-wrap mt-3">
             <table className="cost-lab-table">
               <thead>
-                <tr><th>Recorded model</th><th className="numeric">Requests</th><th className="numeric">Tokens</th><th className="numeric">Actual</th><th className="numeric">Simulated</th><th className="numeric">Change</th></tr>
+                <tr><th>Recorded model</th><th className="numeric">Requests</th><th className="numeric">Tokens</th><th className="numeric">Recorded estimate</th><th className="numeric">Simulated</th><th className="numeric">Change</th></tr>
               </thead>
               <tbody>
                 {result.rows.map((row) => (
@@ -181,6 +202,7 @@ function WhatIfPanel({ analysis, target, setTarget, from, setFrom }: { analysis:
               </tbody>
             </table>
           </div>
+          </details>}
           <p className="mt-2 text-xs text-slate-400">Assumes identical token usage. A different model tokenizes and behaves differently, so treat this as a rate comparison, not a forecast.</p>
         </div>
       )}
@@ -198,7 +220,7 @@ function WeeklyPanel({ weekly }: { weekly: CostAnalysisResponse["weekly"] }) {
       <div className="panel-heading">
         <div>
           <h2>Weekly change drivers</h2>
-          <p className="text-sm text-slate-400">{shortDate(new Date(Date.parse(weekly.currentWeek.from) + 1).toISOString())}–{shortDate(weekly.currentWeek.to)} vs the 7 days before</p>
+          <p className="text-sm text-slate-400">{shortDate(new Date(Date.parse(weekly.currentWeek.from) + 1).toISOString())}–{shortDate(weekly.currentWeek.to)} vs the 7 days before · Fixed 14-day window ending at the selected end date</p>
         </div>
         <Tabs value={dimension} onChange={setDimension} label="Change driver dimension" options={[["byModel", "Model"], ["byRepo", "Repo"], ["bySource", "Source"]]} />
       </div>
@@ -282,14 +304,14 @@ function TaskPanel({ tasks, onOpenSession }: { tasks: CostAnalysisResponse["task
     <div className="panel">
       <div className="panel-heading">
         <div>
-          <h2>Cost per task</h2>
-          <p className="text-sm text-slate-400">A task is one agent session. RepoSpend doesn't guess task boundaries inside a session.</p>
+          <h2>Cost per session</h2>
+          <p className="text-sm text-slate-400">One task can span several sessions. These estimates cover individual sessions.</p>
         </div>
       </div>
       <div className="p-4">
         <div className="page-summary-panel">
-          <Stat label="Median task" value={money(tasks.medianCostUsd)} detail={`p90 ${money(tasks.p90CostUsd)}`} />
-          <Stat label="Average task" value={money(tasks.meanCostUsd)} detail={`${count(tasks.pricedTaskCount, "priced task")}${tasks.unpricedTaskCount ? ` · ${tasks.unpricedTaskCount} unpriced` : ""}`} />
+          <Stat label="Median session" value={money(tasks.medianCostUsd)} detail={`p90 ${money(tasks.p90CostUsd)}`} />
+          <Stat label="Average session" value={money(tasks.meanCostUsd)} detail={`${count(tasks.pricedTaskCount, "priced session")}${tasks.unpricedTaskCount ? ` · ${tasks.unpricedTaskCount} unpriced` : ""}`} />
           <Stat label="Per prompt" value={money(tasks.costPerPromptUsd)} />
           <Stat label="Per file edit" value={money(tasks.costPerEditUsd)} />
         </div>
@@ -314,7 +336,7 @@ function TaskPanel({ tasks, onOpenSession }: { tasks: CostAnalysisResponse["task
               </tbody>
             </table>
           </div>
-        ) : <p className="mt-3 text-sm text-slate-400">No priced tasks in this view.</p>}
+        ) : <p className="mt-3 text-sm text-slate-400">No priced sessions in this view.</p>}
       </div>
     </div>
   );

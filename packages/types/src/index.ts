@@ -74,7 +74,20 @@ export interface SessionModelUsage {
 }
 
 /** One priced request (or the smallest unit a source can attribute to a single model and time). */
+export interface ToolSignals {
+  opaqueCalls: number;
+  reads: string[];
+  commands: string[];
+  large: number;
+  compactions: number;
+  errors: number;
+  effort?: string;
+}
 export interface PricingRequest {
+  effort?: string | undefined;
+  ordinal?: number | undefined;
+  signals?: ToolSignals | undefined;
+  retry?: boolean;
   model: string | undefined;
   /** Total input tokens, including cached reads and cache writes (cached tokens are a subset, never additive). */
   inputTokens: number;
@@ -406,7 +419,16 @@ export interface ScanOverview {
   lastScannedAt: string;
 }
 
+export interface AgentActivity {
+  client: SourceClient;
+  buckets: { id: string; totalTokens: number }[];
+  interval: "hour" | "day";
+  efforts: {model: string; effort: string; requests: number; tokens: number}[];
+}
+
 export interface DashboardSnapshot {
+  agentActivity?: AgentActivity[];
+  modelDays?: { model: string; days: { id: string; totalTokens: number }[] }[];
   sources: SourceStatus[];
   sourceStats: DashboardSourceStats[];
   scan: ScanOverview;
@@ -710,7 +732,7 @@ export interface DashboardResponse extends Omit<DashboardSnapshot, "summary"> {
   pricing: PricingResponse;
   config: RepoSpendConfig;
   configPath?: string;
-  rtkGain: RtkGain;
+  rtkGain?: RtkGain;
 }
 
 // ---------------------------------------------------------------------------
@@ -902,10 +924,77 @@ export interface CostAnalysisResponse {
   coverage: PricingCoverageReport;
   historical: HistoricalPricingComparison;
   whatIf: WhatIfResult | undefined;
+  comparisons?: WhatIfResult[];
   /** Rate cards available as what-if targets. */
   whatIfModels: string[];
   cache: CacheInsights;
   weekly: WeeklyChange;
   tasks: TaskCostSummary;
   commits: CommitAttribution;
+}
+
+export interface CapacityWindow {
+  provider: string;
+  pool: string;
+  window: string;
+  remaining: number;
+  observed: number;
+  reset: number | null;
+}
+export interface CapacityReport {
+  copilotDetected: boolean;
+  cursorEnabled: boolean;
+  refreshAvailableAt: number;
+  failed: string[];
+  windows: CapacityWindow[];
+  unavailable: string[];
+}
+export interface EfficiencyResponse {
+  efficiency: EfficiencyReport;
+  cache: CacheInsights;
+  totals: AnalysisCost;
+}
+export interface Reduction {
+  repoKey?: string;
+  label: string;
+  eligible: number;
+  input: number;
+  output: number;
+  gross: number;
+  oversized: number;
+  largestOutput: number;
+}
+export interface ReductionReport {
+  total: Reduction;
+  repos: Reduction[];
+  agents: Reduction[];
+  families: Reduction[];
+  retrieved: number | null;
+  unlinked: number;
+  linked: number;
+  invalid: number;
+  earliest: number | null;
+}
+export interface EfficiencyReport {
+  toolErrors: number;
+  evidence: { id: string; repo: string; client: string; large: number; errors: number; repeats: number; drops: number }[];
+  efforts: { model: string; effort: string; requests: number; tokens: number }[];
+  tracked: number;
+  readCount: number;
+  opaqueCalls: number;
+  repeatedReads: number;
+  sharedReads: number;
+  duplicateCommands: number;
+  largeResults: number;
+  compactions: number;
+  comparisons: number;
+  reuseDrops: number;
+  maxGrowth: number;
+  retries: number;
+  unpricedRetries: number;
+  retryCost: number;
+  retryTokens: number;
+  failures: number;
+  clusters: number;
+  hotspots: { repo: string; repeats: number; large: number; failures: number }[];
 }

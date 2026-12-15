@@ -2,6 +2,27 @@
 
 All notable changes to RepoSpend will be documented in this file.
 
+## 0.3.0
+
+### Compare usage across agents and projects
+
+- [Explore the browser demo](https://demo.repospend.com/) with seven days of sample activity and no installation.
+- Run `npx repospend demo` to explore the dashboard with fictional sessions, simulated capacity and sample diagnostics. Demo exports contain only sample sessions and local settings writes are disabled.
+- Open **Agents** to rank coding clients by tokens, sessions or known API-equivalent cost. See recorded model and effort, active periods and the largest sessions for each client.
+- Use **Overview** to compare the previous period, split tokens by agent and open a repository or model from a chart. Save filtered views locally and press `/` to search the current results.
+- Compare up to three models in **Models**. Inspect daily trends and keep your place when returning from repository and session details on desktop or mobile.
+- Search **Cost lab** by provider, name or version. Compare up to three rate cards on the same recorded usage, with excluded requests shown for each estimate.
+
+### Check limits and investigate waste
+
+- **Capacity** separates account-wide quota readings and reset times from local estimates. Provider refresh is explicit. The subscription-only check is advisory and cannot enforce billing settings.
+- **Efficiency** highlights repeated actions, large tool outputs, cache gaps and recorded retries where evidence exists.
+- **Diagnostics** groups command failures, RTK and data quality. RTK reports separate oversized outputs and recoveries and label inferred attribution.
+
+### Loading
+
+- Packaged scans run in background workers. Recent views avoid a speculative 30-day scan and reuse parsed Claude records within a scan.
+
 ## 0.2.1
 
 Run `npx repospend` with Node.js 22.12 or newer.

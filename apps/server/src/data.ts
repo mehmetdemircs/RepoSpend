@@ -1,16 +1,16 @@
+import { Worker } from "node:worker_threads";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildCostAnalysis, buildDashboardSnapshot, clearRepoSpendCache, commitScanTargets, configPath, defaultPricing, filterUsage, isDashboardVisibleSession, loadConfig, loadConfigWithWarnings, loadPricingTable, lowerBound, pricingContextRules, pricingOverrides, repospendHome, resolvePricingPath, saveConfig, savePricingTable, scanUsageSources, toCsv, upperBound, type CommitInput, type PricingTable } from "@repospend/core";
-import type { AnalysisPricingMode, CostAnalysisResponse, DashboardSnapshot, NormalizedUsage, UsageFilters } from "@repospend/types";
+import { buildEfficiency, buildCostAnalysis, buildDashboardSnapshot, clearRepoSpendCache, commitScanTargets, configPath, defaultPricing, filterUsage, isDashboardVisibleSession, loadConfig, loadConfigWithWarnings, loadPricingTable, lowerBound, pricingContextRules, pricingOverrides, repospendHome, resolvePricingPath, saveConfig, savePricingTable, scanUsageSources, toCsv, upperBound, type CommitInput, type PricingTable } from "@repospend/core";
+import type { CostAnalysisResponse, DashboardSnapshot, NormalizedUsage, UsageFilters } from "@repospend/types";
 import { readCommitInput } from "./git-commits.js";
 
-export type DashboardData = DashboardSnapshot;
+import { displaySessions, type DashboardReadOptions, type AnalysisReadOptions } from "./dashboard-query.js";
+export { displaySessions, parseFilters, parseDashboardOptions, parseAnalysisOptions, type DashboardReadOptions, type AnalysisReadOptions } from "./dashboard-query.js";
 
-export interface DashboardReadOptions {
-  splitSourceApps?: boolean;
-}
+export type DashboardData = DashboardSnapshot;
 
 interface RawUsageData {
   sources: ReturnType<typeof scanUsageSources>["sources"];
@@ -20,13 +20,7 @@ interface RawUsageData {
   pricing: PricingTable;
 }
 
-export interface AnalysisReadOptions extends DashboardReadOptions {
-  pricingMode: AnalysisPricingMode;
-  whatIfModel?: string | undefined;
-  whatIfFrom?: string[] | undefined;
-}
-
-const scanCacheTtlMs = 10_000;
+const scanCacheTtlMs = 60_000;
 // A few entries so the dashboard and analysis (two-week lookback) windows don't evict each other.
 const scanCacheLimit = 4;
 const scanCache = new Map<string, { expiresAt: number; data: RawUsageData }>();
@@ -45,13 +39,12 @@ export function readDashboardData(filters: UsageFilters = {}, options: Dashboard
 
 /** Local recalculation for the Cost lab view. Never writes; git is read only for repos found in scanned sessions. */
 export async function readCostAnalysis(filters: UsageFilters = {}, options: AnalysisReadOptions = { pricingMode: "current" }, now = new Date()): Promise<CostAnalysisResponse> {
-  const weekEndMs = (filters.to ? upperBound(filters.to) : undefined) ?? now.getTime();
-  const lookbackFrom = new Date(weekEndMs - 2 * weekMs).toISOString();
-  const filterFromMs = filters.from ? lowerBound(filters.from) : undefined;
-  const scanFilters: UsageFilters = { ...filters };
-  if (filters.from && filterFromMs !== undefined && filterFromMs > weekEndMs - 2 * weekMs) scanFilters.from = lookbackFrom;
-  const raw = readRawUsageData(scanFilters);
-  const pricing = loadPricingTable(resolvePricingPath(loadConfig()));
+  const {weekEndMs, lookbackFrom, scanFilters} = analysisWindow(filters, now);
+  // Only the scan snapshot needs serialization. Git may take seconds and is read-only.
+  const {raw, pricing} = await withLocalData(()=>({
+    raw: readRawUsageData(scanFilters),
+    pricing: loadPricingTable(resolvePricingPath(loadConfig())),
+  }), scanFilters);
   // Same app labels as the dashboard, so a selected surface (e.g. "Codex on Terminal") matches here too.
   const displayed = displaySessions(raw.sessions, options);
   const sessions = filterUsage(displayed, filters, pricing).filter(isDashboardVisibleSession);
@@ -61,38 +54,99 @@ export async function readCostAnalysis(filters: UsageFilters = {}, options: Anal
     weeklySessions,
     pricing,
     pricingMode: options.pricingMode,
-    ...(options.whatIfModel ? { whatIf: { targetModel: options.whatIfModel, replayModels: options.whatIfFrom ?? [] } } : {}),
+    ...(options.whatIfModel ? { whatIf: { targetModel: options.whatIfModel, compare: options.compare ?? [], replayModels: options.whatIfFrom ?? [] } } : {}),
     weekEndMs,
     commits: await readCommitsCached(sessions),
     now,
   });
 }
 
+let commitGeneration=0;
 async function readCommitsCached(sessions: NormalizedUsage[]): Promise<CommitInput> {
   const targets = commitScanTargets(sessions);
   const key = JSON.stringify([targets.repos.map((repo) => repo.repoRoot), targets.sinceMs, targets.untilMs]);
   if (commitCache?.key === key && commitCache.expiresAt > Date.now()) return commitCache.data;
+  const generation=commitGeneration;
   const data = await readCommitInput(targets, commitWindowHours);
-  commitCache = { key, data, expiresAt: Date.now() + commitCacheTtlMs };
+  if (generation===commitGeneration) commitCache = { key, data, expiresAt: Date.now() + commitCacheTtlMs };
   return data;
 }
 
-export function parseAnalysisOptions(query: Record<string, unknown>): AnalysisReadOptions {
+// Reuse the latest local source discovery. Opening Capacity must never start a transcript scan.
+export function capacitySources() {
+  const latest = Array.from(scanCache.values()).at(-1);
   return {
-    pricingMode: query.pricing === "historical" ? "historical" : "current",
-    whatIfModel: stringQuery(query.whatIf)?.slice(0, 200),
-    whatIfFrom: listQuery(query.whatIfFrom)?.slice(0, 50),
-    ...parseDashboardOptions(query),
+    copilotDetected: latest?.data.sourceStats.some(source => source.sourceId === "copilot" && source.detectedBeforeDateFilter) ?? false,
+    cursorEnabled: loadConfigWithWarnings().config.experimentalSources?.cursor === true,
   };
 }
 
 export function clearScanCache(): void {
   scanCache.clear();
+  commitGeneration++;
   commitCache = undefined;
   warmScanInFlight = false;
   warmScanChild?.kill();
   warmScanChild = undefined;
   warmedScanKeys.clear();
+}
+
+function analysisWindow(filters: UsageFilters, now: Date) {
+  const weekEndMs = (filters.to ? upperBound(filters.to) : undefined) ?? now.getTime();
+  const lookbackFrom = new Date(weekEndMs - 2 * weekMs).toISOString();
+  const filterFromMs = filters.from ? lowerBound(filters.from) : undefined;
+  const scanFilters: UsageFilters = { ...filters };
+  if (filters.from && filterFromMs !== undefined && filterFromMs > weekEndMs - 2 * weekMs) scanFilters.from = lookbackFrom;
+  return {weekEndMs, lookbackFrom, scanFilters};
+}
+
+type ScanOptions = Parameters<typeof scanUsageSources>[0];
+type ScanResult = ReturnType<typeof scanUsageSources>;
+const workerFile = new URL("./scan-worker.js", import.meta.url);
+
+function scanPart(options: ScanOptions): Promise<ScanResult> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(workerFile, { workerData: options });
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", code => reject(new Error(`Scan worker exited before reporting (${code})`)));
+  });
+}
+
+// Serialize window changes and local settings mutations. Identical queued reads
+// hit the same completed scan. The HTTP event loop stays free for quota reads.
+let pending = Promise.resolve();
+export function withLocalData<T>(action: () => T | Promise<T>, filters?: UsageFilters): Promise<T> {
+  const job = pending.then(async () => {
+    if (filters && fs.existsSync(workerFile)) await prepareScan(filters);
+    return action();
+  });
+  pending = job.then(() => {}, () => {});
+  return job;
+}
+
+async function prepareScan(filters: UsageFilters) {
+  const {config, warnings} = loadConfigWithWarnings();
+  const key = scanCacheKey({cwd: runtimeCwd(), filters, cursorEnabled: config.experimentalSources?.cursor === true});
+  if ((scanCache.get(key)?.expiresAt ?? 0) > Date.now()) return;
+  const pricing = loadPricingTable(resolvePricingPath(config));
+  const scanWindow = scanWindowFromFilters(filters);
+  const options = {config, pricing, ...(scanWindow ? {scanWindow} : {})};
+  // Avoid doubling peak memory for unbounded history. Preserve adapter order.
+  const jobs = scanWindow?.fromMs
+    ? [scanPart({...options, partition:"codex"}), scanPart({...options, partition:"other"})]
+    : [scanPart(options)];
+  const results = await Promise.allSettled(jobs);
+  const parts = results.map(r => {
+    if (r.status === "rejected") throw r.reason;
+    return r.value;
+  });
+  rememberScan(key, {
+    pricing,
+    sessions: parts.flatMap(part => part.sessions),
+    sourceStats: parts.flatMap(part => part.sourceStats),
+    sources: parts.flatMap(part => part.sources).map(source => ({...source, warnings:[...source.warnings, ...warnings]})),
+  });
 }
 
 function readRawUsageData(filters: UsageFilters = {}): RawUsageData {
@@ -117,6 +171,10 @@ function readRawUsageData(filters: UsageFilters = {}): RawUsageData {
     sessions: scan.sessions,
     pricing,
   };
+  return rememberScan(cacheKey, data);
+}
+
+function rememberScan(cacheKey: string, data: RawUsageData) {
   scanCache.delete(cacheKey);
   scanCache.set(cacheKey, { data, expiresAt: Date.now() + scanCacheTtlMs });
   while (scanCache.size > scanCacheLimit) scanCache.delete(scanCache.keys().next().value as string);
@@ -155,29 +213,6 @@ export function warmDashboardCache(filters: UsageFilters = {}, options: Dashboar
   child.unref();
 
   return { started: true, key };
-}
-
-export function parseFilters(query: Record<string, unknown>): UsageFilters {
-  const filters: UsageFilters = {};
-  const source = listQuery(query.source);
-  const sourceApp = listQuery(query.sourceApp);
-  const repo = listQuery(query.repo);
-  const model = listQuery(query.model);
-  const from = stringQuery(query.from);
-  const to = stringQuery(query.to);
-  if (source) filters.source = source;
-  if (sourceApp) filters.sourceApp = sourceApp;
-  if (repo) filters.repo = repo;
-  if (model) filters.model = model;
-  if (from) filters.from = from;
-  if (to) filters.to = to;
-  return filters;
-}
-
-export function parseDashboardOptions(query: Record<string, unknown>): DashboardReadOptions {
-  return {
-    splitSourceApps: query.splitSourceApps === "true" || query.splitSourceApps === "1",
-  };
 }
 
 export function readPricingData(): { path: string; models: PricingTable; defaults: PricingTable; contextRules: ReturnType<typeof pricingContextRules> } {
@@ -242,32 +277,6 @@ export function exportCsv(filters: UsageFilters = {}, options: DashboardReadOpti
   return toCsv(readDashboardData(filters, options).sessions);
 }
 
-function stringQuery(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function listQuery(value: unknown): string[] | undefined {
-  const values = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
-  const parsed = values.flatMap((item) => typeof item === "string" ? item.split(",") : []).map((item) => item.trim()).filter(Boolean);
-  return parsed.length ? parsed : undefined;
-}
-
-export function displaySessions(sessions: NormalizedUsage[], options: DashboardReadOptions): NormalizedUsage[] {
-  if (!options.splitSourceApps) return sessions;
-  return sessions.map((session) => {
-    const sourceApp = sourceScopedAppLabel(session);
-    return sourceApp === session.sourceApp ? session : { ...session, sourceApp };
-  });
-}
-
-function sourceScopedAppLabel(session: NormalizedUsage): string {
-  const app = session.sourceApp || fallbackSurfaceLabel(session.detectedSurface);
-  if (!app || app === "Unknown") return sourceClientLabel(session.sourceClient);
-  if (session.sourceClient === "copilot" && app === "Copilot CLI") return "GitHub Copilot CLI";
-  if (!shouldScopeApp(app)) return app;
-  return `${sourceClientLabel(session.sourceClient)} on ${app}`;
-}
-
 function scanWindowFromFilters(filters: UsageFilters) {
   const fromMs = filters.from ? lowerBound(filters.from) : undefined;
   const toMs = filters.to ? upperBound(filters.to) : undefined;
@@ -301,31 +310,17 @@ function cliEntryPath(): string {
   return path.join(currentDir, "cli.js");
 }
 
-function shouldScopeApp(app: string): boolean {
-  const normalized = app.toLowerCase();
-  return normalized.includes("vs code") || normalized.includes("vscode") || normalized.includes("terminal") || normalized.includes("cli");
-}
-
-function sourceClientLabel(source: NormalizedUsage["sourceClient"]): string {
-  if (source === "codex") return "Codex";
-  if (source === "claude") return "Claude Code";
-  if (source === "copilot") return "GitHub Copilot";
-  if (source === "gemini-cli") return "Gemini CLI";
-  if (source === "opencode") return "OpenCode";
-  if (source === "antigravity") return "Antigravity";
-  if (source === "cursor") return "Cursor";
-  return "Unknown";
-}
-
-function fallbackSurfaceLabel(surface: NormalizedUsage["detectedSurface"]): string {
-  if (surface === "terminal_cli") return "Terminal";
-  if (surface === "vscode_extension") return "VS Code";
-  if (surface === "local_agent") return "Desktop local agent";
-  if (surface === "codex_exec") return "Codex";
-  if (surface === "codex_app_cloud") return "Codex app";
-  return "Unknown";
-}
-
 function runtimeCwd(): string {
   return process.env.INIT_CWD || process.cwd();
+}
+
+export function readEfficiency(filters: UsageFilters, options: DashboardReadOptions) {
+  const raw = readRawUsageData(filters);
+  // Preserve adjacency across model and time filters without mutating the shared scan cache.
+  const indexed = displaySessions(raw.sessions, options).map(session => ({
+    ...session,
+    pricingRequests: session.pricingRequests?.map((request,index)=>({...request,ordinal:request.ordinal ?? index})),
+  }));
+  const sessions = filterUsage(indexed, filters, raw.pricing).filter(isDashboardVisibleSession);
+  return buildEfficiency(sessions, raw.pricing);
 }

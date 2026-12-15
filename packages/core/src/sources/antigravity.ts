@@ -11,7 +11,7 @@ import { sqliteFileSignature, sqliteRows, tableExists, withSqliteSnapshot } from
 import type { SourceScanWindow } from "./types.js";
 
 // v2: undated requests keep no timestamp; step fallback survives empty generations.
-const cacheVersion = "antigravity-v3";
+const cacheVersion = "antigravity-v6";
 
 export interface AntigravityAdapterOptions {
   /** Antigravity data root containing `conversations/` and `conversation_summaries.db`. */
@@ -44,6 +44,8 @@ export interface AntigravityScanResult {
 
 /** One usage record decoded from a conversation database (no prompt or response content). */
 export interface AntigravityUsageEvent {
+  effort?: string | undefined;
+  retry?: boolean;
   key: string;
   model: string | undefined;
   modelId: number | undefined;
@@ -124,6 +126,8 @@ export function scanAntigravity(options: AntigravityAdapterOptions): Antigravity
       if (!event.timestamp) untimed += 1;
       const inputTokens = event.inputTokens + event.cacheReadTokens + event.cacheWriteTokens;
       requests.push({
+        effort: event.effort ?? modelEffort(event.model),
+        ...(event.retry ? {retry:true} : {}),
         model: raw ? normalizeAntigravityModel(raw) : undefined,
         inputTokens,
         cachedInputTokens: event.cacheReadTokens,
@@ -276,6 +280,7 @@ export function parseAntigravityConversation(db: DatabaseSync, conversationId: s
       out.malformedRows += 1;
     }
   }
+  const stepEfforts = new Map<string, string>();
   const stepTimes = new Map<string, string>();
   const stepEvents: Array<{ idx: number; event: AntigravityUsageEvent }> = [];
   const stepsCoveredByGenerations = new Set<number>();
@@ -294,6 +299,11 @@ export function parseAntigravityConversation(db: DatabaseSync, conversationId: s
         const infoFields = info ? decodeFields(info) : [];
         const usage = parseUsage(usageBlob, `step:${conversationId}:${row.idx}`);
         usage.model = fieldText(infoFields, 12) ?? fieldText(infoFields, 8);
+        usage.effort = modelEffort(usage.model) ?? modelEffort(fieldText(infoFields, 8));
+        if (usage.effort) {
+          stepEfforts.set(usage.key, usage.effort);
+          stepEfforts.set(`step:${conversationId}:${row.idx}`, usage.effort);
+        }
         usage.modelId ??= positive(fieldVarint(infoFields, 1));
         usage.timestamp = timestamp;
         if (timestamp) stepTimes.set(usage.key, timestamp);
@@ -315,6 +325,7 @@ export function parseAntigravityConversation(db: DatabaseSync, conversationId: s
       const modelId = positive(fieldVarint(chatFields, 3));
       const stepIndices = root.filter((field) => field.number === 2).flatMap((field) => (field.varint !== undefined ? [field.varint] : field.bytes ? packedVarints(field.bytes) : []));
       const stepTime = stepIndices.map((index) => stepTimes.get(`step:${conversationId}:${index}`)).find(Boolean);
+      const linkedEfforts = new Set(stepIndices.map(index => stepEfforts.get(`step:${conversationId}:${index}`)).filter(Boolean));
       const primaryBlob = fieldBytes(chatFields, 4);
       const usages = primaryBlob ? [parseUsage(primaryBlob, `gen:${conversationId}:${row.idx}`)].filter(hasTokens) : [];
       for (const [retryIndex, retry] of chatFields.filter((field) => field.number === 17 && field.bytes).entries()) {
@@ -325,6 +336,7 @@ export function parseAntigravityConversation(db: DatabaseSync, conversationId: s
         // A retry entry that mirrors the primary usage is the same call, not an extra one.
         // Distinct explicit response ids are distinct calls even when token counts match.
         if (usages[0] && (parsed.key === usages[0].key || (sameTokens(parsed, usages[0]) && !(isResponseKey(parsed.key) && isResponseKey(usages[0].key))))) continue;
+        parsed.retry = true;
         usages.push(parsed);
       }
       // Only recovered, non-empty generation usage replaces the linked steps' own usage.
@@ -332,6 +344,8 @@ export function parseAntigravityConversation(db: DatabaseSync, conversationId: s
       for (const usage of usages) {
         if (keys.has(usage.key)) continue;
         keys.add(usage.key);
+        usage.effort = modelEffort(model) ?? modelEffort(fieldText(chatFields, 21)) ?? stepEfforts.get(usage.key)
+          ?? (!usage.retry && linkedEfforts.size === 1 ? [...linkedEfforts][0] : undefined);
         usage.model ??= model;
         usage.modelId ??= modelId;
         usage.timestamp = stepTimes.get(usage.key) ?? stepTime;
@@ -383,6 +397,10 @@ function isResponseKey(key: string): boolean {
 
 function sameTokens(a: AntigravityUsageEvent, b: AntigravityUsageEvent): boolean {
   return a.inputTokens === b.inputTokens && a.cacheReadTokens === b.cacheReadTokens && a.cacheWriteTokens === b.cacheWriteTokens && a.visibleOutputTokens === b.visibleOutputTokens && a.reasoningTokens === b.reasoningTokens;
+}
+
+function modelEffort(raw?: string) {
+  return raw?.trim().toLowerCase().match(/(?:-|\()(minimal|low|medium|high|xhigh|max)\)?$/)?.[1];
 }
 
 /**

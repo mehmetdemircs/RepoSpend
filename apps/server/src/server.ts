@@ -3,11 +3,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyRequest } from "fastify";
-import { pricingInfo } from "@repospend/core";
+import { demoCapacity, demoNow } from "./demo/capacity.js";
+import { demoPricing } from "./demo/fixtures.js";
+import { pricingInfo, pricingContextRules, toCsv } from "@repospend/core";
 import type { CostAnalysisResponse, DashboardResponse, ModelPricing, RepoSpendConfig, UsageFilters } from "@repospend/types";
 import { clearRepoSpendLocalData, clearRepoSpendParseCache, exportCsv, exportJson, parseAnalysisOptions, parseDashboardOptions, parseFilters, readConfigData, readCostAnalysis, readDashboardData, readPricingData, warmDashboardCache, writeConfigData, writePricingData } from "./data.js";
-import { demoModeEnabled, readDemoCostAnalysis, readDemoDashboardData, readDemoRtkGain } from "./demo/index.js";
+import { readDemoEfficiency, readDemoReductions, demoModeEnabled, readDemoCostAnalysis, readDemoDashboardData, readDemoRtkGain } from "./demo/index.js";
 import { readRtkGain } from "./rtk.js";
+import { withLocalData, clearScanCache, readEfficiency } from "./data.js";
+import { capacity } from "./capacity.js";
+import { readReductions } from "./reductions.js";
 
 export interface ServerOptions {
   host?: string;
@@ -20,6 +25,10 @@ export function createServer(options: ServerOptions = {}) {
   const app = Fastify({ logger: false });
 
   app.addHook("onRequest", async (request, reply) => {
+    const mode = request.headers["x-repospend-mode"];
+    if (mode !== undefined && mode !== (demoModeEnabled() ? "demo" : "local")) {
+      return reply.code(409).send({ error: "Dashboard mode changed. Reload the page to continue." });
+    }
     const path = guardRequestPath(request);
     if (isProtectedLocalMutation(request.method, path)) {
       if (!isAllowedLocalHost(request.headers.host)) {
@@ -37,25 +46,43 @@ export function createServer(options: ServerOptions = {}) {
 
   app.get("/api/health", async () => ({ ok: true, app: "RepoSpend", version: readPackageVersion() }));
 
-  app.get("/api/dashboard", async (request): Promise<DashboardResponse> => {
+  app.get("/api/efficiency", async request => {
+    const query = request.query as Record<string, unknown>;
+    const filters = parseFilters(query);
+    return demoModeEnabled() ? readDemoEfficiency(filters, parseDashboardOptions(query)) : withLocalData(() => readEfficiency(filters, parseDashboardOptions(query)), filters);
+  });
+  app.get("/api/rtk/global", async () => demoModeEnabled() ? readDemoRtkGain() : readRtkGain());
+  app.get("/api/rtk", async request => (demoModeEnabled() ? readDemoReductions : readReductions)(parseFilters(request.query as Record<string, unknown>)));
+  app.get("/api/capacity", async () => demoModeEnabled() ? demoCapacity() : capacity(false));
+  app.post("/api/capacity", async (request, reply) => {
+    if (request.headers["x-repospend-refresh"] !== "usage" ||
+        (request.headers.origin && new URL(request.headers.origin).host !== request.headers.host)) {
+      return reply.code(403).send({ error: "Use the local capacity refresh button." });
+    }
+    return demoModeEnabled() ? demoCapacity() : capacity(true);
+  });
+
+  app.get("/api/dashboard", async (request): Promise<DashboardResponse | DashboardResponse["summary"]> => {
     const query = request.query as Record<string, unknown>;
     const filters = parseFilters(query);
     const dashboardOptions = parseDashboardOptions(query);
     const demoMode = demoModeEnabled();
-    const data = demoMode ? readDemoDashboardData(filters, dashboardOptions) : readDashboardData(filters, dashboardOptions);
-    const rtkGain = demoMode ? readDemoRtkGain() : await readRtkGain();
-    const configData = readConfigData();
+    const data = demoMode ? readDemoDashboardData(filters, dashboardOptions) : await withLocalData(() => readDashboardData(filters, dashboardOptions), filters);
+
+    const summary = { ...data.summary, skippedZeroTokenSessions: data.skippedZeroTokenSessions };
+    if (query.summaryOnly === "1") return summary;
+    const configData = demoMode ? { path: "Demo · read-only", config: {} } : readConfigData();
     return {
       ...data,
       appVersion: readPackageVersion(),
-      summary: { ...data.summary, skippedZeroTokenSessions: data.skippedZeroTokenSessions },
+      summary,
       pricing: {
         info: pricingInfo,
-        ...readPricingData(),
+        ...(demoMode ? { path: "Demo · bundled rates", defaults: demoPricing, models: demoPricing, contextRules: pricingContextRules() } : readPricingData()),
       },
       config: configData.config,
       configPath: configData.path,
-      rtkGain,
+      ...(demoMode ? { rtkGain: readDemoRtkGain() } : {}),
     };
   });
 
@@ -63,23 +90,30 @@ export function createServer(options: ServerOptions = {}) {
     const query = request.query as Record<string, unknown>;
     const filters = parseFilters(query);
     const options = parseAnalysisOptions(query);
-    return demoModeEnabled() ? readDemoCostAnalysis(filters, options) : readCostAnalysis(filters, options);
+    const now = new Date();
+    return demoModeEnabled() ? readDemoCostAnalysis(filters, options) : readCostAnalysis(filters, options, now);
   });
 
-  app.put("/api/settings/pricing", async (request) => ({
+  app.addHook("preHandler", async (request, reply) => {
+    if (demoModeEnabled() && request.routeOptions.url?.startsWith("/api/settings/")) {
+      return reply.code(403).send({ error: "Demo settings are read-only." });
+    }
+  });
+
+  app.put("/api/settings/pricing", async (request) => withLocalData(() => ({
     info: pricingInfo,
     ...writePricingData(validatePricingBody(request.body)),
-  }));
+  })));
 
-  app.put("/api/settings/config", async (request) => writeConfigData(validateConfigBody(request.body)));
+  app.put("/api/settings/config", async (request) => withLocalData(() => writeConfigData(validateConfigBody(request.body))));
 
-  app.delete("/api/settings/local-data", async () => clearRepoSpendLocalData());
+  app.delete("/api/settings/local-data", async () => withLocalData(clearRepoSpendLocalData));
 
   app.delete("/api/settings/cache", async () => {
-    if (demoModeEnabled()) return { path: "demo mode (cache disabled)", removed: false, demo: true };
-    return clearRepoSpendParseCache();
+    return withLocalData(clearRepoSpendParseCache);
   });
 
+  app.post("/api/cache/refresh", async () => demoModeEnabled() ? { refreshed: true } : withLocalData(() => { clearScanCache(); return { refreshed: true }; }));
   app.post("/api/cache/warm", async (request) => {
     if (demoModeEnabled()) return { started: false, reason: "demo_mode" };
     const query = request.query as Record<string, unknown>;
@@ -89,14 +123,18 @@ export function createServer(options: ServerOptions = {}) {
   app.get("/api/export.json", async (request, reply) => {
     const query = request.query as Record<string, unknown>;
     reply.header("content-type", "application/json; charset=utf-8");
-    return exportJson(parseFilters(query), parseDashboardOptions(query));
+    const filters = parseFilters(query);
+    if (demoModeEnabled()) return JSON.stringify(readDemoDashboardData(filters, parseDashboardOptions(query)).sessions);
+    return withLocalData(() => exportJson(filters, parseDashboardOptions(query)), filters);
   });
 
   app.get("/api/export.csv", async (request, reply) => {
     const query = request.query as Record<string, unknown>;
     reply.header("content-type", "text/csv; charset=utf-8");
     reply.header("content-disposition", "attachment; filename=\"repospend-export.csv\"");
-    return exportCsv(parseFilters(query), parseDashboardOptions(query));
+    const filters = parseFilters(query);
+    if (demoModeEnabled()) return toCsv(readDemoDashboardData(filters, parseDashboardOptions(query)).sessions);
+    return withLocalData(() => exportCsv(filters, parseDashboardOptions(query)), filters);
   });
 
   if (options.serveWeb !== false) {
@@ -107,7 +145,14 @@ export function createServer(options: ServerOptions = {}) {
     if (!fsExists(webDist)) {
       throw new Error(`RepoSpend web assets are missing. Expected ${packagedWebDist} in the published package, or ${workspaceWebDist} during local development. Run "pnpm pack:prepare" before packaging.`);
     }
+    const demoHtml = demoModeEnabled() ? fs.readFileSync(path.join(webDist, "index.html"), "utf8")
+      .replace("<html ", `<html data-demo-now="${demoNow}" `) : undefined;
+    if (demoHtml) {
+      app.get("/", (_, reply) => reply.type("text/html").send(demoHtml));
+      app.get("/index.html", (_, reply) => reply.type("text/html").send(demoHtml));
+    }
     app.register(fastifyStatic, {
+      ...(demoHtml ? { index: false, globIgnore: ["index.html"] } : {}),
       root: webDist,
       prefix: "/",
       wildcard: false,
@@ -117,6 +162,7 @@ export function createServer(options: ServerOptions = {}) {
         reply.code(404).send({ error: "API route not found" });
         return;
       }
+      if (demoHtml) return reply.type("text/html").send(demoHtml);
       reply.sendFile("index.html");
     });
   }
@@ -173,12 +219,12 @@ function isAddressInUse(error: unknown): boolean {
 function isProtectedLocalMutation(method: string, url: string): boolean {
   if (method !== "PUT" && method !== "POST" && method !== "DELETE") return false;
   const pathname = routerNormalizedPath(url);
-  return pathname.startsWith("/api/settings/") || pathname.startsWith("/api/cache/");
+  return pathname === "/api/capacity" || pathname.startsWith("/api/settings/") || pathname.startsWith("/api/cache/");
 }
 
 // DNS-rebinding guard: local data reads are still reachable only to callers presenting a
 // loopback Host header. CLI and health checks stay open (missing Host is allowed).
-const SENSITIVE_LOCAL_READS = new Set(["/api/dashboard", "/api/analysis", "/api/export.json", "/api/export.csv"]);
+const SENSITIVE_LOCAL_READS = new Set(["/api/efficiency", "/api/rtk/global", "/api/rtk", "/api/capacity", "/api/dashboard", "/api/analysis", "/api/export.json", "/api/export.csv"]);
 
 function isSensitiveLocalRead(method: string, url: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;

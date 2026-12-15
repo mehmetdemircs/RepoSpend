@@ -155,10 +155,7 @@ input {
 
 .sidebar-collapsed .brand-text,
 .sidebar-collapsed .nav-item span,
-.sidebar-collapsed .sidebar-label,
-.sidebar-collapsed .sidebar-status div,
-.sidebar-collapsed .quick-link-label,
-.sidebar-collapsed .quick-link-external {
+.sidebar-collapsed .sidebar-status div {
   display: none;
 }
 
@@ -218,12 +215,6 @@ input {
   padding: 0 4px;
 }
 
-.sidebar-collapsed .quick-link {
-  width: 42px;
-  justify-content: center;
-  padding: 0;
-}
-
 .nav-item:hover {
   background: rgba(148, 163, 184, 0.08);
   color: white;
@@ -233,19 +224,6 @@ input {
   border-color: rgba(45, 212, 191, 0.46);
   background: linear-gradient(135deg, rgba(13, 148, 136, 0.92), rgba(30, 64, 175, 0.76));
   color: white;
-}
-
-.sidebar-section {
-  display: grid;
-  gap: 8px;
-  border-top: 1px solid rgba(148, 163, 184, 0.14);
-  padding-top: 16px;
-  width: 100%;
-}
-
-.quick-links {
-  display: grid;
-  gap: 7px;
 }
 
 .quick-link {
@@ -325,31 +303,12 @@ input {
   transform: translate(1px, -1px);
 }
 
-.quick-link-codex {
-  --quick-link-accent: #5eead4;
-}
-
-.quick-link-claude {
-  --quick-link-accent: #fb923c;
-}
-
-.quick-link-cursor {
-  --quick-link-accent: #38bdf8;
-}
-
 .quick-link-github {
   --quick-link-accent: #c4b5fd;
 }
 
 .quick-link-npm {
   --quick-link-accent: #cb3837;
-}
-
-.sidebar-label {
-  color: #64748b;
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
 }
 
 .sidebar-status {
@@ -3533,7 +3492,7 @@ td {
   display: grid;
   align-items: end;
   gap: 16px;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) min(70%, 920px);
   border-bottom: 1px solid rgba(148, 163, 184, 0.16);
   padding: 12px 0 18px;
 }
@@ -3589,8 +3548,8 @@ td {
 .repo-record-stats {
   display: grid;
   gap: 10px;
-  grid-template-columns: repeat(5, minmax(118px, 1fr));
-  min-width: min(920px, 100%);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  min-width: 0;
 }
 
 .repo-record-stats div {
@@ -4831,10 +4790,7 @@ tbody tr.selected {
   }
 
   .sidebar-collapsed .brand-text,
-  .sidebar-collapsed .nav-item span,
-  .sidebar-collapsed .sidebar-label,
-  .sidebar-collapsed .quick-link-label,
-  .sidebar-collapsed .quick-link-external {
+  .sidebar-collapsed .nav-item span {
     display: block;
   }
 
@@ -4860,20 +4816,6 @@ tbody tr.selected {
 
   .sidebar-status {
     display: none;
-  }
-
-  .sidebar-section {
-    padding-top: 10px;
-  }
-
-  .quick-links {
-    display: flex;
-    gap: 8px;
-    overflow-x: auto;
-  }
-
-  .quick-link {
-    flex: 0 0 auto;
   }
 
   .dashboard-grid {
@@ -4990,10 +4932,6 @@ tbody tr.selected {
 
   .brand-lockup h1 {
     font-size: 17px;
-  }
-
-  .sidebar-section {
-    display: none;
   }
 
   .filter-grid {

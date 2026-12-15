@@ -154,6 +154,8 @@ try {
   const dashboard = await api("/api/dashboard");
   check("api dashboard returns sessions", dashboard.status === 200 && dashboard.body?.sessions?.length === sessions.length, `${dashboard.status} ${dashboard.body?.sessions?.length}`);
   check("api dashboard strips pricingRequests", !hasRequestData(dashboard.text));
+  const agentTokens = dashboard.body.agentActivity.flatMap(agent=>agent.buckets).reduce((sum,bucket)=>sum+bucket.totalTokens,0);
+  check("agent time buckets reconcile with dashboard",agentTokens===dashboard.body.summary.totalTokens);
   const filtered = await api("/api/dashboard?source=opencode");
   check("api source filter", filtered.body?.sessions?.length > 0 && filtered.body.sessions.every((session) => session.sourceClient === "opencode"), JSON.stringify(countBySource(filtered.body?.sessions ?? [])));
   const apiJson = await api("/api/export.json?repo=e2e-alpha");
@@ -207,12 +209,16 @@ async function browserChecks(url) {
   const origin = new URL(url).origin;
   const views = [
     { route: "overview", nav: "Overview", path: "/" },
+    { route: "agents", nav: "Agents", path: "/agents" },
     { route: "repos", nav: "Repos / folders", path: "/repos" },
     { route: "models", nav: "Models", path: "/models" },
     { route: "sessions", nav: "Sessions", path: "/sessions" },
     { route: "cost-lab", nav: "Cost Lab", path: "/cost-lab" },
-    { route: "agent-friction", nav: "Agent Friction", path: "/agent-friction" },
-    { route: "insights", nav: "Insights", path: "/insights" },
+    { route: "agent-friction", nav: "Diagnostics", section: "Command failures", path: "/agent-friction" },
+    { route: "insights", nav: "Diagnostics", section: "Data quality", path: "/insights" },
+    { route: "capacity", nav: "Capacity", path: "/capacity" },
+    { route: "efficiency", nav: "Efficiency", path: "/efficiency" },
+    { route: "rtk", nav: "Diagnostics", section: "RTK", path: "/rtk" },
     { route: "settings", nav: "Settings", path: "/settings" },
   ];
   const viewports = {
@@ -247,7 +253,7 @@ async function browserChecks(url) {
               .filter((chart) => chart.getClientRects().length)
               .map((chart) => {
                 const bars = [...chart.querySelectorAll(".recharts-bar-rectangle path")];
-                const lines = [...chart.querySelectorAll("path.recharts-line-curve")];
+                const lines = [...chart.querySelectorAll("path.recharts-line-curve, path.recharts-area-curve")];
                 return {
                   title: chart.closest(".panel")?.querySelector("h2")?.textContent ?? "",
                   bars: bars.filter((bar) => bar.getBoundingClientRect().width > 0 && bar.getBoundingClientRect().height > 0).length,
@@ -273,6 +279,7 @@ async function browserChecks(url) {
         await page.waitForSelector(".app-shell");
         await page.waitForFunction(() => !document.body.innerText.includes("Loading local usage"), null, { timeout: 60_000 });
         await page.waitForLoadState("networkidle");
+        await page.getByText("Reading local data…", { exact: true }).first().waitFor({ state: "hidden", timeout: 10000 });
       };
       const open = async (pathName) => {
         await page.goto(new URL(pathName, url).toString());
@@ -307,11 +314,96 @@ async function browserChecks(url) {
           const nav = page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name: view.nav });
           if (!(await nav.filter({ visible: true }).count())) await visible(page.getByRole("button", { name: /menu|navigation|expand sidebar/i })).click({ timeout: 2_000 }).catch(() => {});
           await visible(nav).click({ timeout: 10_000 });
+          if (view.section) await page.getByRole("navigation", {name:"Diagnostics"}).getByRole("button",{name:view.section}).click();
           await page.waitForURL((current) => current.pathname === view.path);
           await ready();
           check(`${viewportName} nav reaches ${view.route}`, true);
           await noOverflow(view.route);
+          if (["repos","sessions","models"].includes(view.route)) {
+            const width = await page.locator(".table-wrap tbody td:first-child").first().evaluate(td=>td.getBoundingClientRect().width);
+            check(`${viewportName} ${view.route} name column remains readable`,width >= (viewportName==="desktop"?178:108),width);
+          }
+          if (view.route === "repos") {
+            const fits = await page.locator(".repo-table tbody td:first-child span").first().evaluate(label=>{
+              const node = [...label.childNodes].find(child=>child.nodeType===Node.TEXT_NODE);
+              if(!node)return false;
+              const original=node.nodeValue;
+              try {
+                node.nodeValue="a_very_long_repository_with_unbroken_identifiers_0123456789".repeat(2);
+                return label.scrollWidth<=label.closest("td").clientWidth+1;
+              } finally {node.nodeValue=original;}
+            });
+            check(`${viewportName} long repository name fits`,fits);
+          }
+          if(view.route==="models"){
+            const choices=page.locator(".comparison-chips button");
+            await choices.nth(0).click();
+            await choices.nth(1).click();
+            check(`${viewportName} two models side by side`,await page.locator(".mix-grid article").count()===2);
+            await noOverflow("model-comparison");
+          }
+          if (view.route === "agents") {
+            await page.getByRole("group",{name:"Agent ranking"}).getByText("API equivalent").click();
+            check(`${viewportName} rank by cost`,(await page.locator(".agent-labels").textContent()).includes("API equivalent · share"));
+            const agents = page.locator("button.agent-line");
+            check(`${viewportName} agent comparison`, await agents.count() >= 3);
+            check(`${viewportName} agent rankings expose metric labels`, await page.getByRole("button", { name: /API equivalent.*Sessions.*Cache reads.*Tokens/i }).count() >= 3);
+            await agents.nth(1).click();
+            check(`${viewportName} selected agent profile`, await agents.nth(1).getAttribute("aria-pressed") === "true" && await page.locator(".agent-lists button").count()>0);
+            await page.getByRole("button",{name:"Search and saved views"}).click();
+            await page.getByLabel("Search current results").fill("e2e");
+            check(`${viewportName} search matches current data`, await page.locator(".found button").count()>0);
+            await shot("search");
+            await page.keyboard.press("Escape");
+          }
+          if (view.route === "capacity") {
+            const refresh = page.getByRole("button", { name: "Refresh provider usage" });
+            await refresh.waitFor({ state: "visible", timeout: 5000 });
+            check(`${viewportName} refresh is explicit`, await refresh.isEnabled());
+            const usage = page.locator(".quota-provider a.usage-link");
+            const links = await usage.evaluateAll(nodes => nodes.map(a => [a.href, a.target, a.rel]));
+            check(`${viewportName} official usage links`, links.length === 3 &&
+              links[0][0] === "https://chatgpt.com/settings/usage?tab=overview" &&
+              links[1][0] === "https://claude.ai/settings/usage" &&
+              links.every(([href, target, rel]) => href.startsWith("https://") && target === "_blank" && rel.includes("noreferrer")));
+            check(`${viewportName} no sidebar links and only detected Copilot`,
+              await page.locator(".sidebar a").count() === 0 &&
+              await page.locator("nav[aria-label='Other provider accounts'] a").count() === 1 &&
+              await page.getByRole("link", { name: /Copilot billing/ }).isVisible());
+          }
+          if (view.route === "settings") {
+            await page.getByRole("tab", { name: "About" }).click();
+            check(`${viewportName} project links in About`, await page.locator('.settings-panel a[href="https://github.com/mehmetdemircs/RepoSpend"], .settings-panel a[href="https://www.npmjs.com/package/repospend"]').count() === 2);
+            await noOverflow("about");
+            await shot("about");
+            await page.getByRole("tab",{name:"Subscriptions"}).click();
+            const choice = page.getByRole("combobox", { name: "Check a usage option" });
+            for (const route of ["api","boost","reset","overage"]) {
+              await choice.selectOption(route);
+              check(`${viewportName} excludes ${route}`, (await text()).includes("Excluded by policy"));
+            }
+            await choice.selectOption("included");
+            await page.getByRole("tab",{name:"Pricing"}).click();
+          }
+          if (view.route === "efficiency") await page.getByText("Model and effort",{exact:true}).waitFor();
+          if (view.route === "efficiency") check(`${viewportName} efficiency renders`, (await text()).includes("Model and effort"));
+          if (view.route === "rtk") {
+            await page.getByText(/RTK history is missing/).waitFor();
+            check(`${viewportName} missing RTK has a fallback`, true);
+          }
           if (view.route === "overview") {
+            const more = page.getByText("Compare models and repositories", {exact:true});
+            check(`${viewportName} timeline plus two interactive rankings visible by default`, await page.locator(".recharts-wrapper:visible").count()===1 && await page.locator(".rank-grid .rank-panel:visible").count()===2 && await page.locator(".rank-grid .rank-row:visible").count()>=2);
+            const filters = page.getByRole("button",{ name:"Filters",exact:true });
+            await filters.click();
+            check(`${viewportName} filters expand`,await page.locator("#more-filters").isVisible());
+            await filters.click();
+            await page.getByRole("button",{name:"Split by agent"}).click();
+            await page.locator(".timeline-chart-panel .recharts-bar-rectangle path").first().waitFor();
+            check(`${viewportName} agent bars render`, await page.locator(".timeline-chart-panel .recharts-bar").count()>=3);
+            await shot("by-agent");
+            await page.getByRole("button",{name:"Show total"}).click();
+            await more.click();
             await page.waitForTimeout(4000);
             const { settled, charts } = await settledCharts(true);
             const marks = charts.map(({ title, bars, lineLength }) => `${title}: bars=${bars} line=${lineLength}`).join(" | ");
@@ -319,10 +411,78 @@ async function browserChecks(url) {
             check(`${viewportName} overview timeline plots a visible line or bars`, charts[0]?.lineLength > 0 || charts[0]?.bars > 0, marks);
             check(`${viewportName} overview model and repo charts plot visible bars`, charts.length === 3 && charts.slice(1).every((chart) => chart.bars > 0), marks);
             check(`${viewportName} overview charts finish drawing`, settled, marks);
+            await more.click();
+            await page.evaluate(() => window.scrollTo(0, 0));
+            const collapsed = await settledCharts(true);
+            check(`${viewportName} collapsed timeline remains drawn`, collapsed.settled && collapsed.charts[0]?.lineLength > 0);
+          }
+          if (view.route === "efficiency") {
+            const tables = await page.locator(".report-grid").evaluateAll(nodes => nodes.map(node => node.scrollWidth - node.clientWidth));
+            check(`${viewportName} diagnostic columns fit`, tables.length > 0 && tables.every(extra => extra <= 1));
           }
           await shot(view.route);
         });
       }
+
+      await step("chart keyboard drilldown", async()=>{
+        await open("/models?range=all");
+        const first=page.locator(".model-chart-panel .drill-bar").first();
+        await first.focus();
+        await first.press("Enter");
+        await page.waitForURL(current=>current.searchParams.has("model"));
+        await ready();
+        check(`${viewportName} chart keyboard filters models`,await page.locator(".model-share-row").count()===1);
+      });
+
+      await step("saved views and agent links", async () => {
+        await open("/agents?range=all");
+        await page.getByRole("button",{name:"Search and saved views"}).click();
+        await page.getByLabel("Name this view").fill("My agents");
+        await page.getByRole("button",{name:"Save",exact:true}).click();
+        await page.getByRole("dialog").getByText("My agents",{exact:true}).waitFor();
+        await page.keyboard.press("Escape");
+        await page.locator(".agent-panel .agent-head").last().getByRole("button",{name:/sessions/i}).click();
+        await ready();
+        check(`${viewportName} agent filters sessions`, new URL(page.url()).searchParams.has("source") && new URL(page.url()).pathname==="/sessions");
+        await page.getByRole("button",{name:"Search and saved views"}).click();
+        await page.getByRole("button",{name:"My agents",exact:true}).click();
+        await ready();
+        check(`${viewportName} saved view restores filters`,new URL(page.url()).pathname==="/agents"&&!new URL(page.url()).searchParams.has("source"));
+        await open("/?range=last7");
+        const compare=page.getByRole("button",{name:"Compare with previous period"});
+        if(await compare.count()){
+          await compare.click();
+          await page.getByText(/vs previous period|No earlier records/).first().waitFor();
+          check(`${viewportName} comparison returns`,true);
+          await shot("period");
+        } else check(`${viewportName} comparison renders`,false);
+      });
+
+      await step("inactive filter stays scoped", async () => {
+        await open("/?range=last7&source=cursor");
+        await page.getByRole("button",{name:"Compare with previous period"}).waitFor();
+        check(`${viewportName} empty window preserves client and comparison`,new URL(page.url()).searchParams.get("source")==="cursor" && await page.locator(".agent-line").count()===0);
+      });
+      await step("optional provider accounts", async () => {
+        let detected = true;
+        await page.route("**/api/capacity", route => route.fulfill({
+          json: { windows: [], failed: [], unavailable: [], refreshAvailableAt: 0, copilotDetected: detected, cursorEnabled: detected },
+        }));
+        try {
+          await open("/capacity");
+          const accounts = page.getByRole("navigation", { name: "Other provider accounts" });
+          await accounts.waitFor({ state: "visible" });
+          check(`${viewportName} detected accounts link to billing and usage`,
+            await accounts.getByRole("link", { name: /Copilot billing/ }).getAttribute("href") === "https://github.com/settings/billing" &&
+            await accounts.getByRole("link", { name: /Cursor usage/ }).getAttribute("href") === "https://cursor.com/dashboard/usage");
+          detected = false;
+          await open("/capacity");
+          await page.getByRole("link", { name: /Codex usage/ }).waitFor();
+          check(`${viewportName} hides undetected accounts`, await accounts.count() === 0);
+        } finally {
+          await page.unroute("**/api/capacity");
+        }
+      });
 
       let repoBody = "";
       await step("repo detail opens from repos list", async () => {
@@ -337,15 +497,98 @@ async function browserChecks(url) {
         check(`${viewportName} repo detail shows the opened repo`, (await text()).includes("e2e-beta"));
         await noOverflow("repo-detail");
         await shot("repo-detail");
+        const repoPath = new URL(page.url()).pathname;
+        await page.getByRole("button",{name:"Back to repos / folders"}).click();
+        await page.waitForURL(current=>current.pathname==="/repos"&&!current.searchParams.has("repo"));
+        await ready();
+        check(`${viewportName} returning to repos removes detail scope`,!new URL(page.url()).searchParams.has("repo") && await page.locator(".repo-table tbody tr").count()>1);
+        await open(repoPath + "?range=custom&from=2001-01-01&to=2001-01-02");
+        const empty = "No matching activity for this repo";
+        check(`${viewportName} quiet dates retain repo`, new URL(page.url()).pathname === repoPath && (await text()).includes(empty));
+        await visible(page.locator('select[aria-label="Date range"]')).selectOption("all");
+        await ready();
+        await page.getByText(empty,{exact:false}).waitFor({state:"hidden",timeout:15000});
+        const restored = await text();
+        check(`${viewportName} widening dates restores repo`, new URL(page.url()).pathname === repoPath && restored.includes("e2e-beta") && !restored.includes(empty));
+      });
+
+      await step("repo list pagination on slow return", async()=>{
+        let returning=false;
+        await page.route("**/api/dashboard**", async route=>{
+          // Keep the historical fixture visible while the UI uses rolling 24h URLs.
+          const fixtureUrl=new URL(route.request().url());
+          fixtureUrl.searchParams.delete("from");
+          fixtureUrl.searchParams.delete("to");
+          const response=await route.fetch({url:fixtureUrl.toString()});
+          const json=await response.json();
+          if(!new URL(route.request().url()).searchParams.has("repo")){
+            const extra=Array.from({length:25},(_,i)=>({...json.repos[0],id:"fake-"+i,label:"fake-"+i,estimatedCostUsd:1000+i}));
+            json.repos=[...extra,...json.repos];
+            if(returning)await page.waitForTimeout(450);
+          }
+          await route.fulfill({response,json});
+        });
+        try {
+          await open("/repos?range=last24");
+          await page.getByRole("button",{name:"Next",exact:true}).click();
+          await page.locator(".repo-table tr",{hasText:"e2e-beta"}).locator("td").first().click();
+          await page.waitForURL(/\/repos\/.+/);
+          await ready();
+          returning=true;
+          const response=page.waitForResponse(r=>r.url().includes("/api/dashboard")&&!new URL(r.url()).searchParams.has("repo"));
+          if(viewportName==="desktop"){
+            await page.getByRole("navigation",{name:"Primary"}).getByRole("button",{name:"Repos / folders",exact:true}).click();
+          }else{
+            await page.getByRole("button",{name:"Back to repos / folders"}).click();
+          }
+          await response;
+          await ready();
+          check(`${viewportName} delayed list stays on page two`,!new URL(page.url()).searchParams.has("repo") && (await text()).includes("Page 2 / 2"));
+          await page.locator(".repo-table tr",{hasText:"e2e-beta"}).locator("td").first().click();
+          await page.waitForURL(/\/repos\/.+/);
+          await ready();
+          await page.getByRole("tab",{name:"Sessions",exact:true}).click();
+          await page.locator(".repo-detail-page .sessions-table tbody td").first().click();
+          await page.waitForURL(/\/sessions\/.+/);
+          await page.goBack();
+          await page.waitForURL(/\/repos\/.+/);
+          await ready();
+          const restored=page.waitForResponse(r=>r.url().includes("/api/dashboard")&&!new URL(r.url()).searchParams.has("repo"));
+          await page.goBack();
+          await restored;
+          await page.getByText("Updating local usage…",{exact:false}).waitFor({state:"hidden"});
+          await ready();
+          check(`${viewportName} nested browser Back restores rolling list page`,new URL(page.url()).searchParams.get("range")==="last24" && (await text()).includes("Page 2 / 2"));
+        } finally {await page.unrouteAll({behavior:"wait"})}
+      });
+
+      await step("zero pricing coverage",async()=>{
+        await page.route("**/api/dashboard**",async route=>{
+          const response=await route.fetch();
+          const json=await response.json();
+          for(const row of [...json.models,...json.repos,json.summary])delete row.estimatedCostUsd;
+          await route.fulfill({response,json});
+        });
+        try{
+          for(const view of ["models","repos"]){
+            await open("/"+view+"?range=all");
+            const stats=await page.locator(".page-summary-panel").first().innerText();
+            check(`${viewportName} ${view} has no false cost leader`,stats.includes("None")&&stats.includes("—"),stats.slice(0,180));
+          }
+        }finally{await page.unrouteAll({behavior:"wait"})}
       });
 
       await step("session detail opens from sessions list", async () => {
         await open("/sessions?range=all");
-        await visible(page.locator(".clickable-row")).click();
+        await page.getByPlaceholder("Search sessions...").fill("e2e");
+        await visible(page.locator(".clickable-row")).locator("td").first().click();
         await page.waitForURL(/\/sessions\/.+/);
         await ready();
         await noOverflow("session-detail");
         await shot("session-detail");
+        await page.getByRole("button",{name:"Back to sessions"}).click();
+        await ready();
+        check(`${viewportName} session search survives detail`,await page.getByPlaceholder("Search sessions...").inputValue()==="e2e");
       });
 
       await step("UI source filter reaches API", async () => {
@@ -378,8 +621,14 @@ async function browserChecks(url) {
         const analysisResponse = await analysisAfter(() => true, () => open("/cost-lab?range=all"));
         check(`${viewportName} cost lab calls /api/analysis`, analysisResponse.ok());
         const body = await text();
-        for (const probe of [/what-if|simulat/i, /cache/i, /week/i, /commit/i, /task/i, /historical/i, /API-equivalent/i]) check(`${viewportName} cost lab shows ${probe.source}`, probe.test(body));
-        check(`${viewportName} cost lab shows the fixture commit`, body.includes(fixtures.commitSubject) || body.includes("e2e-alpha"));
+        for (const probe of [/what-if|simulat/i, /cache/i, /week/i, /commit/i, /cost per session/i, /historical/i, /API-equivalent/i]) check(`${viewportName} cost lab shows ${probe.source}`, probe.test(body));
+        for(const name of ["Weekly changes","Cache","Historical rates","Cost per session & commit"]){
+          await page.locator(".lab-tabs").getByRole("button",{name,exact:true}).click();
+          await noOverflow("cost-lab-"+name);
+        }
+        const tasks=await text();
+        check(`${viewportName} cost lab shows the fixture commit`, tasks.includes(fixtures.commitSubject) || tasks.includes("e2e-alpha"));
+        await page.locator(".lab-tabs").getByRole("button",{name:"Simulator"}).click();
         await noOverflow("cost-lab");
         await shot("cost-lab");
       });
@@ -401,10 +650,21 @@ async function browserChecks(url) {
       });
       await step("cost lab what-if model switch", async () => {
         const target = visible(page.getByRole("combobox", { name: /as if it ran on/i }));
-        const switched = await analysisAfter((requestUrl) => requestUrl.includes("whatIf=gpt-6.3-astra"), () => target.selectOption("gpt-6.3-astra", { timeout: 10_000 }));
+        await target.fill("zznomatch");
+        check(`${viewportName} picker empty state`, (await text()).includes("No matches. Try"));
+        await target.press("Escape");
+        await target.fill("openai 6.3 astra");
+        check(`${viewportName} provider alias search`,await page.getByRole("option",{name:/gpt-6.3-astra/}).count()===1);
+        const switched = await analysisAfter((requestUrl) => requestUrl.includes("whatIf=gpt-6.3-astra"), () => target.press("Enter"));
         const body = await switched.json();
         check(`${viewportName} cost lab what-if switch re-prices`, body.whatIf?.targetModel === "gpt-6.3-astra" && Number.isFinite(body.whatIf.simulatedCostUsd), JSON.stringify(body.whatIf ?? null).slice(0, 200));
         await ready();
+        const extra=page.getByRole("combobox",{name:"Compare model 2"});
+        await extra.fill("opus 5.5");
+        const option = page.getByRole("option",{name:/claude-opus-5-5 /}).first();
+        const additional = await analysisAfter(url=>url.includes("compare=claude-opus-5-5"),()=>viewportName==="mobile"?option.tap():option.click());
+        await ready();
+        check(`${viewportName} two simulations on one snapshot`,(await additional.json()).comparisons.length===1 && await page.locator(".sim-row").count()===2);
         await noOverflow("cost-lab-what-if");
         await shot("cost-lab-what-if");
       });
@@ -426,7 +686,7 @@ function checkPackageContents() {
   check("npm pack lists files", files.length > 0, packed.stderr);
   const forbidden = files.filter((file) => /^(\.logs|\.local|\.claude|\.codex|scripts|marketing|coverage|apps|packages)\/|e2e|fixture|\.env|\.tgz$|summary\.json$/i.test(file));
   check("npm package has no private/QA/generated files", forbidden.length === 0, forbidden.join(", "));
-  for (const required of ["dist/cli.js", "dist/main.js", "web-dist/index.html", "README.md", "CHANGELOG.md", "docs/llms.txt", "docs/pricing.md", "docs/pricing-data.json"]) check(`npm package includes ${required}`, files.includes(required));
+  for (const required of ["dist/cli.js", "dist/main.js", "dist/scan-worker.js", "web-dist/index.html", "README.md", "CHANGELOG.md", "docs/llms.txt", "docs/pricing.md", "docs/pricing-data.json"]) check(`npm package includes ${required}`, files.includes(required));
 }
 
 function freePort() {

@@ -12,6 +12,7 @@ import type { BaseScanResult, SourceAdapter, SourceScanWindow } from "./types.js
 export type { BaseScanOptions, BaseScanResult, BaseScanStats, SourceAdapter, SourceScanWindow } from "./types.js";
 
 export interface UsageSourceScanOptions {
+  partition?: "codex" | "other";
   config?: RepoSpendConfig;
   pricing: PricingTable;
   codexHome?: string;
@@ -66,6 +67,7 @@ export function scanUsageSources(options: UsageSourceScanOptions): UsageSourceSc
   const sessions: NormalizedUsage[] = [];
 
   for (const entry of adapters) {
+    if (options.partition && (entry.adapter.id === "codex") !== (options.partition === "codex")) continue;
     if (entry.enabled && !entry.enabled(options)) continue;
     const home = options[entry.homeKey];
     const result: BaseScanResult = entry.adapter.scan({

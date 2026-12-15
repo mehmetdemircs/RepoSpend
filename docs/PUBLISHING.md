@@ -18,11 +18,34 @@ pnpm test
 pnpm build
 node scripts/test-packed.mjs
 pnpm test:e2e
+pnpm build:demo
+pnpm test:demo
 npm publish --dry-run
 ```
 
 Make sure `package.json` and the workspace package versions match the intended
 release version.
+
+## Browser demo
+
+Run `pnpm preview:demo` after the build to serve the static dashboard at
+`http://localhost:3185`. The browser tests use a separate ephemeral loopback port
+and require Playwright Chromium. Only `apps/web/demo-dist/` belongs on the demo
+host. Keep the local Fastify server, repository checkout and user data off that
+host. Serve unknown dashboard paths with the root HTML for direct links and
+preserve repository paths. Disable injected analytics for this origin.
+
+The npm tag workflow does not deploy the demo or the marketing site.
+Before pushing the release branch or tag, complete these steps in order.
+
+1. Publish only the reviewed static output to `demo.repospend.com` with HTTPS
+   and the routing and privacy settings above.
+2. In fresh tabs, open `/`, `/#by-agent`, `/capacity`, `/cost-lab`,
+   `/agents?source=claude`, `/repos/demo/middle-earth/one-ring-infra`
+   and `/sessions/lotr-session-001`. Check the sample data, hard reloads and
+   network activity. Only static files should load.
+3. Once the public links work, proceed with the release tag. Verify the
+   published package before deploying the marketing website.
 
 ## Version Bump
 

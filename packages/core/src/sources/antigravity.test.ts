@@ -76,6 +76,19 @@ function createSummaries(root: string, rows: Array<{ id: string; title: string; 
 }
 
 describe("Antigravity adapter", () => {
+  it("keeps explicit step effort for matching generations and standalone steps", () => {
+    const root = makeTempDir();
+    createConversation(root, "effort", (db) => {
+      for (const idx of [1, 2]) {
+        const tokens = usage({ input: 50, output: 5, responseId: "effort-" + idx });
+        db.prepare("INSERT INTO steps VALUES (?, ?, ?)").run(idx, 15, encode([[9, tokens], [24, [[12, "gemini-4-neon"], [8, "Gemini 4 Neon (High)"]]]]));
+        if (idx === 1) db.prepare("INSERT INTO gen_metadata VALUES (?, ?, 0)").run(0, encode([[1, [[4, tokens], [19, "gemini-4-neon"]]], [2, 1]]));
+      }
+    });
+    const result = scanAntigravity({ antigravityHome: root, pricing });
+    expect(result.sessions[0]?.pricingRequests?.map(request => request.effort)).toEqual(["high", "high"]);
+  });
+
   it("decodes generator usage, dates it from steps, and maps the workspace", () => {
     const root = makeTempDir();
     const workspace = path.join(makeTempDir(), "antigravity-repo");
@@ -97,6 +110,7 @@ describe("Antigravity adapter", () => {
     const session = result.sessions[0]!;
     expect(session).toMatchObject({ id: "antigravity:conv-1", sourceClient: "antigravity", cwd: workspace, title: "Refactor", model: "gemini-4-neon", provider: "google" });
     expect(session.pricingRequests).toHaveLength(2);
+    expect(session.pricingRequests?.[0]?.effort).toBe("high");
     expect(session.pricingRequests?.map((request) => request.timestamp)).toEqual(["2026-12-05T15:45:11.000Z", "2026-12-05T15:46:00.000Z"]);
     // Cache reads are reported apart from input and become a subset of normalized input.
     expect(session.inputTokens).toBe(7_192 + 15_490 + 100);
