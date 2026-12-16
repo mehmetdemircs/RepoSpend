@@ -47,6 +47,9 @@ export default defineConfig({
           createElement("meta", { key: "robots", name: "robots", content: "index,follow" }),
           createElement("link", { key: "canonical", rel: "canonical", href: canonical }),
         ];
+        if (page.path === "/") {
+          head.push(createElement("meta", { key: "bing", name: "msvalidate.01", content: "7EFD30EF5787DC8BDC982094E3639D3F" }));
+        }
         const source = template
           .replace(/<meta\s+name="description"[^>]*>/, "")
           .replace("<title>RepoSpend</title>", () => renderToStaticMarkup(head))
