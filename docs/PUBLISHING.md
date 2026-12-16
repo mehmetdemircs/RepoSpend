@@ -32,8 +32,21 @@ Run `pnpm preview:demo` after the build to serve the static dashboard at
 `http://localhost:3185`. The browser tests use a separate ephemeral loopback port
 and require Playwright Chromium. Only `apps/web/demo-dist/` belongs on the demo
 host. Keep the local Fastify server, repository checkout and user data off that
-host. Serve unknown dashboard paths with the root HTML for direct links and
-preserve repository paths. Disable injected analytics for this origin.
+host. Serve the generated HTML files at their extensionless paths before the
+SPA fallback. Preserve repository paths and disable injected analytics.
+
+The static export includes robots.txt and a sitemap for every report, settings,
+fictional repository and session, plus example agent filters. Older comparison
+sessions link to the 14-day view. Other valid filter combinations are indexable
+without enumerating arbitrary dates or filter combinations. Static assets share
+one HTML response per path. Filtered URLs rely on the rendered canonical after
+JavaScript runs, including the two agent examples in the sitemap. Crawlers may
+select the unfiltered page instead. The dashboard also updates the canonical
+on history navigation. Invalid date ranges and unknown agent, app,
+repository or model filter values get noindex and the base canonical. The legacy /commands link resolves to /agent-friction.
+Unknown navigation paths can receive the overview HTML with HTTP 200 under the
+SPA fallback. After JavaScript runs they show a missing-page message with
+noindex and no canonical. Check both raw and rendered responses on the host.
 
 The npm tag workflow does not deploy the demo or the marketing site.
 Before pushing the release branch or tag, complete these steps in order.

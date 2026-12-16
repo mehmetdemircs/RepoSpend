@@ -53,17 +53,19 @@ export function buildUrlSearch({
   filters,
   rangePreset,
   metric,
+  includeDefaultRange = false,
 }: {
   filters: Filters;
   rangePreset: RangePreset;
   metric: MetricKey;
+  includeDefaultRange?: boolean;
 }): string {
   const params = new URLSearchParams();
   setListParam(params, "source", filters.source);
   setListParam(params, "sourceApp", filters.sourceApp);
   setListParam(params, "repo", filters.repo);
   setListParam(params, "model", filters.model);
-  if (rangePreset !== "last7") params.set("range", rangePreset);
+  if (includeDefaultRange || rangePreset !== "last7") params.set("range", rangePreset);
   if (rangePreset === "custom") {
     if (filters.from) params.set("from", dateInputValue(filters.from));
     if (filters.to) params.set("to", dateInputValue(filters.to));

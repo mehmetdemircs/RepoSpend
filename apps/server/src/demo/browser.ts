@@ -1,11 +1,12 @@
 // Entry point only for the static build. Never fall through to the machine running a visitor's browser.
-import { pricingContextRules, pricingInfo } from "@repospend/core";
+import { defaultPricing as demoPricing, pricingContextRules, pricingInfo } from "@repospend/core";
 import { parseAnalysisOptions, parseDashboardOptions, parseFilters } from "../dashboard-query.js";
 import { demoCapacity, demoNow } from "./capacity.js";
-import { demoPricing } from "./fixtures.js";
 import { readDemoCostAnalysis, readDemoDashboardData, readDemoEfficiency, readDemoReductions, readDemoRtkGain } from "./index.js";
 
 export { demoNow };
+export { demoInputs } from "./fixtures.js";
+export { validDemoFilters } from "./index.js";
 export const publicDemo = true;
 export const preferenceKey = (key: string) => "demo." + key;
 

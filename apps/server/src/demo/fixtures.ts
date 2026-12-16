@@ -1,9 +1,6 @@
-import { defaultPricing } from "@repospend/core";
 import type { DashboardSourceStats, NormalizedUsage, SourceStatus } from "@repospend/types";
 
 export const baseDate = "2026-12-15";
-
-export const demoPricing = defaultPricing;
 
 export type DemoSessionInput = {
   id: string;

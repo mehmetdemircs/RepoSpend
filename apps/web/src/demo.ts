@@ -1,4 +1,6 @@
 export const publicDemo = false;
+export const demoInputs = [] as const;
+export const validDemoFilters: (params: URLSearchParams) => boolean = () => true;
 // The packaged demo server and the development server supply the same snapshot clock.
 export const demoNow = typeof document === "undefined" ? undefined :
   Number(document.documentElement.dataset.demoNow) || undefined;

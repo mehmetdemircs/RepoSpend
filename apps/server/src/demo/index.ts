@@ -1,7 +1,7 @@
-import { buildEfficiency, buildCostAnalysis, buildDashboardSnapshot, calculateRequestCostsUsd, commitScanTargets, filterUsage, isDashboardVisibleSession, upperBound, type GitCommit } from "@repospend/core";
+import { defaultPricing as demoPricing, buildEfficiency, buildCostAnalysis, buildDashboardSnapshot, calculateRequestCostsUsd, commitScanTargets, filterUsage, isDashboardVisibleSession, upperBound, type GitCommit } from "@repospend/core";
 import type { CostAnalysisResponse, DashboardSnapshot, NormalizedUsage, PricingRequest, UsageFilters } from "@repospend/types";
 import { displaySessions, type AnalysisReadOptions, type DashboardReadOptions } from "../dashboard-query.js";
-import { baseDate, demoInputs, demoPricing, demoSources, demoSourceStats, type DemoSessionInput } from "./fixtures.js";
+import { baseDate, demoInputs, demoSources, demoSourceStats, type DemoSessionInput } from "./fixtures.js";
 
 import { demoGain, demoReductions } from "./rtk.js";
 
@@ -29,6 +29,27 @@ export function readDemoDashboardData(filters: UsageFilters = {}, options: Dashb
 
 const dayMs = 24 * 60 * 60 * 1000;
 const demoSessions = demoInputs.map(toSession);
+
+// A valid filter can have no results in a particular week. Check its values
+// against the entire fixture, including both display modes for app labels.
+export function validDemoFilters(params: URLSearchParams) {
+  const from = params.get("from");
+  const to = params.get("to");
+  for (const value of [from, to]) {
+    if (!value) continue;
+    const date = new Date(value + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) return false;
+  }
+  if (from && to && from > to) return false;
+  for (const key of ["source", "sourceApp", "repo", "model"] as const) {
+    for (const value of params.getAll(key).flatMap(list => list.split(","))) {
+      if (filterUsage(demoSessions, { [key]: [value] }).length) continue;
+      if (key === "sourceApp" && displaySessions(demoSessions, { splitSourceApps: true }).some(row => row.sourceApp === value)) continue;
+      return false;
+    }
+  }
+  return true;
+}
 
 export async function readDemoCostAnalysis(filters: UsageFilters = {}, options: AnalysisReadOptions = { pricingMode: "current" }): Promise<CostAnalysisResponse> {
   const weekEndMs = (filters.to ? upperBound(filters.to) : undefined) ?? Date.parse(`${baseDate}T23:59:59.999Z`);

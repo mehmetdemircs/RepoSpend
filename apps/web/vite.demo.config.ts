@@ -1,4 +1,8 @@
 import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { demoInputs } from "../server/src/demo/fixtures";
+import { agentFilters, DemoGuide, demoMeta, demoOrigin, demoPages } from "./src/demo-pages";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { version } from "../../package.json";
@@ -14,9 +18,7 @@ export default defineConfig({
       if (id === "./demo" && importer?.startsWith(file("./src/"))) return file("../server/src/demo/browser.ts");
     },
     transformIndexHtml(html) {
-      return html.replace("<title>RepoSpend</title>", "<title>RepoSpend interactive demo · Middle-earth</title>")
-        .replace("<head>", `<head>
-    <meta name="robots" content="noindex,follow">
+      return html.replace("<head>", `<head>
     <meta name="referrer" content="no-referrer">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">`);
     },
@@ -28,6 +30,39 @@ export default defineConfig({
         if (Object.keys(entry.modules).some(id => /\/apps\/server\/src\/(data|server|scan-worker)\.ts$/.test(id)))
           this.error("Static demo imported a local data source");
       }
+    },
+  }, {
+    name: "demo-documents",
+    enforce: "post",
+    generateBundle(_, bundle) {
+      const index = bundle["index.html"];
+      if (index?.type !== "asset") this.error("Missing demo template");
+      const template = String(index.source);
+      const pages = demoPages(demoInputs);
+      for (const page of pages) {
+        const { title, description, canonical } = demoMeta(page);
+        const head = [
+          createElement("title", { key: "title" }, title),
+          createElement("meta", { key: "description", name: "description", content: description }),
+          createElement("meta", { key: "robots", name: "robots", content: "index,follow" }),
+          createElement("link", { key: "canonical", rel: "canonical", href: canonical }),
+        ];
+        const source = template
+          .replace(/<meta\s+name="description"[^>]*>/, "")
+          .replace("<title>RepoSpend</title>", () => renderToStaticMarkup(head))
+          .replace('<div id="root"></div>', () => `<div id="root">${renderToStaticMarkup(createElement(DemoGuide, { page, pages, initial: true }))}</div>`);
+        if (page.path === "/") index.source = source;
+        else this.emitFile({ type: "asset", fileName: page.path.slice(1) + ".html", source });
+        if (page.path === "/agent-friction") this.emitFile({ type: "asset", fileName: "commands.html", source });
+      }
+      const urls = [...pages.map(page => demoMeta(page).canonical), ...agentFilters.map(item => demoOrigin + item.path)];
+      this.emitFile({ type: "asset", fileName: "robots.txt",
+        source: `User-agent: *\nAllow: /\nSitemap: ${demoOrigin}/sitemap.xml\n` });
+      this.emitFile({ type: "asset", fileName: "sitemap.xml",
+        source: `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${urls.map(url => `  <url><loc>${url.replaceAll("&", "&amp;")}</loc></url>`).join("\n")}
+</urlset>\n` });
     },
   }],
   build: { outDir: "demo-dist", chunkSizeWarningLimit: 1100 },

@@ -1,5 +1,6 @@
-import { publicDemo, demoNow, apiFetch, preferenceKey } from "./demo";
+import { publicDemo, demoInputs, demoNow, apiFetch, preferenceKey } from "./demo";
 import React from "react";
+import { DemoGuide, demoPages, syncDemoHead } from "./demo-pages";
 import { Capacity, CapacityStrip, SubscriptionPolicy, Efficiency, Reductions } from "./diagnostics";
 import { BatteryMedium, Gauge } from "lucide-react";
 import ReactDOM from "react-dom/client";
@@ -226,6 +227,7 @@ const diagnosticViews = [
   {id:"insights", label:"Data quality"},
 ] as const;
 
+const pages = publicDemo ? demoPages(demoInputs) : [];
 function App() {
   const [menuOpen,setMenuOpen] = React.useState(false);
   const initialUrlState = React.useMemo(() => parseUrlState(), []);
@@ -349,13 +351,20 @@ function App() {
     return () => window.removeEventListener("popstate", handlePopState);
   }, []);
 
+  const nextPath = buildUrlPath({ activeView, selectedRepo, selectedSessionId });
+  const demoPage = publicDemo ? pages.find(item => item.path === nextPath) : undefined;
   React.useEffect(() => {
-    const nextPath = buildUrlPath({ activeView, selectedRepo, selectedSessionId });
-    const nextSearch = buildUrlSearch({ filters, rangePreset, metric });
+    // A clean demo repository path already encodes its sole repository filter.
+    const implicitRepo = publicDemo && activeView === "repoDetail" && filters.repo.length === 1 && filters.repo[0] === selectedRepo;
+    const nextSearch = buildUrlSearch({
+      filters: implicitRepo ? { ...filters, repo: [] } : filters, rangePreset, metric,
+      includeDefaultRange: Boolean(demoPage?.search),
+    });
     const nextUrl = `${nextPath}${nextSearch}${window.location.hash}`;
     const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (suppressNextUrlSync.current) {
       suppressNextUrlSync.current = false;
+      if (publicDemo) syncDemoHead(demoPage);
       return;
     }
     // Canonicalizing a shared link must not add a second Back stop.
@@ -365,7 +374,8 @@ function App() {
       if (initial) window.history.replaceState(window.history.state, "", nextUrl);
       else window.history.pushState(null, "", nextUrl);
     }
-  }, [activeView, filters, rangePreset, metric, selectedRepo, selectedSessionId]);
+    if (publicDemo) syncDemoHead(demoPage);
+  }, [activeView, filters, rangePreset, metric, selectedRepo, nextPath, demoPage]);
 
   React.useEffect(() => {
     try {
@@ -570,7 +580,9 @@ function App() {
             rtkOnly={activeView === "rtk"}
             sources={sourceOptions}
             sourceApps={appOptions}
-            repos={repoOptions}
+            repos={publicDemo && activeView === "repoDetail"
+              ? repoOptions.filter(option => pages.some(page => page.path === "/repos" + option.value))
+              : repoOptions}
             models={modelOptions}
             repoNavigationMode={activeView === "repoDetail"}
             selectedRepo={selectedRepo}
@@ -793,6 +805,7 @@ function App() {
             </details>
           </div>
         ) : null}
+        {demoPage && <DemoGuide page={demoPage} pages={pages} />}
       </section>
     </main>
   );
@@ -6081,8 +6094,27 @@ async function copyText(value: string, setStatus: (status: string | null) => voi
 }
 
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
-);
+const root = ReactDOM.createRoot(document.getElementById("root")!);
+// The static host falls back to the overview file for unmatched navigations.
+function initialDemoPage() {
+  const path = location.pathname.replace(/%2f/gi, "/").replace(/\/{2,}/g, "/").replace(/\/$/, "") || "/";
+  return pages.find(page => page.path === (path === "/commands" ? "/agent-friction" : path));
+}
+const initialPage = publicDemo ? initialDemoPage() : undefined;
+if (publicDemo && !initialPage) {
+  syncDemoHead(undefined);
+  root.render(<main className="mx-auto max-w-xl space-y-4 p-8">
+    <h1 className="text-xl font-semibold">Demo page not found</h1>
+    <a className="text-[#78f3dd] underline" href="/">Open the RepoSpend overview</a>
+  </main>);
+} else {
+  // Older comparison sessions need a wider range than the default sample week.
+  if (initialPage?.search) {
+    const params = new URLSearchParams(location.search);
+    if (!params.has("range")) {
+      params.set("range", "last14");
+      history.replaceState(history.state, "", initialPage.path + "?" + params + location.hash);
+    }
+  }
+  root.render(<React.StrictMode><App /></React.StrictMode>);
+}
