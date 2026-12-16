@@ -463,6 +463,23 @@ async function browserChecks(url) {
         await page.getByRole("button",{name:"Compare with previous period"}).waitFor();
         check(`${viewportName} empty window preserves client and comparison`,new URL(page.url()).searchParams.get("source")==="cursor" && await page.locator(".agent-line").count()===0);
       });
+      await step("Claude refresh timeout", async () => {
+        await page.route("**/api/capacity", route => route.fulfill({
+          json: { windows: [], failed: ["Claude Code"], claudeFailure: route.request().method() === "POST" ? "environment" : "timeout", unavailable: ["Claude Code"], refreshAvailableAt: 0 },
+        }));
+        try {
+          await open("/capacity");
+          await page.getByText("Claude timed out. Retry the refresh.").waitFor({ state: "visible" });
+          check(`${viewportName} identifies a Claude timeout without blaming sign-in`, await page.getByText(/check CLI sign-in/i).count() === 0);
+          await shot("capacity-timeout");
+          await page.getByRole("button", { name: "Refresh provider usage" }).click();
+          await page.getByText(/Claude API credentials or a custom endpoint/).waitFor({ state: "visible" });
+          check(`${viewportName} replaces timeout with Claude environment guidance`, await page.getByText(/Claude timed out/).count() === 0);
+          await shot("capacity-environment");
+        } finally {
+          await page.unroute("**/api/capacity");
+        }
+      });
       await step("optional provider accounts", async () => {
         let detected = true;
         await page.route("**/api/capacity", route => route.fulfill({

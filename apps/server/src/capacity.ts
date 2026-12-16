@@ -131,26 +131,44 @@ export function claudeWindows(text: string, observed: number): CapacityWindow[] 
 }
 
 const execute = promisify(execFile);
-async function run(name: string, args: string[]) {
-  const { stdout } = await execute(name, args, { cwd: os.homedir(), timeout: 12000, maxBuffer: 128 * 1024, windowsHide: true });
-  return stdout;
+export async function runUsageCommand(name: string, args: string[], timeout = 12000) {
+  const pending = execute(name, args, { cwd: os.homedir(), timeout, maxBuffer: 128 * 1024, windowsHide: true });
+  // Claude waits for piped input even when /usage was passed as an argument.
+  pending.child.stdin?.end();
+  return (await pending).stdout;
 }
-async function claude() {
-  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_BASE_URL) return [];
-  const auth = JSON.parse(await run("claude", ["auth", "status"]));
-  if (!auth.loggedIn || auth.authMethod !== "claude.ai" || !auth.subscriptionType || auth.apiProvider !== "firstParty") return [];
-  const text = await run("claude", [
-    "--safe-mode",
-    "--strict-mcp-config",
-    "--no-session-persistence",
-    "--settings",
-    '{"fastMode":false}',
-    "--tools",
-    "",
-    "-p",
-    "/usage",
-  ]);
-  return claudeWindows(text, Date.now());
+type ClaudeResult = { rows: CapacityWindow[]; failure?: CapacityReport["claudeFailure"] };
+export async function claudeUsage(command = runUsageCommand): Promise<ClaudeResult> {
+  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_BASE_URL) {
+    return { rows: [], failure: "environment" };
+  }
+  try {
+    const auth = JSON.parse(await command("claude", ["auth", "status"]));
+    if (!auth?.loggedIn || auth.authMethod !== "claude.ai" || !auth.subscriptionType || auth.apiProvider !== "firstParty") {
+      return { rows: [], failure: "auth" };
+    }
+    const text = await command("claude", [
+      "--safe-mode",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--settings",
+      '{"fastMode":false}',
+      "--tools",
+      "",
+      "-p",
+      "/usage",
+    ], 30000);
+    const rows = claudeWindows(text, Date.now());
+    return rows.length ? { rows } : { rows, failure: "format" };
+  } catch (error) {
+    const err = error as { killed?: boolean; code?: string; stdout?: string };
+    if (err.killed && !err.code) return { rows: [], failure: "timeout" };
+    if (err.code === "ENOENT") return { rows: [], failure: "missing" };
+    if (error instanceof SyntaxError) return { rows: [], failure: "format" };
+    // Signed-out versions of Claude can exit nonzero with a JSON status.
+    if (err.stdout && /"loggedIn"\s*:\s*false/.test(err.stdout)) return { rows: [], failure: "auth" };
+    return { rows: [], failure: "command" };
+  }
 }
 
 export function mergeUsage(previous: CapacityWindow[], rows: CapacityWindow[][]) {
@@ -159,6 +177,7 @@ export function mergeUsage(previous: CapacityWindow[], rows: CapacityWindow[][])
   const reports = [...previous.filter((w) => failed.includes(w.provider)), ...rows.flat()];
   return { failed, reports };
 }
+let claudeFailure: CapacityReport["claudeFailure"];
 let failed: string[] = [];
 let reports: CapacityWindow[] = [];
 let refresh: Promise<void> | undefined;
@@ -167,13 +186,14 @@ export async function capacity(update: boolean): Promise<CapacityReport> {
   if (update && !refresh && Date.now() >= refreshAvailableAt) {
     refreshAvailableAt = Date.now() + 30000;
     refresh = Promise.all([
-      claude().catch(() => []),
-      run("agy", ["usage", "--json"])
+      claudeUsage(),
+      runUsageCommand("agy", ["usage", "--json"])
         .then((s) => agyWindows(s, Date.now()))
         .catch(() => []),
     ])
-      .then((rows) => {
-        ({ reports, failed } = mergeUsage(reports, rows));
+      .then(([claude, agy]) => {
+        claudeFailure = claude.failure;
+        ({ reports, failed } = mergeUsage(reports, [claude.rows, agy]));
       })
       .finally(() => {
         refresh = undefined;
@@ -192,6 +212,7 @@ export async function capacity(update: boolean): Promise<CapacityReport> {
     ...capacitySources(),
     refreshAvailableAt,
     failed,
+    ...(claudeFailure ? { claudeFailure } : {}),
     windows,
     unavailable: ["Codex", "Claude Code", "Antigravity"].filter((p) => !windows.some((w) => w.provider === p)),
   };

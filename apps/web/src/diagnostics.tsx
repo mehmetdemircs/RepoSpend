@@ -101,6 +101,15 @@ function useClock(interval = 15000) {
 function current(w: CapacityWindow, now: number) {
   return (w.reset === null || w.reset > now) && now - w.observed <= 1800000 && now >= w.observed - 60000;
 }
+const claudeErrors: Record<NonNullable<CapacityReport["claudeFailure"]>, string> = {
+  environment: "Claude API credentials or a custom endpoint prevent subscription checks.",
+  timeout: "Claude timed out. Retry the refresh.",
+  auth: "Check your Claude CLI subscription sign-in.",
+  format: "Couldn’t read the Claude CLI response.",
+  missing: "Claude CLI not found. Check your PATH.",
+  command: "Claude CLI failed. Retry the refresh.",
+};
+
 function Balance({ w, now, failed }: { w: CapacityWindow; now: number; failed: boolean }) {
   const fresh = !failed && current(w, now);
   const expires = w.reset !== null && w.reset > now && w.reset - now <= 3600000;
@@ -296,7 +305,10 @@ export function Capacity() {
                 )}
                 {data.failed.includes(provider) && (
                   <p role="status" className="soon">
-                    {observed ? "Refresh failed · earlier data only" : "Refresh failed · check CLI sign-in or retry"}
+                    {provider === "Claude Code" && data.claudeFailure
+                      ? claudeErrors[data.claudeFailure]
+                      : "Refresh failed · check CLI sign-in or retry"}
+                    {observed && " · earlier data only"}
                   </p>
                 )}
               </div>

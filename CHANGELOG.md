@@ -2,6 +2,10 @@
 
 All notable changes to RepoSpend will be documented in this file.
 
+## Unreleased
+
+- Capacity skips Claude Code’s wait for terminal input and allows up to 30 seconds for usage readings. A failed refresh explains whether Claude timed out, needs subscription sign-in, or returned unreadable data.
+
 ## 0.3.0
 
 ### Compare usage across agents and projects

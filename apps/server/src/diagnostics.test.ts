@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
-import { expect, it } from "vitest";
-import { mergeUsage, agyWindows, claudeWindows, codexWindows } from "./capacity.js";
+import { expect, it, vi } from "vitest";
+import { claudeUsage, runUsageCommand, mergeUsage, agyWindows, claudeWindows, codexWindows } from "./capacity.js";
 import { reductions } from "./reductions.js";
 import { createServer } from "./server.js";
 
@@ -91,4 +91,40 @@ it("keeps dated readings and identifies provider failures", () => {
   const old = claudeWindows("using your subscription\nCurrent session: 45% used", 1);
   const next = agyWindows(JSON.stringify({ response: "Gemini Models\tWeekly Limit Remaining\t75%" }), 2);
   expect(mergeUsage(old, [[], next])).toEqual({ failed: ["Claude Code"], reports: [...old, ...next] });
+});
+
+it("closes the usage command's input without waiting for the command to exit", async () => {
+  const script = "process.stdin.on('end', () => console.log('closed')).resume()";
+  expect(await runUsageCommand(process.execPath, ["-e", script], 3000)).toContain("closed");
+});
+
+it("checks Claude subscription access, extends only the usage timeout and returns safe errors", async () => {
+  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"]) vi.stubEnv(key, "");
+  try {
+    const command = vi.fn<typeof runUsageCommand>();
+    const auth = JSON.stringify({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "pro", apiProvider: "firstParty" });
+    command.mockResolvedValueOnce(auth).mockResolvedValueOnce("using your subscription\nCurrent week: 4% used");
+    expect(await claudeUsage(command)).toMatchObject({ rows: [{ remaining: 96 }] });
+    expect(command).toHaveBeenNthCalledWith(1, "claude", ["auth", "status"]);
+    expect(command).toHaveBeenNthCalledWith(2, "claude", expect.arrayContaining(["/usage"]), 30000);
+    for (const [error, failure] of [
+      [{ killed: true, code: null }, "timeout"],
+      [{ code: "ENOENT" }, "missing"],
+      [{ code: 1, stdout: '{"loggedIn":false}' }, "auth"],
+      [{ code: 1, stderr: "private" }, "command"],
+    ] as const) {
+      command.mockResolvedValueOnce(auth).mockRejectedValueOnce(error);
+      expect(await claudeUsage(command)).toEqual({ rows: [], failure });
+    }
+    command.mockResolvedValueOnce(auth).mockResolvedValueOnce("private output");
+    expect(await claudeUsage(command)).toEqual({ rows: [], failure: "format" });
+    command.mockReset().mockResolvedValueOnce('{"loggedIn":false}');
+    expect(await claudeUsage(command)).toEqual({ rows: [], failure: "auth" });
+    expect(command).toHaveBeenCalledTimes(1);
+    vi.stubEnv("ANTHROPIC_API_KEY", "fixture");
+    expect(await claudeUsage(command)).toEqual({ rows: [], failure: "environment" });
+    expect(command).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

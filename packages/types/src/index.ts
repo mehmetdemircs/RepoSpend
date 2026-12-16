@@ -946,6 +946,7 @@ export interface CapacityReport {
   cursorEnabled: boolean;
   refreshAvailableAt: number;
   failed: string[];
+  claudeFailure?: "environment" | "timeout" | "auth" | "format" | "missing" | "command";
   windows: CapacityWindow[];
   unavailable: string[];
 }
