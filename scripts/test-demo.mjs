@@ -1,4 +1,5 @@
 // Smoke-test the actual static export, with no RepoSpend API or network fallback.
+import fs from "node:fs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -101,6 +102,16 @@ try {
       if (!path) {
         await page.getByRole("button", { name: /Run on your machine/ }).click();
         await page.locator(".demo-install code").getByText("npx repospend").waitFor();
+        assert.equal(await page.locator(".review-evidence button").count(),0);
+        await page.getByText("Review affected sessions").first().click();
+        const evidence = page.locator(".review-evidence button");
+        await evidence.first().waitFor();
+        assert.ok(await evidence.count() <= 10);
+        await evidence.first().click();
+        await page.waitForURL("**/sessions/**");
+        await page.goto(origin + "/");
+        await page.getByRole("button",{name:/Weekly report/}).click();
+        await page.getByText("Preview weekly report").waitFor();
       }
       if (path === "settings") {
         await page.getByRole("tab", { name: "Privacy" }).click();
@@ -123,6 +134,16 @@ try {
       }
       if (path === "cost-lab") {
         await page.locator(".sim-row").nth(2).waitFor();
+        await page.getByRole("button", {name:"Weekly changes", exact:true}).click();
+        await page.getByText("Preview weekly report").click();
+        const preview = await page.locator(".week-preview pre").innerText();
+        assert.match(preview, /fictional demo/);
+        const [download] = await Promise.all([page.waitForEvent("download"),page.getByRole("button",{name:"Download Markdown"}).click()]);
+        assert.equal(fs.readFileSync(await download.path(),"utf8"),await page.locator(".week-preview pre").textContent());
+        if (process.env.E2E_ARTIFACTS) await page.screenshot({path:process.env.E2E_ARTIFACTS+"/weekly-"+width+".png",fullPage:true,timeout:30000});
+        assert.doesNotMatch(preview, /one-ring-infra|lotr-session|middle-earth/);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await page.getByRole("button", {name:"Simulator", exact:true}).click();
         const picker = page.getByRole("combobox", { name: "As if it ran on" });
         await picker.fill("gpt-6.2-sol");
         await picker.press("Enter");
@@ -155,8 +176,8 @@ try {
       await checkHead(page);
     }
     await page.goto(origin + "/repos/demo/middle-earth/one-ring-infra?repo=bogus");
-    await page.getByText("More filters", { exact: true }).click();
-    assert.equal(await page.locator(".repo-more-filters").getByText("bogus", { exact: true }).count(), 0);
+    await page.getByRole("button", { name: /^Filters/ }).click();
+    assert.equal(await page.locator(".focus-filters").getByText("bogus", { exact: true }).count(), 0);
     await page.goBack();
     await page.locator(".demo-note").waitFor();
     assert.equal(page.url(), oldSession);

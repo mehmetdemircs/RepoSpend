@@ -2,12 +2,14 @@ import { demoNow, apiFetch } from "./demo";
 import React from "react";
 import { ExternalLink } from "lucide-react";
 import type { CapacityReport, CapacityWindow, EfficiencyResponse, Reduction, ReductionReport } from "@repospend/types";
-import { compactNumber, money } from "./format";
+import { compactNumber, count, money } from "./format";
+import { createReportCache } from "./report-cache";
 
-function useReport<T>(url: string) {
+function useReport<T>(url?: string) {
   const [data, setData] = React.useState<T | null>();
   const [error, setError] = React.useState(false);
   React.useEffect(() => {
+    if (!url) return;
     const controller = new AbortController();
     apiFetch(url, { signal: controller.signal })
       .then(async (response) => {
@@ -51,7 +53,8 @@ function Stats({ rows }: { rows: [string, string | number][] }) {
     </dl>
   );
 }
-function Table({ cols, rows }: { cols: string[]; rows: (string | number)[][] }) {
+function Table({ cols, rows, empty = "No matching observations." }: { cols: string[]; rows: (string | number)[][]; empty?: string }) {
+  if (!rows.length) return <p className="report-empty">{empty}</p>;
   return (
     <div className="report-grid">
       <table className="report-table w-full text-sm">
@@ -77,7 +80,6 @@ function Table({ cols, rows }: { cols: string[]; rows: (string | number)[][] }) 
           ))}
         </tbody>
       </table>
-      {!rows.length && <p className="p-2 text-sm">No matching observations.</p>}
     </div>
   );
 }
@@ -109,8 +111,15 @@ const claudeErrors: Record<NonNullable<CapacityReport["claudeFailure"]>, string>
   missing: "Claude CLI not found. Check your PATH.",
   command: "Claude CLI failed. Retry the refresh.",
 };
+const codexErrors: Record<NonNullable<CapacityReport["codexFailure"]>, string> = {
+  timeout: "Codex app server timed out. Retry the refresh.",
+  auth: "Sign in to Codex with ChatGPT to read live limits.",
+  format: "Couldn’t read the Codex app server response.",
+  missing: "Codex executable unavailable. Check PATH (on Windows, use codex.exe).",
+  command: "Codex app server failed. Retry the refresh.",
+};
 
-function Balance({ w, now, failed }: { w: CapacityWindow; now: number; failed: boolean }) {
+export function Balance({ w, now, failed, logged = false }: { w: CapacityWindow; now: number; failed: boolean; logged?: boolean }) {
   const fresh = !failed && current(w, now);
   const expires = w.reset !== null && w.reset > now && w.reset - now <= 3600000;
   const pct = Number(w.remaining.toFixed(1));
@@ -141,13 +150,19 @@ function Balance({ w, now, failed }: { w: CapacityWindow; now: number; failed: b
         </small>
       ) : (
         <small>
-          Last reading {pct}% · {w.reset !== null && w.reset <= now ? "Reset passed" : failed ? "Refresh failed" : "Stale"}
+          {/* A session-log fallback is labeled with its own time, never as stale or live. */}
+          {logged ? `Last logged ${pct}% · ${observedLabel(w.observed)}` : `Last reading ${pct}%`} ·{" "}
+          {w.reset !== null && w.reset <= now ? "Reset passed" : failed ? "Refresh failed" : logged ? "Refresh to update" : "Over 30 min old · refresh to update"}
         </small>
       )}
     </div>
   );
 }
 const providers = ["Codex", "Claude Code", "Antigravity"];
+// Codex reports its own failure. Any reading kept after a failed check is shown only as a labeled prior reading.
+export function providerFailed(data: CapacityReport | null | undefined, provider: string): boolean {
+  return !!data && (data.failed.includes(provider) || (provider === "Codex" && data.codexFailure !== undefined));
+}
 function primary(rows: CapacityWindow[], provider: string) {
   return rows.filter(
     (w) =>
@@ -158,39 +173,59 @@ function primary(rows: CapacityWindow[], provider: string) {
   );
 }
 
+const observedLabel = (t: number) => new Date(t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+/** Headline over every current pool of providers whose check did not fail. The pool is named when a provider reports several. */
+export function capacityHeadline(data: CapacityReport, now: number) {
+  const rows = data.windows.filter((w) => current(w, now) && !providerFailed(data, w.provider));
+  const pools = (provider: string) => new Set(data.windows.filter((w) => w.provider === provider).map((w) => w.pool)).size;
+  const label = (w: CapacityWindow) => `${w.provider}${pools(w.provider) > 1 ? " " + w.pool : ""} ${w.window.toLowerCase()}`;
+  const tightest = [...rows].sort((a, b) => a.remaining - b.remaining)[0];
+  const next = rows.filter((w) => w.reset !== null).sort((a, b) => a.reset! - b.reset!)[0];
+  return {
+    tightest: tightest && { label: label(tightest), remaining: Number(tightest.remaining.toFixed(1)) },
+    next: next && { label: label(next), reset: next.reset! },
+    readCount: providers.filter((provider) => rows.some((w) => w.provider === provider)).length,
+  };
+}
+
 export function CapacityStrip({ onOpen }: { onOpen: () => void }) {
   const { data, error } = useReport<CapacityReport>("/api/capacity");
   const clock = useClock();
   const now = demoNow ?? clock;
   if (data === null && !error) return null;
+  // This strip only reads saved readings; provider checks run on the Capacity page.
   return (
-    <button type="button" className="panel capacity-strip" onClick={onOpen}>
+    <section className="panel capacity-strip" aria-label="Weekly capacity">
       <span>
         <strong>Weekly capacity</strong>
-        <small>{demoNow ? "Sample account" : "Account-wide"} · View all →</small>
+        <button type="button" className="text-button" onClick={onOpen}>
+          {demoNow ? "Sample account" : "Account-wide"} · View all{"\u00a0"}→
+        </button>
       </span>
       {providers.map((provider) => {
         const w = primary(data?.windows ?? [], provider).find((w) => w.window === "Weekly");
-        const known = w && current(w, now) && !data?.failed.includes(provider);
+        const known = w && current(w, now) && !providerFailed(data, provider);
         return (
           <span key={provider}>
             <span>{provider === "Antigravity" ? "Antigravity · Gemini" : provider}</span>
-            <strong>
+            <strong className={known ? "" : "is-muted"}>
               {known
                 ? Number(w.remaining.toFixed(1)) + "% left"
                 : error
                   ? "Unavailable"
                   : data === undefined
                     ? "Loading…"
-                    : w
-                      ? "Refresh"
-                      : "Unknown"}
+                    : providerFailed(data, provider)
+                      ? "Check failed"
+                      : w
+                        ? <button type="button" className="text-button" onClick={onOpen} aria-label={`${provider} reading expired. Refresh on Capacity`}>Expired · Refresh on Capacity</button>
+                        : <button type="button" className="text-button" onClick={onOpen} aria-label={`Check ${provider} on Capacity`}>Check on Capacity</button>}
             </strong>
             {known && <progress aria-label={provider + " weekly remaining"} max={100} value={w.remaining} />}
           </span>
         );
       })}
-    </button>
+    </section>
   );
 }
 
@@ -232,56 +267,82 @@ function UsageLink({ href, label }: { href: string; label: string }) {
 }
 
 export function Capacity() {
-  const { data, error, setData } = useReport<CapacityReport>("/api/capacity");
+  // Local visits skip the plain read: the refresh below returns the same report, so no stale GET can land after it.
+  const { data: loaded, error, setData } = useReport<CapacityReport>(demoNow ? "/api/capacity" : undefined);
   const clock = useClock(1000);
   const now = demoNow ?? clock;
   const [busy, setBusy] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
-  async function refresh() {
+  const pending = React.useRef<AbortController>();
+  const refresh = React.useCallback(async () => {
+    if (pending.current) return;
+    const controller = (pending.current = new AbortController());
     setBusy(true);
     setFailed(false);
     try {
-      const res = await apiFetch("/api/capacity", { method: "POST", headers: { "X-RepoSpend-Refresh": "usage" } });
+      const res = await apiFetch("/api/capacity", { method: "POST", headers: { "X-RepoSpend-Refresh": "usage" }, signal: controller.signal });
       if (!res.ok) throw Error();
-      setData(await res.json());
+      const report = await res.json();
+      if (!controller.signal.aborted) setData(report);
     } catch {
-      setFailed(true);
+      if (!controller.signal.aborted) setFailed(true);
     } finally {
-      setBusy(false);
+      if (pending.current === controller) {
+        pending.current = undefined;
+        setBusy(false);
+      }
     }
-  }
-  if (error || !data)
-    return <Message error={error}>{data === null ? "Capacity is unavailable in demo mode." : undefined}</Message>;
+  }, [setData]);
+  React.useEffect(() => {
+    if (demoNow) return;
+    void refresh();
+    const timer = setInterval(refresh, 60000);
+    return () => {
+      clearInterval(timer);
+      pending.current?.abort();
+      pending.current = undefined;
+    };
+  }, [refresh]);
+  if (demoNow && (error || !loaded))
+    return <Message error={error}>{loaded === null ? "Capacity is unavailable in demo mode." : undefined}</Message>;
+  // Local visits show controls and the provider disclosure while the first check runs.
+  const data: CapacityReport = loaded ?? { copilotDetected: false, cursorEnabled: false, refreshAvailableAt: 0, failed: [], windows: [], unavailable: [] };
   const wait = Math.max(0, Math.ceil((data.refreshAvailableAt - now) / 1000));
-  const active = data.windows
-    .filter((w) => current(w, now) && !data.failed.includes(w.provider) && w.reset !== null)
-    .sort((a, b) => a.reset! - b.reset!);
-  const next = failed ? undefined : active[0];
+  // Lead with the tightest current allowance in any pool; after a failed refresh it comes from the previous readings.
+  const headline = capacityHeadline(data, now);
+  const { tightest, readCount } = headline;
+  const next = failed ? undefined : headline.next;
   return (
     <div className="mt-4 grid gap-4">
       <section className="panel capacity-banner">
         <div>
-          <small>{next ? "Next recorded reset" : "Account-wide quota"}</small>
+          <small>{readCount ? `${readCount} of ${providers.length} providers read` : "Account-wide quota"}</small>
           <h2>
-            {next
-              ? next.provider + " · " + next.pool + " · " + next.window + " in " + resetLabel(next.reset, now)
-              : "Refresh for provider readings"}
+            {tightest
+              ? `${tightest.label} · ${tightest.remaining}% left`
+              : busy ? "Checking provider readings…" : "No current provider readings"}
           </h2>
+          {tightest ? (
+            <p className="capacity-banner-detail">
+              {failed ? "Previous reading · refresh failed" : next ? `Next reset · ${next.label} in ${resetLabel(next.reset, now)}` : "Reset time not recorded"}
+            </p>
+          ) : null}
         </div>
-        {demoNow ? <strong>Simulated limits</strong> : <button className="button active-button" type="button" disabled={busy || wait > 0} onClick={refresh}>
+        {demoNow ? <strong>Simulated limits</strong> : <button className="button active-button capacity-refresh" type="button" disabled={busy || wait > 0} onClick={refresh}>
           {busy ? "Checking…" : wait ? `Refresh available in ${wait}s` : "Refresh provider usage"}
         </button>}
       </section>
       <p className="scope-note">
-        {demoNow ? "Sample account · Reset times are frozen at the end of the demo week. Filters never change account limits." : <>Subscription only · Account-wide, independent of dashboard filters. Refresh uses local Codex logs and signed-in Claude and
-        Antigravity CLIs, which may contact their providers and update their own local state.</>}
+        {demoNow ? "Simulated limits for a sample account. No real tools or accounts are checked. Reset times are frozen at the end of the demo week." : <>Subscription only · Account-wide, so filters don’t apply. We check your subscription limits when you open this page, every minute while it’s open
+        and when you refresh. Your signed-in tools may contact their providers. No AI responses are requested. Your prompts and code stay on your computer.</>}
       </p>
-      {failed && <p role="alert">Refresh failed. Showing previous observations.</p>}
+      {failed && <p role="alert" className="panel notice-warning">{loaded ? "Refresh failed. Showing previous observations." : "Refresh failed. Use Refresh provider usage to retry."}</p>}
       <div className="panel quota-list">
         {providers.map((provider) => {
           const rows = primary(data.windows, provider);
           const other = data.windows.filter((w) => w.provider === provider && !rows.includes(w));
           const observed = rows[0]?.observed ?? other[0]?.observed;
+          const logged = provider === "Codex" && data.codexSource === "log";
           return (
             <section key={provider} className="quota-provider">
               <div>
@@ -298,31 +359,36 @@ export function Capacity() {
                     })}
                   </small>
                 )}
+                {!demoNow && provider === "Codex" && data.codexSource && (
+                  <small>{data.codexSource === "app-server" ? "Source · Codex app server" : "Source · local session log, may be an earlier sign-in"}</small>
+                )}
                 {!demoNow && provider === "Codex" && <UsageLink href="https://chatgpt.com/settings/usage?tab=overview" label="Codex usage" />}
                 {!demoNow && provider === "Claude Code" && <UsageLink href="https://claude.ai/settings/usage" label="Claude usage" />}
                 {!demoNow && provider === "Antigravity" && (
                   <UsageLink href="https://antigravity.google/docs/settings/" label="How to check quota" />
                 )}
-                {data.failed.includes(provider) && (
+                {providerFailed(data, provider) && (
                   <p role="status" className="soon">
                     {provider === "Claude Code" && data.claudeFailure
                       ? claudeErrors[data.claudeFailure]
-                      : "Refresh failed · check CLI sign-in or retry"}
+                      : provider === "Codex" && data.codexFailure
+                        ? codexErrors[data.codexFailure]
+                        : "Refresh failed · check CLI sign-in or retry"}
                     {observed && " · earlier data only"}
                   </p>
                 )}
               </div>
               {!rows.length?<div className="quota-empty"><strong>No account reading</strong>
-                <small>{provider==="Codex"?"Open a recent Codex session and refresh":"Refresh provider usage to check limits"}</small></div>:["short", "weekly"].map((kind) => {
+                <small>{providerFailed(data, provider) ? "Fix the issue above, then refresh" : "Refresh provider usage to check limits"}</small></div>:["short", "weekly"].map((kind) => {
                 const list = rows.filter((w) => (w.window === "Weekly") === (kind === "weekly"));
                 return (
                   <div key={kind}>
                     {list.length ? (
-                      list.map((w) => <Balance key={w.window} w={w} now={now} failed={failed || data.failed.includes(provider)} />)
+                      list.map((w) => <Balance key={w.window} w={w} now={now} failed={failed || providerFailed(data, provider)} logged={logged} />)
                     ) : (
                       <div className="quota-empty">
                         <strong>{kind === "short" ? "Short window" : "Weekly"}</strong>
-                        <small>{provider === "Codex" ? "No recent reading" : "No report · try refresh"}</small>
+                        <small>{provider === "Codex" && data.codexSource === "app-server" ? "Not reported for this account" : "No report · try refresh"}</small>
                       </div>
                     )}
                   </div>
@@ -334,7 +400,7 @@ export function Capacity() {
                   {other.map((w) => (
                     <div key={w.pool + w.window}>
                       <strong>{w.pool}</strong>
-                      <Balance w={w} now={now} failed={failed || data.failed.includes(provider)} />
+                      <Balance w={w} now={now} failed={failed || providerFailed(data, provider)} logged={logged} />
                     </div>
                   ))}
                 </details>
@@ -352,18 +418,117 @@ export function Capacity() {
       <details className="panel more-charts">
         <summary>How fresh are these readings?</summary>
         <p className="scope-note">
-          After 30 minutes or a reset, the current balance becomes unknown. Codex shows the latest local observation, which may
-          belong to a previous sign-in. Other providers reuse readings for 30 seconds. See Settings → Subscriptions for policy
+          After 30 minutes or a reset, the current balance becomes unknown until the next refresh. A successful Codex app server
+          reading is kept for 30 minutes. After a failed check, Codex shows the newer of that reading and the latest local session
+          log at its original time; a log may belong to another sign-in. All
+          providers reuse readings for 30 seconds. A check may also update the signed-in tools’ own local data. See Settings → Subscriptions for policy
           details.
         </p>
       </details>
     </div>
   );
 }
-export function Efficiency({ query, onOpenSession }: { query: string; onOpenSession: (id: string) => void }) {
-  const { data, error } = useReport<EfficiencyResponse>("/api/efficiency?" + query);
+const efficiencyReports = createReportCache<EfficiencyResponse | null>(async (url) => {
+  const response = await apiFetch(url);
+  if (!response.ok) throw Error(String(response.status));
+  return response.json();
+});
+
+/** Shows the last result for this exact scope at once and refreshes it in place when it is over a minute old. */
+function useCachedReport<T>(cache: ReturnType<typeof createReportCache<T>>, url: string, generation: unknown) {
+  type State = { url: string; generation: unknown; data: T | undefined; at: number | undefined; busy: boolean; error: boolean };
+  const fromCache = (): State => {
+    const hit = cache.read(url, generation);
+    return { url, generation, data: hit?.data, at: hit?.at, busy: !hit || hit.stale, error: false };
+  };
+  const [stored, setState] = React.useState(fromCache);
+  // State from another scope or generation is ignored during render, so its numbers never paint for this one.
+  const state = stored.url === url && stored.generation === generation ? stored : fromCache();
+  const [attempt, retry] = React.useReducer((n: number) => n + 1, 0);
+  React.useEffect(() => {
+    const hit = cache.read(url, generation);
+    setState({ url, generation, data: hit?.data, at: hit?.at, busy: !hit || hit.stale, error: false });
+    if (hit && !hit.stale) return;
+    let live = true;
+    cache.load(url, generation).then(
+      (data) => live && setState({ url, generation, data, at: Date.now(), busy: false, error: false }),
+      () => live && setState((current) => ({ ...current, busy: false, error: true })),
+    );
+    return () => {
+      live = false;
+    };
+  }, [cache, url, generation, attempt]);
+  return { data: state.data, at: state.at, busy: state.busy, error: state.error, retry };
+}
+
+function ReportStatus({ at, busy, error, retry }: { at?: number | undefined; busy: boolean; error: boolean; retry: () => void }) {
+  const time = at ? new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "";
+  return (
+    <p className={"report-status" + (error ? " is-error" : "")} role="status">
+      {error ? (
+        <>
+          Couldn’t update · showing results from {time}.{" "}
+          <button type="button" className="text-button" onClick={retry}>Retry</button>
+        </>
+      ) : busy ? (
+        <>Updating · showing results from {time}</>
+      ) : (
+        <>Updated {time}</>
+      )}
+    </p>
+  );
+}
+
+function Section({ title, summary, quiet = false, children }: { title: string; summary: string; quiet?: boolean; children: React.ReactNode }) {
+  return (
+    <details className="panel more-charts report-section" open={!quiet}>
+      <summary>
+        <span>{title}</span> <small>{summary}</small>
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+const share = (part: number, whole: number) => (whole > 0 ? ` (${((100 * part) / whole).toFixed(1)}%)` : "");
+
+/** First visit after a scan: say what is happening and how long it may take, instead of a bare spinner line. */
+function EfficiencyLoading() {
+  const [seconds, setSeconds] = React.useState(0);
+  React.useEffect(() => {
+    const timer = window.setInterval(() => setSeconds((value) => value + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <div className="panel efficiency-loading mt-4 p-4" role="status" aria-busy="true">
+      <h2 className="text-base font-semibold">Building the efficiency report</h2>
+      <p className="mt-1 text-sm text-slate-400">
+        RepoSpend is reading local transcripts on this computer for repeated actions, large tool results, tool errors and cache gaps.
+        A first visit after a scan can take 10–20 seconds on large histories; later visits reuse the result.
+      </p>
+      {/* The timer is visual only so screen readers hear the status once, not every second. */}
+      <p className="mt-2 text-xs text-slate-500" aria-hidden="true">{seconds > 0 ? `Working · ${seconds}s` : "Working…"}</p>
+      <div className="signal-grid efficiency-loading-cards mt-3" aria-hidden="true">
+        {["Large tool results", "Repeated actions", "Tool errors", "Possible cache gaps"].map((label) => (
+          <div className="signal efficiency-loading-card" key={label}><span>{label}</span><strong>—</strong></div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function Efficiency({ query, generation, onOpenSession }: { query: string; generation: unknown; onOpenSession: (id: string) => void }) {
+  const { data, at, busy, error, retry } = useCachedReport(efficiencyReports, "/api/efficiency?" + query, generation);
+  if (data === undefined)
+    return error ? (
+      <p className="panel mt-4 p-4 text-sm" role="alert">
+        Could not read the efficiency report.{" "}
+        <button type="button" className="text-button" onClick={retry}>Retry</button>
+      </p>
+    ) : (
+      <EfficiencyLoading />
+    );
   if (data === null) return <Message>Efficiency is unavailable in demo mode.</Message>;
-  if (!data || error) return <Message error={error} />;
   const e = data.efficiency,
     c = data.cache.totals;
   if (!e) return <Message>No efficiency details in this data source.</Message>;
@@ -378,30 +543,36 @@ export function Efficiency({ query, onOpenSession }: { query: string; onOpenSess
     { key: "errors", n: e.toolErrors, label: "Tool errors", tip: "Inspect the session before repeating a failed step." },
     { key: "drops", n: e.reuseDrops, label: "Possible cache gaps", tip: "Check whether the prefix changed or expired." },
   ] as const;
+  const found = signals.filter((item) => item.n > 0);
+  const effortTokens = e.efforts.reduce((sum, row) => sum + row.tokens, 0);
+  const effortKnown = e.efforts.some((row) => row.effort && row.effort !== "Unknown" && row.effort !== "unknown");
   return (
     <div className="mt-4 grid gap-4">
-      <p className="scope-note" role="status">
-        {e.tracked.toLocaleString()} requests with transcript evidence · {e.opaqueCalls.toLocaleString()} unresolved Codex
-        wrappers. Counts are partial. Repetition can be intentional.
-      </p>
-      {!signals.some(item=>item.n>0) && <p className="panel p-4 text-sm">{e.tracked?"No large results, repeated actions, tool errors or cache gaps detected in available evidence.":"No transcript evidence available for these filters."}</p>}
-      <div className="signal-grid empty:hidden">
-        {signals.filter(item=>item.n>0).map((item) => {
-          const examples = e.evidence
-            .filter((row) => row[item.key] > 0)
-            .sort((a, b) => b[item.key] - a[item.key])
-            .slice(0, 5);
-          return (
-            <section className="panel signal" key={item.key}>
-              <h2>{item.label}</h2>
-              <strong>{item.n.toLocaleString()}</strong>
-              {examples.length ? (
-                <>
-                  <p>{item.tip}</p>
+      <div className="report-head">
+        {!demoNow && <ReportStatus at={at} busy={busy} error={error} retry={retry} />}
+        <p className="scope-note">
+          {e.tracked.toLocaleString()} requests with transcript evidence
+          {e.opaqueCalls ? ` · ${e.opaqueCalls.toLocaleString()} unresolved Codex wrappers` : ""}. Counts are partial and
+          repetition can be intentional.
+        </p>
+      </div>
+      {found.length ? (
+        <div className="signal-grid">
+          {found.map((item) => {
+            const examples = e.evidence
+              .filter((row) => row[item.key] > 0)
+              .sort((a, b) => b[item.key] - a[item.key])
+              .slice(0, 5);
+            return (
+              <section className="panel signal" key={item.key}>
+                <h2>{item.label}</h2>
+                <strong>{item.n.toLocaleString()}</strong>
+                <p>{item.tip}</p>
+                {examples.length ? (
                   <details>
-                    <summary>Review sessions</summary>
+                    <summary>Review {examples.length === 1 ? "session" : `top ${examples.length} sessions`}</summary>
                     {examples.map((row, i) => (
-                      <button key={i} className="evidence-link" onClick={() => onOpenSession(row.id)}>
+                      <button type="button" key={i} className="evidence-link" onClick={() => onOpenSession(row.id)}>
                         <span>
                           {row.repo} · {row.client} · {row.id.slice(-6)}
                         </span>
@@ -409,56 +580,75 @@ export function Efficiency({ query, onOpenSession }: { query: string; onOpenSess
                       </button>
                     ))}
                   </details>
-                </>
-              ) : (
-                <p>No matches in available records.</p>
-              )}
-            </section>
-          );
-        })}
-      </div>
-      <Panel
+                ) : (
+                  <p>No session examples in available records.</p>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      ) : (
+        <section className="panel report-empty-state">
+          <h2>{e.tracked ? "No efficiency signals in this scope" : "No transcript evidence yet"}</h2>
+          <p>
+            {e.tracked
+              ? `No large results, repeated actions, tool errors or cache gaps in ${count(e.tracked, "request")} with transcript evidence. Requests without transcript detail are not checked.`
+              : "These filters match no requests with transcript detail. Widen the date range or clear agent and model filters."}
+          </p>
+        </section>
+      )}
+      <Section
         title="Cache economics"
-        note={`API-equivalent estimates for priced usage only. ${data.totals.unpricedRequests} unpriced units. Writes without a recorded duration cover ${c.unknownDurationWriteTokens.toLocaleString()} tokens. See Cost lab for rate assumptions.`}
+        summary={c.inputTokens ? `${(c.hitRate * 100).toFixed(1)}% of input read from cache` : "No input recorded"}
+        quiet={!c.inputTokens && !c.cacheWriteTokens}
       >
-        {c.inputTokens>0 && <div className="input-mix">
-          <div className="ratio-line" aria-hidden>
-            <i style={{width:100*c.hitRate+"%",minWidth:0}}/>
-            <i style={{width:100*(1-c.hitRate)+"%",minWidth:0}}/>
+        {c.inputTokens > 0 && (
+          <div className="input-mix">
+            <div className="ratio-line" aria-hidden>
+              <i style={{ width: 100 * c.hitRate + "%", minWidth: 0 }} />
+              <i style={{ width: 100 * (1 - c.hitRate) + "%", minWidth: 0 }} />
+            </div>
+            <p>
+              Cache reads · {compactNumber(c.cachedInputTokens)} <span>Other input · {compactNumber(Math.max(0, c.inputTokens - c.cachedInputTokens))}</span>
+            </p>
+            <small>Writes are reported separately and may overlap other input.</small>
           </div>
-          <p>Cache reads · {compactNumber(c.cachedInputTokens)} <span>Other input · {compactNumber(Math.max(0,c.inputTokens-c.cachedInputTokens))}</span></p>
-          <small>Writes are reported separately and may overlap other input.</small>
-        </div>}
+        )}
         <Stats
           rows={[
             ["Read tokens", compactNumber(c.cachedInputTokens)],
             ["Write tokens", compactNumber(c.cacheWriteTokens)],
             ["Read share", c.inputTokens ? (c.hitRate * 100).toFixed(1) + "%" : "—"],
-            ["Net value", data.totals.pricedRequests ? money(c.netSavingsUsd) : "—"],
+            ["Net cache-read discount (API-equivalent)", data.totals.pricedRequests ? money(c.netSavingsUsd) : "—"],
           ]}
         />
-      </Panel>
-      <Panel
+        <p className="report-note">
+          Estimated difference between cache-read and full input rates, less cache-write premiums, for priced usage only · {count(data.totals.unpricedRequests, "unpriced unit")}. It is an API-equivalent estimate, not savings on your bill. See Cost lab for rate assumptions.
+        </p>
+      </Section>
+      <Section
         title="Context pressure"
-        note="A possible reuse gap means cached input fell from at least 1,024 tokens to zero while input held steady or grew. Comparisons use adjacent timed requests for the same model in a session within five minutes. Cache eligibility is unknown."
+        summary={e.comparisons ? `${e.reuseDrops} possible reuse gaps in ${count(e.comparisons, "comparison")}` : "No comparable requests"}
+        quiet={!e.reuseDrops && !e.compactions && !e.largeResults}
       >
         <Stats
           rows={[
-            ["Possible reuse gaps", e.reuseDrops + " / " + e.comparisons],
+            ["Possible reuse gaps", e.comparisons ? e.reuseDrops.toLocaleString() + share(e.reuseDrops, e.comparisons) : "—"],
             ["Largest input increase", e.comparisons ? compactNumber(e.maxGrowth) : "—"],
             ["Compactions", e.compactions],
             ["Tool results over 30k characters", e.largeResults],
           ]}
         />
-      </Panel>
-      <Panel
+      </Section>
+      <Section
         title="Repeated work"
-        note={`Fingerprints cover recognised Codex and Claude reads and shell commands. ${e.tracked.toLocaleString()} requests have transcript evidence. ${e.opaqueCalls.toLocaleString()} Codex wrapper calls could not be resolved. Tool events use the nearest following timed request, or the final one. Repeats use request times, with source order for ties and undated requests last. Cross-agent counts are distinct read signatures shared by clients. Session failures and Codex compactions cover whole matched sessions.`}
+        summary={e.readCount ? `${e.repeatedReads} of ${count(e.readCount, "read")} repeated` : "No recognised reads"}
+        quiet={!e.repeatedReads && !e.duplicateCommands && !e.sharedReads}
       >
         <Stats
           rows={[
             ["Read actions", e.readCount],
-            ["Repeat reads", e.repeatedReads],
+            ["Repeat reads", e.readCount ? e.repeatedReads.toLocaleString() + share(e.repeatedReads, e.readCount) : "—"],
             ["Cross-agent reads", e.sharedReads],
             ["Other repeated commands", e.duplicateCommands],
           ]}
@@ -466,23 +656,24 @@ export function Efficiency({ query, onOpenSession }: { query: string; onOpenSess
         <Table
           cols={["Top repositories", "Repeats", "Large results", "Flagged commands"]}
           rows={e.hotspots.map((h) => [h.repo, h.repeats, h.large, h.failures])}
+          empty="No repository has repeated work in this scope."
         />
-      </Panel>
-      <details className="panel more-charts" open={e.efforts.some(r=>r.effort!=="Unknown")}>
-        <summary>Model and effort</summary>
-      <Panel
-        title="Recorded requests"
-        note="Only requests with usage records are included. Unknown effort means it was not recorded."
-      >
+      </Section>
+      <Section title="Model and effort" summary={e.efforts.length ? count(e.efforts.length, "combination") : "No usage records"} quiet={!e.efforts.length}>
         <Table
-          cols={["Model", "Effort", "Requests", "Tokens"]}
-          rows={e.efforts.map((r) => [r.model, r.effort, r.requests, r.tokens])}
+          cols={effortKnown ? ["Model", "Effort", "Requests", "Tokens", "Token share"] : ["Model", "Requests", "Tokens", "Token share"]}
+          rows={e.efforts.map((r) => [r.model, ...(effortKnown ? [r.effort] : []), r.requests, r.tokens, effortTokens ? ((100 * r.tokens) / effortTokens).toFixed(1) + "%" : "—"])}
+          empty="No requests with usage records."
         />
-      </Panel>
-      </details>
-      <Panel
+        <p className="report-note">
+          Counts every request with a usage record, so totals can exceed the requests with transcript evidence.{" "}
+          {effortKnown ? "Unknown effort means the client did not record it." : "Effort is hidden because no client in this scope recorded it."}
+        </p>
+      </Section>
+      <Section
         title="Failures and retries"
-        note={`Tool errors above are separate from classified Codex shell exits. Only distinct Antigravity retry records contribute to retry usage. ${e.unpricedRetries} unpriced. Tool failures do not imply another paid request. Missing evidence contributes no observations.`}
+        summary={e.failures || e.retries ? `${count(e.failures, "flagged command")} · ${count(e.retries, "retry record")}` : "None recorded"}
+        quiet={!e.failures && !e.retries && !e.clusters}
       >
         <Stats
           rows={[
@@ -493,9 +684,22 @@ export function Efficiency({ query, onOpenSession }: { query: string; onOpenSess
           ]}
         />
         <p className="mt-3 text-sm">
-          Known API-equivalent retry cost · {e.retries > e.unpricedRetries ? money(e.retryCost) : "Unavailable"}
+          Known API-equivalent retry cost · {e.retries > e.unpricedRetries ? money(e.retryCost) : e.retries ? "Unavailable" : "—"}
+          {e.unpricedRetries ? ` · ${e.unpricedRetries} unpriced` : ""}
         </p>
-      </Panel>
+      </Section>
+      <details className="panel more-charts">
+        <summary>How these signals are measured</summary>
+        <ul className="method-list">
+          <li>Writes without a recorded cache duration cover {c.unknownDurationWriteTokens.toLocaleString()} tokens.</li>
+          <li>A possible reuse gap means cached input fell from at least 1,024 tokens to zero while input held steady or grew. Comparisons use adjacent timed requests for the same model in a session within five minutes. Cache eligibility is unknown.</li>
+          <li>Fingerprints cover recognised Codex and Claude reads and shell commands. Codex wrapper calls that cannot be resolved are excluded. Tool events use the nearest following timed request, or the final one.</li>
+          <li>Repeats use request times, with source order for ties and undated requests last. Cross-agent counts are distinct read signatures shared by clients.</li>
+          <li>Model and effort only include requests with usage records.</li>
+          <li>Tool errors are separate from classified Codex shell exits. Only distinct Antigravity retry records contribute to retry usage. Tool failures do not imply another paid request. Session failures and Codex compactions cover whole matched sessions.</li>
+          <li>Missing evidence contributes no observations.</li>
+        </ul>
+      </details>
     </div>
   );
 }
@@ -522,21 +726,40 @@ function Breakdown({ title, rows }: { title: string; rows: Reduction[] }) {
     </Panel>
   );
 }
+function RtkMissingHistory({ onRefresh }: { onRefresh?: (() => void) | undefined }) {
+  const [copied, setCopied] = React.useState("");
+  return (
+    <section className="panel mt-4 rtk-missing" aria-labelledby="rtk-missing-title">
+      <h2 id="rtk-missing-title">No RTK history yet</h2>
+      <p className="text-sm">RTK wraps shell commands to shrink their output before an agent reads it. The CLI was detected, but it has not recorded a run.</p>
+      <p className="text-sm">Run any supported command through RTK, then refresh:</p>
+      <div className="rtk-command">
+        <code>rtk git status</code>
+        <button className="button compact-button" type="button" onClick={() => void navigator.clipboard?.writeText("rtk git status").then(() => setCopied("Copied"), () => setCopied("Copy failed"))}>Copy</button>
+        <span role="status" className="text-xs">{copied}</span>
+      </div>
+      {onRefresh ? <button className="button active-button" type="button" onClick={onRefresh}>Refresh RTK history</button> : null}
+    </section>
+  );
+}
+
 export function Reductions({
   query,
   unavailable,
   onRepo,
+  onRefresh,
 }: {
   query: string;
   unavailable: React.ReactNode;
   onRepo: (repo: string) => void;
+  onRefresh?: () => void;
 }) {
   const { data, error } = useReport<ReductionReport | {status:"missing"|"not-detected"|"unreadable"}>("/api/rtk?" + query);
   if (error || data === undefined) return <Message error={error} />;
   if (!data) return <Message>RTK history is unavailable in this demo.</Message>;
   if ("status" in data) {
     if (data.status==="unreadable") return <Message>RTK history could not be read. Check file access and database compatibility.</Message>;
-    if (data.status==="missing") return <Message>RTK history is missing. The CLI was detected. Run a supported command through RTK, then refresh.</Message>;
+    if (data.status==="missing") return <RtkMissingHistory onRefresh={onRefresh} />;
     return <><Message>RTK history is missing and the CLI was not detected on the server path.</Message>{unavailable}</>;
   }
   const t = data.total;

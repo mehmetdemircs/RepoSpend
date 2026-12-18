@@ -15,6 +15,14 @@ export function formatDateTime(value?: string): string {
   return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+/** Table-friendly date and time; the year only appears when it is not the current one. */
+export function formatShortDateTime(value?: string, now = new Date()): string {
+  if (!value) return "Unknown";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Unknown";
+  return date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
+}
+
 export function shortPath(value: string): string {
   return value.replace(/^\/Users\/[^/]+/, "~");
 }
@@ -58,7 +66,9 @@ export function percentExact(value: number): string {
 }
 
 export function currencyCompact(value: unknown): string {
-  return typeof value === "number" ? currency(value, 0, 1, true) : "Unknown";
+  // Sub-dollar axis ticks need cents: $0.15 and $0.45 must not both round to one decimal.
+  if (typeof value !== "number") return "Unknown";
+  return Math.abs(value) < 10 ? currency(value, 0, 2) : currency(value, 0, 1, true);
 }
 
 export function formatRate(value: number): string {

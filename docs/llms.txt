@@ -10,7 +10,8 @@ Canonical URLs:
 - npm: https://www.npmjs.com/package/repospend
 - Package name: repospend
 - Run command: npx repospend
-- Current version: 0.3.0
+- Current version: 0.4.0
+- Preview a weekly Markdown summary without names or paths. Cost lab includes 77 dated offline model and effort benchmarks separate from request price replay.
 - Compare agents and up to three rate cards, inspect cache reuse and repeated work, and check account-wide capacity separately from API-equivalent estimates.
 - GPT-6.3 Astra pricing: https://repospend.com/guides/gpt-6-3-astra-pricing
 - GPT-6.3 Astra vs Claude Fable 5.2: https://repospend.com/guides/gpt-6-3-astra-vs-claude-fable-5-2
@@ -38,7 +39,7 @@ Privacy guarantees:
 - Reads supported local source files in read-only mode.
 - Does not upload prompts, code, transcripts, or usage data.
 - Does not require login, telemetry, cloud sync, or an account.
-- Only an explicit Capacity refresh runs the Claude Code and Antigravity usage commands. These tools may contact their providers and update their own local state. Codex readings come from local logs.
+- Only the Capacity page reads Codex limits from the signed-in Codex app server (no model request) and runs the Claude Code and Antigravity usage commands, when it opens, every minute while it stays open, and on refresh. These tools may contact their providers and update their own local state. A successful Codex reading is kept for 30 minutes; after a failed check, the newer of the previous reading and the latest local Codex log is shown at its original time.
 - Source scans do not modify Codex, Claude Code, GitHub Copilot, Gemini CLI, Antigravity, OpenCode, Cursor, or RTK files. SQLite sources are opened read-only without sidecar files.
 
 Supported tools and data sources:

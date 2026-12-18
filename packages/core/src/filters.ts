@@ -1,6 +1,6 @@
 import type { NormalizedUsage, PricingRequest, SessionModelUsage, UsageFilters } from "@repospend/types";
 import { defaultPricing, type PricingTable } from "./pricing.js";
-import { priceRequests } from "./sources/pricing-requests.js";
+import { priceRequests, type PricedRequests } from "./sources/pricing-requests.js";
 
 /**
  * `pricing` reprices sessions that a date filter cuts partway through; pass the same table the scan used
@@ -55,7 +55,7 @@ export function timedRequests(session: NormalizedUsage): Array<{ request: Pricin
 }
 
 /** The same session narrowed to a subset of its requests: token totals, per-model slices and cost come from those requests only. */
-export function sessionWithRequests(session: NormalizedUsage, requests: PricingRequest[], pricing: PricingTable): NormalizedUsage {
+export function sessionWithRequests(session: NormalizedUsage, requests: PricingRequest[], pricing: PricingTable, stale = sessionPricingNotes(session, pricing)): NormalizedUsage {
   const priced = priceRequests(requests, pricing);
   const sum = (key: "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningTokens") => requests.reduce((total, request) => total + request[key], 0);
   const optionalSum = (key: "cacheCreationInputTokens" | "cacheCreationInputTokens5m" | "cacheCreationInputTokens1h" | "cacheCreationInputTokens30m" | "cacheCreationInputTokens12h") =>
@@ -85,7 +85,20 @@ export function sessionWithRequests(session: NormalizedUsage, requests: PricingR
     reasoningOutputTokens: reasoningTokens,
     totalTokens: inputTokens + outputTokens + reasoningTokens,
     estimatedCostUsd: priced.costUsd,
+    // Pricing warnings and assumptions describe the retained requests only; source warnings are kept.
+    warnings: [...new Set([...session.warnings.filter((warning) => !stale.has(warning)), ...pricingNotes(priced)])],
   };
+}
+
+/** Pricing notes the whole session's requests produce. Compute once when splitting a session into many slices. */
+export function sessionPricingNotes(session: NormalizedUsage, pricing: PricingTable): Set<string> {
+  return new Set(session.warnings.length ? pricingNotes(priceRequests(session.pricingRequests ?? [], pricing)) : []);
+}
+
+/** The warnings and assumptions sources attach from request pricing (see request-session.ts, claude.ts, codex.ts). */
+function pricingNotes(priced: PricedRequests): string[] {
+  const fastMode = priced.warnings.some((warning) => warning.startsWith("unknown_pricing_model:") && warning.includes("fast-mode"));
+  return [...(priced.costUsd === undefined ? ["unknown_pricing", ...priced.warnings, ...(fastMode ? ["unknown_fast_mode_pricing"] : [])] : []), ...priced.assumptions];
 }
 
 // When a model filter is active, a session with per-model usage only contributes the

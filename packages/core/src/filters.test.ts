@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NormalizedUsage } from "@repospend/types";
-import { filterUsage } from "./filters.js";
+import { filterUsage, sessionPricingNotes, sessionWithRequests } from "./filters.js";
+import { defaultPricing } from "./pricing.js";
 import { toCsv } from "./aggregate.js";
 
 describe("filterUsage model matching", () => {
@@ -143,6 +144,35 @@ describe("filterUsage model matching", () => {
     expect(solLuna.model).toBe("gpt-6-sol");
     expect(solLuna.reasoningTokens).toBe(6);
     expect(solLuna.totalTokens).toBe(82);
+  });
+});
+
+describe("filterUsage pricing notes", () => {
+  it("recomputes request pricing warnings for a date slice and keeps unrelated warnings", () => {
+    const request = (day: string, provider: string) => ({ model: "big-pickle", inputTokens: 100, cachedInputTokens: 0, outputTokens: 10, reasoningTokens: 0, timestamp: `2026-12-${day}T12:00:00.000Z`, sourceClient: "opencode" as const, provider });
+    // Day one ran on OpenCode's own free provider, day two on OpenRouter, which has no rate.
+    const session = usage({
+      id: "pickle",
+      sourceClient: "opencode",
+      model: "big-pickle",
+      startedAt: "2026-12-10T12:00:00.000Z",
+      inputTokens: 200,
+      outputTokens: 20,
+      totalTokens: 220,
+      estimatedCostUsd: undefined,
+      pricingRequests: [request("10", "opencode"), request("11", "openrouter")],
+      warnings: ["repo_unverified_no_git_root", "unknown_pricing", "unknown_pricing_model:big-pickle", "free_model:opencode:big-pickle"],
+    });
+    const [dayOne] = filterUsage([session], { from: "2026-12-10", to: "2026-12-10" });
+    expect(dayOne?.estimatedCostUsd).toBe(0);
+    expect(dayOne?.warnings.sort()).toEqual(["free_model:opencode:big-pickle", "repo_unverified_no_git_root"]);
+    const [dayTwo] = filterUsage([session], { from: "2026-12-11", to: "2026-12-11" });
+    expect(dayTwo?.estimatedCostUsd).toBeUndefined();
+    expect(dayTwo?.warnings.sort()).toEqual(["repo_unverified_no_git_root", "unknown_pricing", "unknown_pricing_model:big-pickle"]);
+    // Day splits pass the whole session's notes once; the result matches the default.
+    const notes = sessionPricingNotes(session, defaultPricing);
+    expect(sessionWithRequests(session, [session.pricingRequests![0]!], defaultPricing, notes).warnings.sort()).toEqual(dayOne!.warnings);
+    expect(sessionPricingNotes({ ...session, warnings: [] }, defaultPricing).size).toBe(0);
   });
 });
 

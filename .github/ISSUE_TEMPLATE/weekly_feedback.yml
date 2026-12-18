@@ -1,0 +1,27 @@
+name: First week with RepoSpend
+description: Tell us which question you could answer and where you got stuck.
+title: "[Feedback] My first week"
+body:
+  - type: markdown
+    attributes:
+      value: This issue is public. Omit logs, screenshots, reports, repository names, usernames, file paths, customer details and usage totals.
+  - type: dropdown
+    id: stage
+    attributes:
+      label: How far did you get?
+      options:
+        - Tried the demo
+        - Could not start the local app
+        - Opened a repository or session
+        - Returned on another day
+  - type: textarea
+    id: question
+    attributes:
+      label: What question brought you here? What did you learn or change?
+    validations:
+      required: true
+  - type: textarea
+    id: friction
+    attributes:
+      label: What was the hardest step?
+      description: Optionally name your operating system and coding tool. Please omit personal details.

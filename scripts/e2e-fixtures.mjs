@@ -53,7 +53,7 @@ function gitRepo(root, name, home, committedAt) {
   return dir;
 }
 
-function seedCodex(home, repo) {
+function seedCodex(home, repo, longTitleRepo) {
   const started = at(2, 9);
   const id = "019e2e00-0000-7000-8000-00000000c0de";
   const rollout = path.join(home, ".codex", "sessions", ...iso(started).slice(0, 10).split("-"), `rollout-${iso(started).slice(0, 19).replaceAll(":", "-")}-${id}.jsonl`);
@@ -72,6 +72,17 @@ function seedCodex(home, repo) {
   const db = new Database(path.join(home, ".codex", "state_5.sqlite"));
   db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, cwd TEXT, title TEXT, model_provider TEXT, model TEXT, tokens_used INTEGER, source TEXT, thread_source TEXT)");
   db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(id, rollout, Math.floor(started / 1000), Math.floor(started / 1000) + 91, repo, "E2E Codex mixed models", "openai", "gpt-6.2-sol", 189_000, "cli", "user");
+  // Codex keeps thread titles uncapped; this one is a pasted 5,108-character prompt.
+  const longStarted = at(4, 10);
+  const longId = "019e2e00-0000-7000-8000-0000000071e1";
+  const longRollout = path.join(home, ".codex", "sessions", ...iso(longStarted).slice(0, 10).split("-"), `rollout-${iso(longStarted).slice(0, 19).replaceAll(":", "-")}-${longId}.jsonl`);
+  write(longRollout, jsonl([
+    { timestamp: iso(longStarted), type: "session_meta", payload: { id: longId, timestamp: iso(longStarted), cwd: longTitleRepo, originator: "codex_cli_rs", cli_version: "0.177.3", source: "cli" } },
+    { timestamp: iso(longStarted, 1), type: "turn_context", payload: { cwd: longTitleRepo, model: "gpt-6.3-astra" } },
+    { timestamp: iso(longStarted, 2), type: "event_msg", payload: { type: "user_message", message: longTitlePrompt(longTitleRepo) } },
+    { timestamp: iso(longStarted, 30), type: "event_msg", payload: { type: "token_count", info: { last_token_usage: usage(30_000, 20_000, 2_000, 500), total_token_usage: usage(30_000, 20_000, 2_000, 500), model_context_window: 400_000 } } },
+  ]));
+  db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(longId, longRollout, Math.floor(longStarted / 1000), Math.floor(longStarted / 1000) + 30, longTitleRepo, longTitlePrompt(longTitleRepo), "openai", "gpt-6.3-astra", 32_000, "cli", "user");
   db.close();
   write(path.join(home, ".codex", "config.toml"), 'model = "gpt-6.3-astra"\n');
 }
@@ -89,6 +100,48 @@ function seedClaude(home, repo) {
     assistant(undefined, "a3", { input_tokens: 300, cache_read_input_tokens: 1_000, output_tokens: 200 }), // untimed event must be kept
   ].map((row) => JSON.parse(JSON.stringify(row)));
   write(path.join(home, ".claude", "projects", repo.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`), jsonl(rows));
+}
+
+// A real-world shaped first prompt: agent context wrapper, markdown, pasted log and an unbroken URL.
+export const longTitleLength = 5108;
+export function longTitlePrompt(repo) {
+  const head = [
+    `<environment_context>\n  <cwd>${repo}</cwd>\n  <shell>zsh</shell>\n</environment_context>`,
+    "# Checkout regression: totals drift after coupon and currency switch",
+    "",
+    "Please investigate why `cart/totals.ts` reports a different **grand total** than the receipt when a coupon is applied before switching currency.",
+    "- Reproduce with the saved basket fixture",
+    "- Compare rounding in the tax and discount steps",
+    "Logs from the failing run:",
+    "```",
+  ].join("\n");
+  const log = Array.from({ length: 60 }, (_, i) => `[checkout] step=${i} subtotal=${(19.99 * (i + 1)).toFixed(2)} coupon=SPRING currency=EUR delta=0.0${i % 10}`).join("\n");
+  const url = "https://example.invalid/receipts/" + "a1b2c3d4e5".repeat(30);
+  const text = `${head}\n${log}\n\`\`\`\nReceipt: ${url}\n`;
+  return (text + "Thanks! ".repeat(Math.ceil(longTitleLength / 8))).slice(0, longTitleLength);
+}
+
+function seedClaudeLongTitle(home, repo) {
+  const started = at(3, 11);
+  const sessionId = "e2e-claude-long-title";
+  const base = { sessionId, cwd: repo, gitBranch: "main", version: "2.4.0", userType: "external" };
+  write(path.join(home, ".claude", "projects", repo.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`), jsonl([
+    { ...base, type: "user", uuid: "uuid-long-u1", timestamp: iso(started), message: { role: "user", content: longTitlePrompt(repo) } },
+    { ...base, type: "assistant", uuid: "uuid-long-a1", requestId: "req-long-a1", timestamp: iso(started, 20), message: { id: "msg-long-a1", role: "assistant", model: "claude-sonnet-5-5", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1_200, cache_read_input_tokens: 8_000, output_tokens: 600 } } },
+  ]));
+}
+
+// Resumed the next day: Claude splits it into two rows with the same title whose ids both end in the model name.
+function seedClaudeResumed(home, repo) {
+  const started = at(4, 9);
+  const sessionId = "e2e-claude-resumed";
+  const base = { sessionId, cwd: repo, gitBranch: "main", version: "2.4.0", userType: "external" };
+  const assistant = (seconds, id, usage) => ({ ...base, type: "assistant", uuid: `uuid-${id}`, requestId: `req-${id}`, timestamp: iso(started, seconds), message: { id: `msg-${id}`, role: "assistant", model: "claude-sonnet-5-5", content: [{ type: "text", text: "ok" }], usage } });
+  write(path.join(home, ".claude", "projects", repo.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`), jsonl([
+    { ...base, type: "user", uuid: "uuid-resumed-u1", timestamp: iso(started), aiTitle: "Refactor billing export pipeline", message: { role: "user", content: "Refactor the billing export pipeline" } },
+    assistant(30, "resumed-a1", { input_tokens: 1_000, cache_read_input_tokens: 7_000, output_tokens: 500 }),
+    assistant(86_400, "resumed-a2", { input_tokens: 900, cache_read_input_tokens: 6_000, output_tokens: 400 }),
+  ]));
 }
 
 function seedCopilot(home) {
@@ -191,8 +244,10 @@ export function seedFixtures(home) {
   // alpha's commit follows the Claude session by 2h (matched) and the Codex session by 31h (unmatched, >24h window).
   const alpha = gitRepo(work, "e2e-alpha", home, at(1, 16));
   const beta = gitRepo(work, "e2e-beta", home, at(1, 20));
-  seedCodex(home, alpha);
+  seedCodex(home, alpha, beta);
   seedClaude(home, alpha);
+  seedClaudeLongTitle(home, beta);
+  seedClaudeResumed(home, alpha);
   seedCopilot(home);
   seedGeminiCli(home, beta);
   seedOpenCode(home, beta);
@@ -200,9 +255,10 @@ export function seedFixtures(home) {
   return {
     repos: { alpha, beta },
     // Minimum imported sessions per source id. Cursor is opt-in and intentionally absent.
-    sessions: { codex: 1, claude: 1, copilot: 2, "gemini-cli": 3, opencode: 1, antigravity: 1 },
+    sessions: { codex: 2, claude: 4, copilot: 2, "gemini-cli": 3, opencode: 1, antigravity: 1 },
     repoNames: ["e2e-alpha", "e2e-beta"],
     commitSubject: "e2e: e2e-alpha fixture commit",
+    longTitle: longTitlePrompt(beta),
     // Source data roots that RepoSpend must never modify (no edits, no new sidecar files).
     readOnlyRoots: [".codex", ".claude", ".copilot", ".gemini", ".local/share/opencode", "work"].map((item) => path.join(home, item)),
   };

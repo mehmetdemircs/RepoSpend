@@ -10,7 +10,8 @@ import { sqliteFileSignature, sqliteRows, tableColumns, tableExists, withSqliteS
 import type { SourceScanWindow } from "./types.js";
 
 // v2: records sessions with message rows so missing-usage sessions stay visible.
-const cacheVersion = "opencode-v3";
+// v4: requests carry the OpenCode provider ID for free-model pricing.
+const cacheVersion = "opencode-v4";
 
 export interface OpenCodeAdapterOptions {
   opencodeHome?: string;
@@ -283,6 +284,8 @@ function addMessage(out: OpenCodeDatabase, row: Record<string, unknown>, kind: O
       requestInputTokens: totalInput,
       timestamp: isoFromMs(time?.created) ?? isoFromMs(row.time_created),
       sourceClient: "opencode",
+      // A routed ID (`x/model`) is priced by its last segment, so it never counts as an exact provider model.
+      ...(rawModel && !rawModel.includes("/") ? { provider: stringValue(model?.providerID) ?? stringValue(data.providerID) } : {}),
     },
   });
 }

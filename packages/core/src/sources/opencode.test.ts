@@ -76,6 +76,8 @@ describe("OpenCode adapter", () => {
     // 1000*3 + 4000*0.3 + 500*3.75 + (100+300)*15 = 0.0120750; compaction 10*3 + 20*15 = 0.00033.
     expect(session.estimatedCostUsd).toBe(0.012405);
     expect(session.provider).toBe("anthropic");
+    // Only the exact, unrouted model ID carries its provider for free-model pricing.
+    expect(session.pricingRequests?.map((request) => request.provider)).toEqual(["anthropic", undefined]);
     expect(result.stats.malformedFileCount).toBe(1);
     expect(result.source.warnings.some((warning) => warning.includes("malformed OpenCode message rows"))).toBe(true);
   });
@@ -148,6 +150,25 @@ describe("OpenCode adapter", () => {
     expect(result.sessions).toEqual([]);
     expect(result.stats.parseFailureCount).toBe(2);
   });
+});
+
+it("prices free OpenCode provider models at $0 without hiding other providers", () => {
+  const home = makeTempDir();
+  const db = new Database(path.join(home, "opencode.db"));
+  db.exec(`CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, directory text NOT NULL, title text, time_created integer NOT NULL, time_updated integer NOT NULL);
+    CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);`);
+  const message = (provider: string) => JSON.stringify({ time: { created: 1_790_000_001_000 }, model: { id: "big-pickle", providerID: provider }, tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 50, write: 0 } } });
+  for (const [session, provider] of [["ses_free", "opencode"], ["ses_other", "openrouter"]] as const) {
+    db.prepare("INSERT INTO session_v2 VALUES (?, 'p', null, '/work/r', 't', 1790000000000, 1790000100000)").run(session);
+    db.prepare("INSERT INTO session_message VALUES (?, ?, 'assistant', 1, 1790000001000, 0, ?)").run(session + "_m", session, message(provider));
+  }
+  db.close();
+  const sessions = scanOpenCode({ opencodeHome: home, pricing }).sessions;
+  const byId = Object.fromEntries(sessions.map((session) => [session.id, session]));
+  expect(byId["opencode:ses_free"]).toMatchObject({ estimatedCostUsd: 0, totalTokens: 165 });
+  expect(byId["opencode:ses_free"]?.warnings).toContain("free_model:opencode:big-pickle");
+  expect(byId["opencode:ses_other"]?.estimatedCostUsd).toBeUndefined();
+  expect(byId["opencode:ses_other"]?.warnings).toContain("unknown_pricing_model:big-pickle");
 });
 
 function snapshotDir(dir: string): Array<[string, number, number]> {

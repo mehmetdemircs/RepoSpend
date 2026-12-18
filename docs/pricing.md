@@ -4,6 +4,14 @@ RepoSpend estimates API-equivalent cost from a local pricing table. The bundled 
 
 The bundled table is seeded from public OpenAI, Anthropic, Google, and GitHub Copilot model references and is expressed as USD per 1M tokens. Pricing changes over time, so treat RepoSpend costs as API-equivalent estimates rather than invoice-grade accounting.
 
+### Gemini Helium
+
+`gemini-helium` uses the Gemini API Standard card: $1.50 input, $0.075 cached input and $7.50 output (including thinking) per 1M tokens, with a unified 1,048,576-token window (65,536 output tokens by default, up to the full window). Antigravity records it as `gemini-4-helium`, often with `-low`, `-medium`, `-high` or `-xhigh` effort suffixes; those IDs price exactly on the same card, and Settings edits go to `gemini-helium`. Near matches such as `gemini-helium-lite` stay unknown. The caching guide lists a 4,096-token minimum but no explicit caching, and the January 12, 2027 paid cache-write change names Gemini 4 models only, so RepoSpend assumes no cache-write rate and no dated change for Helium. Recheck both pages if Google clarifies. The pricing drift check now also reads unnumbered Google IDs; Decision, Embedding, Omni, Robotics ER, Nano Banana and Live models are treated as non-coding.
+
+### OpenCode free models
+
+Ten models that OpenCode lists at $0 for input, cache reads and output are priced at $0, but only for OpenCode requests whose recorded provider is `opencode` and whose model ID matches exactly. The same ID from another provider, a routed `provider/model` ID, a near match such as a different suffix or version, and any request with cache writes (no listed rate) stay unknown. A usable rate you set for the exact ID in Settings takes precedence. The list is kept apart from the paid rate table and `docs/pricing-data.json`; the sourced copy is `docs/opencode-free-models.json`, and a core test keeps it in sync with `OPENCODE_FREE_MODELS` in `packages/types`. Cost lab shows these requests as **Free**, Settings shows **Free on OpenCode** instead of a missing price, and sessions carry a **Free model** note.
+
 ### December 12, 2026 snapshot (0.2.0)
 
 Rates were rechecked against provider documentation on December 12, 2026. The default table is this reviewed snapshot ("current"); it never switches prices from the machine clock.

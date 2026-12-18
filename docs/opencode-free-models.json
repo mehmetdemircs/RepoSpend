@@ -1,0 +1,29 @@
+{
+  "provider": "opencode",
+  "sourceClient": "opencode",
+  "reviewedAt": "2026-12-18",
+  "rates": "USD 0 per 1M input, cache read and output tokens on OpenCode's own provider. Cache writes are not listed, so requests with cache writes stay unpriced.",
+  "matching": "Exact provider ID and exact model ID per request. No prefix, suffix, family or version matching. A usable user rate for the same model ID takes precedence.",
+  "sources": [
+    {
+      "label": "models.dev OpenCode provider models (pinned commit)",
+      "url": "https://github.com/anomalyco/models.dev/tree/6d640e73c84d6304089d7765ea2b616dffd52487/providers/opencode/models"
+    },
+    {
+      "label": "OpenCode console models",
+      "url": "https://opencode.ai/docs/console/models/"
+    }
+  ],
+  "models": [
+    { "id": "beam-free", "source": "models.dev" },
+    { "id": "big-pickle", "source": "models.dev" },
+    { "id": "deepseek-v4.1-flash-free", "source": "models.dev" },
+    { "id": "flint-40b-free", "source": "models.dev" },
+    { "id": "glm-5.3-flash-free", "source": "models.dev" },
+    { "id": "mimo-v2.6-flash-free", "source": "models.dev" },
+    { "id": "muse-ember-1.1-free", "source": "OpenCode console models" },
+    { "id": "nemotron-3-ultra-free", "source": "models.dev" },
+    { "id": "nemotron-3.5-lightning-free", "source": "models.dev" },
+    { "id": "nemotron-3.5-super-vl-free", "source": "models.dev" }
+  ]
+}

@@ -1,6 +1,6 @@
 // Entry point only for the static build. Never fall through to the machine running a visitor's browser.
 import { defaultPricing as demoPricing, pricingContextRules, pricingInfo } from "@repospend/core";
-import { parseAnalysisOptions, parseDashboardOptions, parseFilters } from "../dashboard-query.js";
+import { dashboardFilterOptions, parseAnalysisOptions, parseDashboardOptions, parseFilters, responseRepos } from "../dashboard-query.js";
 import { demoCapacity, demoNow } from "./capacity.js";
 import { readDemoCostAnalysis, readDemoDashboardData, readDemoEfficiency, readDemoReductions, readDemoRtkGain } from "./index.js";
 
@@ -28,8 +28,9 @@ export async function apiFetch(url: string, init?: RequestInit): Promise<Respons
       const data = readDemoDashboardData(filters, options);
       const summary = { ...data.summary, skippedZeroTokenSessions: data.skippedZeroTokenSessions };
       if (params.summaryOnly === "1") return Response.json(summary);
+      if (params.optionsOnly === "1") return Response.json(dashboardFilterOptions(data));
       return Response.json({
-        ...data, summary, appVersion: __DEMO_VERSION__, config: {}, configPath: "Demo · read-only",
+        ...data, repos: responseRepos(data.repos), summary, appVersion: __DEMO_VERSION__, config: {}, configPath: "Demo · read-only",
         pricing: { path: "Demo · bundled rates", info: pricingInfo, models: demoPricing, defaults: demoPricing, contextRules: pricingContextRules() },
         rtkGain: readDemoRtkGain(),
       });

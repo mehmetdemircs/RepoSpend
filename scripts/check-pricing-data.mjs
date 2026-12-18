@@ -97,19 +97,22 @@ const DRIFT_PAGES = [
   { url: "https://developers.openai.com/api/docs/pricing.md", pattern: /\bgpt-(\d+)(?:\.\d+)?(?:-[a-z]+)*\b/g, floor: 6 },
   { url: "https://platform.claude.com/docs/en/about-claude/pricing.md", pattern: /\bClaude (?:Fable|Mythos|Opus|Sonnet|Haiku) (\d+)(?:\.\d+)?\b/g, floor: 5, toId: (match) => match.toLowerCase().replace(/ /g, "-").replace(".", "-") },
   // Google model ids are written in backticks; bare matches also hit anchor slugs (gemini-31-pro, gemini-4-caching-pricing-changes).
-  { url: "https://aistudio.google.com/docs/pricing", pattern: /`gemini-(\d+)(?:\.\d+)?(?:-[a-z0-9]+)*`/g, floor: 4, toId: (match) => match.slice(1, -1) },
+  // Unnumbered ids (gemini-helium) have no version to compare with the floor, so they are always current.
+  { url: "https://aistudio.google.com/docs/pricing", pattern: /`gemini-(\d+|[a-z]+)(?:[.-][a-z0-9]+)*`/g, floor: 4, toId: (match) => match.slice(1, -1) },
 ];
 // Verified non-coding specialist editions (pricing pages read 2026-12-12): OpenAI Trusted Access Cyber (Daybreak) and
 // Life Sciences (Rosalind), Legal (-law) and Healthcare configurations; Gemini real-time audio (Live), translation,
-// speech and image models. Coding agents do not use these, so they need no bundled card. Any other new id still fails.
-const NON_CODING_EDITION = /-(?:healthcare|law|cyber)(?:-preview)?$|(?:^|-)rosalind(?:-|$)|-(?:live|translate|tts|image|transcribe)(?:-|$)/;
+// speech and image models. Unnumbered Google specialists (page read 2026-12-18): Decision (evaluation), Embedding,
+// Omni (video generation), Robotics ER and Nano Banana (image). Coding agents do not use these, so they need no bundled
+// card. Any other new id still fails.
+const NON_CODING_EDITION = /-(?:healthcare|law|cyber)(?:-preview)?$|(?:^|-)rosalind(?:-|$)|-(?:live|translate|tts|image|transcribe)(?:-|$)|^gemini-(?:decision|embedding|omni|robotics|nano-banana)(?:-|$)/;
 
 /** Model ids at or above the page floor (`seen`) and those without a bundled card (`missing`). */
 function driftIds(page, text, known) {
   let seen = 0;
   const missing = new Set();
   for (const match of text.matchAll(page.pattern)) {
-    if (Number(match[1]) < page.floor) continue;
+    if (/^\d/.test(match[1]) && Number(match[1]) < page.floor) continue;
     const id = page.toId ? page.toId(match[0]) : match[0].toLowerCase();
     if (NON_CODING_EDITION.test(id)) continue;
     seen += 1;
@@ -120,11 +123,13 @@ function driftIds(page, text, known) {
 
 // Offline positive control: unseen coding models, including named variants of known ones, must be reported.
 function driftSelfCheck() {
-  const known = new Set(["gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon"]);
+  const known = new Set(["gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon", "gemini-helium"]);
   const cases = [
     [0, "gpt-6.3-astra gpt-6.4-astra gpt-6.3-astra-codex gpt-7-nova gpt-6.3-astra-healthcare gpt-6.2-astra-law gpt-6-cyber gpt-6-rosalind gpt-4.1", ["gpt-6.3-astra-codex", "gpt-6.4-astra", "gpt-7-nova"]],
     [1, "Claude Opus 5.5, Claude Opus 5.6, Claude Mythos 6 and Claude Haiku 4.5", ["claude-mythos-6", "claude-opus-5-6"]],
     [2, "`gemini-4-neon` `gemini-4.1-argon` `gemini-5-pro` `gemini-4-live` `gemini-4-live-translate` #gemini-31-pro gemini-4-caching-pricing-changes", ["gemini-4.1-argon", "gemini-5-pro"]],
+    // Unnumbered ids: new names and variants of known ones are reported; legacy numbered ids and specialists are not.
+    [2, "`gemini-helium` `gemini-helium-lite` `gemini-xenon` `gemini-3.8-flash` `gemini-decision-1` `gemini-embedding-2` `gemini-omni-1.2-flash` `gemini-robotics-er-2-preview` `gemini-nano-banana-3` `gemini-live-duplex-1` gemini-krypton", ["gemini-helium-lite", "gemini-xenon"]],
   ];
   for (const [index, text, expected] of cases) {
     const result = driftIds(DRIFT_PAGES[index], text, known);

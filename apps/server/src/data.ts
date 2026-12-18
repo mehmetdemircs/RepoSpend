@@ -32,9 +32,25 @@ let warmScanInFlight = false;
 let warmScanChild: ChildProcess | undefined;
 const warmedScanKeys = new Set<string>();
 
+// Derived views are memoized per scan snapshot: a rescan, expiry, settings change or cache clear
+// replaces the snapshot object, so stale results become unreachable with it.
+const derivedLimit = 6;
+const derived = new WeakMap<RawUsageData, Map<string, unknown>>();
+function memoized<T>(raw: RawUsageData, key: unknown[], build: () => T): T {
+  const id = JSON.stringify(key);
+  let entries = derived.get(raw);
+  if (!entries) derived.set(raw, entries = new Map());
+  if (entries.has(id)) return entries.get(id) as T;
+  const value = build();
+  entries.set(id, value);
+  while (entries.size > derivedLimit) entries.delete(entries.keys().next().value as string);
+  return value;
+}
+
 export function readDashboardData(filters: UsageFilters = {}, options: DashboardReadOptions = {}): DashboardData {
   const raw = readRawUsageData(filters);
-  return buildDashboardSnapshot({ ...raw, sessions: displaySessions(raw.sessions, options), filters });
+  return memoized(raw, ["dashboard", filters, Boolean(options.splitSourceApps)], () =>
+    buildDashboardSnapshot({ ...raw, sessions: displaySessions(raw.sessions, options), filters }));
 }
 
 /** Local recalculation for the Cost lab view. Never writes; git is read only for repos found in scanned sessions. */
@@ -316,6 +332,10 @@ function runtimeCwd(): string {
 
 export function readEfficiency(filters: UsageFilters, options: DashboardReadOptions) {
   const raw = readRawUsageData(filters);
+  return memoized(raw, ["efficiency", filters, Boolean(options.splitSourceApps)], () => buildEfficiencyFor(raw, filters, options));
+}
+
+function buildEfficiencyFor(raw: RawUsageData, filters: UsageFilters, options: DashboardReadOptions) {
   // Preserve adjacency across model and time filters without mutating the shared scan cache.
   const indexed = displaySessions(raw.sessions, options).map(session => ({
     ...session,

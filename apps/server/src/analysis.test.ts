@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { CapacityReport, EfficiencyResponse, ReductionReport, CostAnalysisResponse, DashboardResponse } from "@repospend/types";
+import type { CapacityReport, DashboardFilterOptions, EfficiencyResponse, ReductionReport, CostAnalysisResponse, DashboardResponse } from "@repospend/types";
 import { parseGitLog, readCommitInput, readGitCommits } from "./git-commits.js";
 import { createServer } from "./server.js";
 
@@ -53,6 +53,23 @@ describe("cost analysis API (seeded demo)", () => {
     expect(body.commits.unmatchedCostUsd).toBeGreaterThan(0);
     expect(body.tasks.taskCount).toBe(body.totals.sessionCount);
     expect(body.whatIf).toBeUndefined();
+  });
+
+  it("sends each session once and serves light filter options", async () => {
+    const { body: dashboard } = await get<DashboardResponse>("/api/dashboard");
+    expect(dashboard.repos.length).toBeGreaterThan(0);
+    expect(dashboard.repos.some((repo) => "sessions" in repo)).toBe(false);
+    for (const repo of dashboard.repos) {
+      expect(dashboard.sessions.filter((session) => session.repoRoot === repo.id)).toHaveLength(repo.sessionCount);
+    }
+    const { body: options } = await get<DashboardFilterOptions>("/api/dashboard?optionsOnly=1");
+    expect(options).not.toHaveProperty("sessions");
+    expect(options.models.map((model) => model.id)).toEqual(dashboard.models.map((model) => model.id));
+    expect(options.repos.map((repo) => repo.id)).toEqual(dashboard.repos.map((repo) => repo.id));
+    expect(options.repos.some((repo) => "days" in repo)).toBe(false);
+    expect(options.sourceTotals.reduce((sum, row) => sum + row.totalTokens, 0)).toBe(dashboard.summary.totalTokens);
+    const { body: split } = await get<DashboardResponse>("/api/dashboard?splitSourceApps=true");
+    expect(split.sourceApps.some((app) => /^(.+) on \1$/.test(app.label))).toBe(false);
   });
 
   it("shows a complete demo week with priced sessions and a quieter weekend", async () => {

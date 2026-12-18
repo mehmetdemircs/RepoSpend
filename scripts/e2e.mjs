@@ -37,6 +37,10 @@ fs.mkdirSync(home, { recursive: true });
 const fixtures = seedFixtures(home);
 
 // Whitelisted env only, so no real CODEX_HOME / CLAUDE_CONFIG_DIR / REPOSPEND_HOME / demo flags leak in.
+// Capacity checks providers when it opens. Only the test server preloads a child_process mock that
+// answers Claude, Antigravity and the Codex app server with fixtures on every OS and fails anything unexpected.
+const providerMock = path.join(root, "scripts", "e2e-providers.cjs");
+const providerLog = path.join(sandbox, "provider-calls.log");
 const env = {
   PATH: process.env.PATH,
   TMPDIR: path.join(sandbox, "tmp"),
@@ -111,12 +115,14 @@ try {
   const codexSession = sessions.find((session) => session.sourceClient === "codex");
   check("codex mixed-model session keeps per-model slices", (codexSession?.modelUsage?.length ?? 0) >= 2, JSON.stringify(codexSession?.modelUsage?.map((slice) => slice.model)));
   check("codex rebroadcast checkpoint not double-counted", codexSession?.inputTokens === 180_000, codexSession?.inputTokens);
-  const claudeSession = sessions.find((session) => session.sourceClient === "claude");
+  const claudeSession = sessions.find((session) => session.sourceClient === "claude" && session.id.includes("e2e-claude-0001"));
   // 2,000+40,000+10,000 (deduped) + 500+50,000+3,000 + untimed 300+1,000 = 106,800
   check("claude streamed duplicate deduped and untimed event kept", claudeSession?.inputTokens === 106_800, claudeSession?.inputTokens);
 
   const csv = run(["export", "--format", "csv"]);
-  check("cli export csv has header + rows", csv.code === 0 && csv.out.trim().split("\n").length === sessions.length + 1, csv.err || csv.out.split("\n")[0]);
+  // Quoted fields may span lines (the long-title fixture does), so count records, not raw lines.
+  const csvRecords = (text) => { let records = 1, quoted = false; for (const char of text.trim()) { if (char === '"') quoted = !quoted; else if (char === "\n" && !quoted) records += 1; } return records; };
+  check("cli export csv has header + rows", csv.code === 0 && csvRecords(csv.out) === sessions.length + 1, csv.err || csv.out.split("\n")[0]);
 
   for (const id of ["opencode", "antigravity", "gemini-cli"]) {
     const filtered = json(run(["export", "--format", "json", "--source", id]).out) ?? [];
@@ -141,7 +147,7 @@ try {
 
   // ---------- Live API ----------
   const port = await freePort();
-  server = spawn(process.execPath, [cli], { env: { ...env, REPOSPEND_PORT: String(port) }, cwd: home });
+  server = spawn(process.execPath, [cli], { env: { ...env, REPOSPEND_PORT: String(port), NODE_OPTIONS: `--require ${JSON.stringify(providerMock)}`, REPOSPEND_E2E_PROVIDER_LOG: providerLog }, cwd: home });
   const url = await serverUrl(server);
   check("serve prints a localhost URL", /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(url), url);
   const api = async (pathName) => {
@@ -239,6 +245,8 @@ async function browserChecks(url) {
         return route.abort();
       });
       const page = await context.newPage();
+      const providerChecks = [];
+      page.on("request", (request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/capacity" && providerChecks.push(new URL(page.url()).pathname));
       page.setDefaultTimeout(20_000); // a missing control fails its step quickly instead of stalling the run
       page.on("pageerror", (error) => errors.push(error.message));
       page.on("console", (entry) => entry.type() === "error" && errors.push(entry.text()));
@@ -323,6 +331,14 @@ async function browserChecks(url) {
             const width = await page.locator(".table-wrap tbody td:first-child").first().evaluate(td=>td.getBoundingClientRect().width);
             check(`${viewportName} ${view.route} name column remains readable`,width >= (viewportName==="desktop"?178:108),width);
           }
+          if (["repos","models"].includes(view.route)) {
+            const layout = await page.locator(`.table-wrap .${view.route === "repos" ? "repo" : "model"}-table`).first().evaluate((table) => ({
+              extra: table.closest(".table-wrap").scrollWidth - table.closest(".table-wrap").clientWidth,
+              row: getComputedStyle(table.querySelector("tbody tr")).display,
+            }));
+            if (viewportName === "desktop") check(`desktop ${view.route} table fits without horizontal scroll`, layout.extra <= 1, JSON.stringify(layout));
+            else check(`mobile ${view.route} rows render as cards`, layout.row === "grid" && layout.extra <= 1, JSON.stringify(layout));
+          }
           if (view.route === "repos") {
             const fits = await page.locator(".repo-table tbody td:first-child span").first().evaluate(label=>{
               const node = [...label.childNodes].find(child=>child.nodeType===Node.TEXT_NODE);
@@ -357,9 +373,22 @@ async function browserChecks(url) {
             await page.keyboard.press("Escape");
           }
           if (view.route === "capacity") {
-            const refresh = page.getByRole("button", { name: "Refresh provider usage" });
-            await refresh.waitFor({ state: "visible", timeout: 5000 });
-            check(`${viewportName} refresh is explicit`, await refresh.isEnabled());
+            await page.getByRole("button", { name: /Refresh provider usage|Refresh available in/ }).waitFor({ state: "visible", timeout: 10_000 });
+            const claude = page.locator(".quota-provider", { has: page.getByRole("heading", { name: "Claude Code" }) });
+            const agy = page.locator(".quota-provider", { has: page.getByRole("heading", { name: "Antigravity" }) });
+            check(`${viewportName} opening capacity checks fake providers`, providerChecks.includes("/capacity") &&
+              fs.readFileSync(providerLog, "utf8").includes("-p /usage") &&
+              await claude.getByText("No account reading").count() === 0 && await agy.getByText("No account reading").count() === 0,
+              providerChecks.join(","));
+            const codex = page.locator(".quota-provider", { has: page.getByRole("heading", { name: "Codex" }) });
+            const calls = fs.readFileSync(providerLog, "utf8");
+            const rpc = [...new Set(calls.split("\n").filter((line) => line.startsWith("codex rpc ")))].sort().join(",");
+            check(`${viewportName} capacity reads Codex limits from the app server only`,
+              rpc === "codex rpc account/rateLimits/read,codex rpc initialize,codex rpc initialized" && !calls.includes("UNEXPECTED") &&
+              await codex.getByText("Source · Codex app server").count() === 1 &&
+              await codex.getByText("70% left").count() === 1 &&
+              await codex.getByText("Not reported for this account").count() === 1, rpc);
+            check(`${viewportName} capacity hides local scan refresh`, await page.getByRole("button", { name: "Refresh local scan" }).filter({ visible: true }).count() === 0);
             const usage = page.locator(".quota-provider a.usage-link");
             const links = await usage.evaluateAll(nodes => nodes.map(a => [a.href, a.target, a.rel]));
             check(`${viewportName} official usage links`, links.length === 3 &&
@@ -388,7 +417,8 @@ async function browserChecks(url) {
           if (view.route === "efficiency") await page.getByText("Model and effort",{exact:true}).waitFor();
           if (view.route === "efficiency") check(`${viewportName} efficiency renders`, (await text()).includes("Model and effort"));
           if (view.route === "rtk") {
-            await page.getByText(/RTK history is missing/).waitFor();
+            await page.getByText("No RTK history yet").waitFor();
+            check(`${viewportName} RTK empty state offers a refresh button`, await page.getByRole("button", { name: "Refresh RTK history" }).isVisible());
             check(`${viewportName} missing RTK has a fallback`, true);
           }
           if (view.route === "overview") {
@@ -426,7 +456,7 @@ async function browserChecks(url) {
 
       await step("chart keyboard drilldown", async()=>{
         await open("/models?range=all");
-        const first=page.locator(".model-chart-panel .drill-bar").first();
+        const first=page.locator(".model-share-row").first();
         await first.focus();
         await first.press("Enter");
         await page.waitForURL(current=>current.searchParams.has("model"));
@@ -463,9 +493,16 @@ async function browserChecks(url) {
         await page.getByRole("button",{name:"Compare with previous period"}).waitFor();
         check(`${viewportName} empty window preserves client and comparison`,new URL(page.url()).searchParams.get("source")==="cursor" && await page.locator(".agent-line").count()===0);
       });
+      await step("recover a filter with no matches", async () => {
+        await open("/?range=all&model=missing-fixture-model");
+        await page.getByRole("button", {name:"Clear filters and show all dates"}).click({timeout:5000});
+        await page.getByRole("button", {name:/Weekly report/}).waitFor({timeout:5000});
+        check(`${viewportName} recovers hidden history`,!new URL(page.url()).searchParams.has("model"));
+      });
       await step("Claude refresh timeout", async () => {
+        let calls = 0;
         await page.route("**/api/capacity", route => route.fulfill({
-          json: { windows: [], failed: ["Claude Code"], claudeFailure: route.request().method() === "POST" ? "environment" : "timeout", unavailable: ["Claude Code"], refreshAvailableAt: 0 },
+          json: { windows: [], failed: ["Claude Code"], claudeFailure: ++calls === 1 ? "timeout" : "environment", unavailable: ["Claude Code"], refreshAvailableAt: 0 },
         }));
         try {
           await open("/capacity");
@@ -478,6 +515,62 @@ async function browserChecks(url) {
           await shot("capacity-environment");
         } finally {
           await page.unroute("**/api/capacity");
+        }
+      });
+      await step("capacity shows status and retry when the first check fails", async () => {
+        let calls = 0;
+        let release;
+        const held = new Promise((resolve) => { release = resolve; });
+        await page.route("**/api/capacity", async (route) => {
+          calls += 1;
+          if (calls === 1) { await held; return route.fulfill({ contentType: "application/json", body: "unreadable" }); } // fails parsing without a console error
+          return route.fulfill({ json: { windows: [], failed: [], unavailable: [], refreshAvailableAt: 0 } });
+        });
+        try {
+          await page.goto(new URL("/capacity", url).toString());
+          await page.getByRole("button", { name: "Checking…" }).waitFor();
+          check(`${viewportName} first check shows provider disclosure immediately`, await page.getByText(/We check your subscription limits when you open this page/).isVisible() &&
+            await page.getByText(/Your signed-in tools may contact their providers\. No AI responses are requested\./).isVisible() &&
+            await page.getByText("Reading local data…").count() === 0);
+          await shot("capacity-checking");
+          release();
+          await page.getByText("Refresh failed. Use Refresh provider usage to retry.").waitFor();
+          await shot("capacity-first-failure");
+          await page.getByRole("button", { name: "Refresh provider usage" }).click();
+          await page.getByText(/Refresh failed/).waitFor({ state: "hidden" });
+          check(`${viewportName} manual retry after first failure`, calls === 2, calls);
+        } finally {
+          release();
+          await page.unroute("**/api/capacity");
+        }
+      });
+      await step("capacity checks every minute until navigation", async () => {
+        const timed = await context.newPage();
+        let calls = 0;
+        await timed.route("**/api/capacity", route => {
+          if (route.request().method() === "POST") calls += 1;
+          return route.fulfill({ json: { windows: [], failed: [], unavailable: [], refreshAvailableAt: 0 } });
+        });
+        const settle = async (expected) => {
+          for (let i = 0; i < 50 && calls < expected; i += 1) await timed.waitForTimeout(100);
+          await timed.waitForTimeout(300);
+          return calls;
+        };
+        try {
+          await timed.clock.install();
+          await timed.goto(new URL("/capacity", url).toString());
+          await timed.getByRole("button", { name: "Refresh provider usage" }).waitFor();
+          check(`${viewportName} capacity checks once on open`, await settle(1) === 1, calls);
+          await timed.clock.runFor(59_000);
+          check(`${viewportName} capacity waits a minute between checks`, await settle(1) === 1, calls);
+          await timed.clock.runFor(1_000);
+          check(`${viewportName} capacity checks again after a minute`, await settle(2) === 2, calls);
+          await timed.evaluate(() => { history.pushState(null, "", "/"); window.dispatchEvent(new PopStateEvent("popstate")); });
+          await timed.waitForURL((current) => current.pathname === "/");
+          await timed.clock.runFor(180_000);
+          check(`${viewportName} leaving capacity stops provider checks`, await settle(3) === 2, calls);
+        } finally {
+          await timed.close();
         }
       });
       await step("optional provider accounts", async () => {
@@ -595,6 +688,200 @@ async function browserChecks(url) {
         }finally{await page.unrouteAll({behavior:"wait"})}
       });
 
+      await step("missing and partial costs stay distinct from zero", async () => {
+        // Mark one bucket fully unpriced and one partially priced, the way the server reports them.
+        const mark = (groups = []) => {
+          const active = groups.filter((group) => group.sessionCount > 0);
+          if (active[0]) { delete active[0].estimatedCostUsd; active[0].unknownCostSessions = active[0].sessionCount; active[0].knownCostSessions = 0; }
+          if (active[1]) { active[1].unknownCostSessions = Math.max(1, active[1].unknownCostSessions); active[1].knownCostSessions = Math.max(1, active[1].knownCostSessions); active[1].estimatedCostUsd ??= 0.01; }
+        };
+        await page.route("**/api/dashboard**", async (route) => {
+          const response = await route.fetch();
+          const json = await response.json();
+          mark(json.days); mark(json.hours);
+          for (const repo of json.repos) {
+            mark(repo.days);
+            // A priced day 45 days earlier stretches the repo axis past 31 days.
+            const first = repo.days?.find((day) => /^\d{4}-\d{2}-\d{2}$/.test(day.id));
+            if (first) {
+              const early = new Date(`${first.id}T00:00:00Z`); early.setUTCDate(early.getUTCDate() - 45);
+              const id = early.toISOString().slice(0, 10);
+              repo.days.unshift({ ...first, id, label: id, estimatedCostUsd: 0.05, knownCostSessions: 1, unknownCostSessions: 0, sessionCount: 1 });
+            }
+          }
+          await route.fulfill({ response, json });
+        });
+        try {
+          await open("/?range=all&metric=estimatedCostUsd");
+          const note = await page.locator(".timeline-coverage-note").innerText();
+          check(`${viewportName} overview labels unpriced gaps and partial buckets`, /shown as gaps/.test(note) && /(includes|include) unpriced sessions/.test(note) && !/\b1 (day|hour) include\b/.test(note) && /not \$0/.test(note), note);
+          check(`${viewportName} overview average uses priced buckets only`, (await page.locator(".timeline-context-row").innerText()).includes("AVERAGE PER PRICED") || (await page.locator(".timeline-context-row").innerText()).toLowerCase().includes("average per priced"));
+          // Hover across the chart: unpriced buckets must say "Not priced" and partial ones must say so.
+          const hoverTexts = async (surface) => {
+            await surface.scrollIntoViewIfNeeded();
+            const box = await surface.boundingBox();
+            const seen = new Set();
+            for (let i = 0; i <= 160; i += 1) {
+              await page.mouse.move(box.x + box.width * i / 160, box.y + box.height / 3);
+              await page.waitForTimeout(25); // Recharts updates the tooltip on the next frame
+              const tip = page.locator(".timeline-tooltip");
+              if (await tip.count()) seen.add(await tip.first().innerText());
+            }
+            return [...seen];
+          };
+          const overviewTips = await hoverTexts(page.locator(".timeline-chart-panel .recharts-surface").first());
+          check(`${viewportName} overview tooltip says Not priced on an unpriced gap`, overviewTips.some((tip) => tip.includes("Not priced")), overviewTips.join(" | ").replace(/\s+/g, " "));
+          check(`${viewportName} overview tooltip flags a partially priced bucket`, overviewTips.some((tip) => /partial, \d+ unpriced session/.test(tip)), overviewTips.join(" | ").replace(/\s+/g, " "));
+          await shot("overview-partial-cost");
+          await open("/repos?range=all");
+          await visible(page.locator(".repo-table .clickable-row")).locator("td").first().click();
+          await ready();
+          const repoNote = await page.locator(".chart-coverage-note").innerText();
+          check(`${viewportName} repo cost timeline shows gaps for unpriced days`, /unpriced day/.test(repoNote) && /not \$0/.test(repoNote), repoNote);
+          const repoChart = page.locator(".chart-panel", { has: page.getByRole("heading", { name: "Estimated API-equivalent cost over time" }) });
+          check(`${viewportName} long repo range with gaps keeps point markers`, await repoChart.locator(".recharts-line-dots circle").count() > 31);
+          const repoTips = await hoverTexts(repoChart.locator(".recharts-surface"));
+          check(`${viewportName} repo tooltip says Not priced on an unpriced gap`, repoTips.some((tip) => tip.includes("Not priced")), repoTips.join(" | ").replace(/\s+/g, " "));
+        } finally { await page.unrouteAll({ behavior: "wait" }); }
+      });
+
+      await step("cost popover keyboard stays inside its row", async () => {
+        await open("/repos?range=all");
+        check(`${viewportName} repo rows nest no interactive controls`, await page.locator(".repo-table tr[role=button], .repo-table tr[tabindex]").count() === 0);
+        const trigger = visible(page.locator(".repo-table tbody .metric-popover-trigger-wrap"));
+        await trigger.focus();
+        await page.keyboard.press("Enter");
+        await page.locator(".metric-popover[role=dialog]").waitFor();
+        check(`${viewportName} Enter on a cost value opens its breakdown without opening the repo`, new URL(page.url()).pathname === "/repos" && await trigger.getAttribute("aria-expanded") === "true");
+        await page.keyboard.press("Escape");
+        await visible(page.locator(".repo-table tbody .row-link-button")).focus();
+        await page.keyboard.press("Enter");
+        await page.waitForURL(/\/repos\/.+/);
+        check(`${viewportName} Enter on a repo name opens repo detail`, true);
+      });
+
+      await step("failed capacity refresh keeps the previous headline", async () => {
+        let failNext = false;
+        const reading = { copilotDetected: false, cursorEnabled: false, refreshAvailableAt: 0, failed: [], unavailable: [], windows: [{ provider: "Claude Code", pool: "account", window: "Weekly", remaining: 42, observed: Date.now(), reset: Date.now() + 86_400_000 }] };
+        await page.route("**/api/capacity", (route) => failNext && route.request().method() === "POST"
+          ? route.fulfill({ contentType: "application/json", body: "unreadable" }) // fails parsing without a console error
+          : route.fulfill({ json: reading }));
+        try {
+          await open("/capacity");
+          const headline = page.locator(".capacity-banner h2");
+          await headline.filter({ hasText: "42% left" }).waitFor();
+          failNext = true;
+          await page.getByRole("button", { name: "Refresh provider usage" }).click();
+          await page.getByText("Refresh failed. Showing previous observations.").waitFor();
+          check(`${viewportName} failed refresh keeps the previous tightest allowance`, (await headline.innerText()).includes("Claude Code weekly · 42% left") && await page.locator(".capacity-banner-detail").innerText() === "Previous reading · refresh failed", await headline.innerText());
+          await shot("capacity-failed-previous");
+        } finally { await page.unroute("**/api/capacity"); }
+      });
+
+      if (viewportName === "desktop") await step("sessions layout follows window resizes", async () => {
+        await open("/sessions?range=all");
+        const more = page.getByRole("button", { name: "More metrics" });
+        try {
+          check("desktop sessions start with every metric", await more.count() === 0 && await page.locator("#session-summary-stats .mini-stat").count() === 6);
+          await page.setViewportSize({ width: 390, height: 844 });
+          await more.waitFor();
+          check("narrowing to a phone collapses secondary metrics", await page.locator("#session-summary-stats .mini-stat").count() === 3);
+        } finally {
+          await page.setViewportSize(viewports.desktop.viewport);
+        }
+        await more.waitFor({ state: "detached" });
+        check("widening back restores desktop metrics", await page.locator("#session-summary-stats .mini-stat").count() === 6);
+      });
+
+      await step("unsaved pricing survives refresh, navigation and a failed save", async () => {
+        const pricingTab = async () => { await page.getByRole("tab", { name: "Pricing" }).click(); await page.locator(".pricing-table .price-input").first().waitFor(); };
+        const navTo = async (name) => {
+          const nav = page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name, exact: true });
+          if (!(await nav.filter({ visible: true }).count())) await visible(page.getByRole("button", { name: /menu|navigation|expand sidebar/i })).click({ timeout: 2_000 }).catch(() => {});
+          await visible(nav).click();
+          await ready();
+        };
+        const unloadPrompts = [];
+        const onDialog = (dialog) => { unloadPrompts.push(dialog.type()); return dialog.type() === "beforeunload" ? dialog.accept() : dialog.dismiss(); };
+        page.on("dialog", onDialog);
+        try {
+          await open("/settings");
+          await pricingTab();
+          const input = page.locator(".pricing-table .price-input").first();
+          const original = await input.inputValue();
+          const status = page.locator(".pricing-save-status");
+          if (viewportName === "mobile") {
+            const cramped = await page.locator(".pricing-cards tbody tr:not(.pricing-extra-row) td[data-label]").evaluateAll((cells) => cells.slice(0, 12).filter((td) => td.scrollWidth > td.clientWidth + 1).map((td) => td.dataset.label));
+            check("mobile pricing card labels fit their cells", cramped.length === 0, cramped.join(","));
+          }
+          check(`${viewportName} save is disabled until something changes`, await page.getByRole("button", { name: "Save pricing" }).isDisabled());
+          await input.fill("123.45");
+          check(`${viewportName} unsaved pricing is announced next to Save`, (await status.innerText()).includes("Unsaved changes to 1 model"), await status.innerText());
+          check(`${viewportName} save bar stays in view`, await page.locator(".pricing-save-bar").evaluate((bar) => { const r = bar.getBoundingClientRect(); return r.bottom <= innerHeight + 1 && r.top >= 0; }));
+          await visible(page.getByRole("button", { name: "Refresh local scan" })).click();
+          await ready();
+          await pricingTab();
+          check(`${viewportName} unsaved pricing survives a dashboard refresh`, await input.inputValue() === "123.45");
+          await navTo("Overview");
+          await navTo("Settings");
+          await pricingTab();
+          check(`${viewportName} unsaved pricing survives in-app navigation`, await input.inputValue() === "123.45");
+          await page.route("**/api/settings/pricing", (route) => route.request().method() === "PUT" ? route.fulfill({ status: 500, body: "disk full" }) : route.continue());
+          const errorsBefore = errors.length;
+          try {
+            await page.getByRole("button", { name: "Save pricing" }).click();
+            await page.getByRole("alert").filter({ hasText: "Pricing was not saved" }).waitFor();
+            check(`${viewportName} failed save keeps the draft and says so beside Save`, await input.inputValue() === "123.45" && !(await page.getByRole("button", { name: "Save pricing" }).isDisabled()));
+            await shot("settings-save-failed");
+            await input.fill(original);
+            check(`${viewportName} reverting edits clears a stale save error`, await page.getByRole("alert").filter({ hasText: "Pricing was not saved" }).count() === 0 && (await status.innerText()) === "All rates are saved.", await status.innerText());
+            await input.fill("123.45");
+            check(`${viewportName} a new edit after reverting shows unsaved changes, not the old error`, await page.getByRole("alert").filter({ hasText: "Pricing was not saved" }).count() === 0 && (await status.innerText()).startsWith("Unsaved changes to 1 model"), await status.innerText());
+          } finally {
+            await page.unroute("**/api/settings/pricing");
+            // The browser logs the simulated 500; only that expected entry is dropped from the error check.
+            for (let i = errors.length - 1; i >= errorsBefore; i -= 1) if (/status of 500/.test(errors[i])) errors.splice(i, 1);
+          }
+          // A browser reload asks before discarding the draft (accepted here, so the draft is gone afterwards).
+          await page.reload();
+          await ready();
+          check(`${viewportName} reload with unsaved pricing asks first`, unloadPrompts.includes("beforeunload"), unloadPrompts.join(","));
+          await pricingTab();
+          await input.fill("123.45");
+          // Success path: answer the PUT with the current table so the disposable HOME keeps bundled rates.
+          await page.route("**/api/settings/pricing", async (route) => {
+            if (route.request().method() !== "PUT") return route.continue();
+            const dashboard = await (await route.fetch({ url: new URL("/api/dashboard?range=all", url).toString(), method: "GET", headers: { "X-RepoSpend-Mode": "local" } })).json();
+            await route.fulfill({ json: dashboard.pricing });
+          });
+          try {
+            await page.getByRole("button", { name: "Save pricing" }).click();
+            await page.getByText(/^Saved to /).waitFor();
+            await ready();
+            await pricingTab();
+            check(`${viewportName} successful save clears the draft`, await input.inputValue() === original && await page.getByRole("button", { name: "Save pricing" }).isDisabled());
+          } finally { await page.unroute("**/api/settings/pricing"); }
+          await input.fill("7");
+          await page.getByRole("button", { name: "Reset edits" }).click();
+          check(`${viewportName} reset discards the draft`, await input.inputValue() === original && (await status.innerText()).includes("Discarded"));
+          await page.getByRole("button", { name: /Show more rates for/ }).first().click();
+          check(`${viewportName} more rates expand with labelled inputs`, await page.locator(".pricing-extra-row .price-field").count() === 5);
+          const extraLayout = await page.locator(".pricing-extra-row").first().evaluate((row) => {
+            const grid = row.querySelector(".pricing-extra-grid");
+            return { ratio: grid.getBoundingClientRect().width / row.getBoundingClientRect().width, columns: getComputedStyle(grid).gridTemplateColumns.split(" ").length };
+          });
+          check(`${viewportName} expanded rates use the full card width`, extraLayout.ratio >= 0.85 && extraLayout.columns >= 2, JSON.stringify(extraLayout));
+          if (viewportName === "desktop") {
+            const extra = await page.locator(".settings-table-wrap").evaluate((wrap) => wrap.scrollWidth - wrap.clientWidth);
+            check("desktop pricing editor fits without horizontal scroll", extra <= 1, extra);
+          }
+          await noOverflow("settings-pricing");
+          await shot("settings-pricing-expanded");
+        } finally {
+          page.off("dialog", onDialog);
+        }
+      });
+
       await step("session detail opens from sessions list", async () => {
         await open("/sessions?range=all");
         await page.getByPlaceholder("Search sessions...").fill("e2e");
@@ -606,6 +893,193 @@ async function browserChecks(url) {
         await page.getByRole("button",{name:"Back to sessions"}).click();
         await ready();
         check(`${viewportName} session search survives detail`,await page.getByPlaceholder("Search sessions...").inputValue()==="e2e");
+      });
+
+      await step("long real-world titles stay readable", async () => {
+        await open("/sessions?range=all");
+        await page.getByPlaceholder("Search sessions...").fill("Checkout regression");
+        const rows = page.locator(".sessions-table tbody tr");
+        await rows.first().waitFor();
+        const sizes = await rows.evaluateAll((nodes) => nodes.map((row) => {
+          const title = row.querySelector(".session-title-link");
+          return { row: Math.round(row.getBoundingClientRect().height), lines: Math.round(title.getBoundingClientRect().height / parseFloat(getComputedStyle(title).lineHeight)), text: title.textContent };
+        }));
+        check(`${viewportName} long titles stay compact in the list`, sizes.length >= 2 && sizes.every((size) => size.row <= (viewportName === "desktop" ? 120 : 340) && size.lines <= 2), JSON.stringify(sizes.map(({ row, lines }) => ({ row, lines }))));
+        check(`${viewportName} long title preview is clean and title-first`, sizes.every((size) => size.text.startsWith("Checkout regression") && !/[<`*]/.test(size.text)), sizes[0]?.text.slice(0, 120));
+        await noOverflow("sessions-long-title");
+        await shot("sessions-long-title");
+        await open("/sessions?range=all&source=codex");
+        await page.getByPlaceholder("Search sessions...").fill("Checkout regression");
+        // Keyboard path: the title button is the row's focus target.
+        await page.locator(".sessions-table tbody tr button.session-title-link").first().focus();
+        await page.keyboard.press("Enter");
+        await page.waitForURL(/\/sessions\/.+/);
+        await ready();
+        const headerClash = await page.evaluate(() => {
+          const notice = document.querySelector(".page-filter-notice")?.getBoundingClientRect();
+          const actions = document.querySelector(".page-header-actions")?.getBoundingClientRect();
+          if (!notice || !actions) return "missing notice or actions";
+          const overlap = notice.left < actions.right && actions.left < notice.right && notice.top < actions.bottom && actions.top < notice.bottom;
+          return overlap ? `notice ${Math.round(notice.left)}-${Math.round(notice.right)} overlaps actions ${Math.round(actions.left)}-${Math.round(actions.right)}` : "";
+        });
+        check(`${viewportName} filtered session detail header keeps the notice clear of actions`, headerClash === "", headerClash);
+        const lines = await page.locator(".session-detail-heading h2").evaluate((title) => Math.round(title.getBoundingClientRect().height / parseFloat(getComputedStyle(title).lineHeight)));
+        check(`${viewportName} detail title is clamped above the metrics`, lines <= 3, lines);
+        await page.getByRole("button", { name: /Show original/ }).click();
+        const original = await page.locator("#session-original-title").innerText();
+        check(`${viewportName} detail shows the full original title`, original.trim() === fixtures.longTitle.trim(), `${original.length} vs ${fixtures.longTitle.length}`);
+        await noOverflow("session-long-title");
+        await shot("session-long-title");
+      });
+
+      await step("every session row is identifiable", async () => {
+        await open("/sessions?range=all");
+        const rows = await page.locator(".sessions-table tbody tr").evaluateAll((nodes) => nodes.map((row) => `${row.querySelector(".session-title-link")?.textContent}|${row.querySelector(".session-title-meta")?.textContent ?? ""}`));
+        check(`${viewportName} no two session rows read the same`, rows.length >= 10 && new Set(rows).size === rows.length, rows.join(" / ").slice(0, 400));
+        check(`${viewportName} untitled sessions drop the source prefix`, rows.every((row) => !/Session (gemini-c|e2e-copi)/.test(row)), rows.join(" / ").slice(0, 400));
+        check(`${viewportName} sessions default to seven key columns`, await page.locator(".sessions-table thead th").count() === 7);
+        const split = rows.filter((row) => row.startsWith("Refactor billing export pipeline|"));
+        check(`${viewportName} split Claude rows name their day`, split.length >= 2 && new Set(split).size === split.length && split.every((row) => / · [A-Z][a-z]{2} \d{1,2}/.test(row)), split.join(" / "));
+      });
+
+      await step("session rows fit with real-world repo and agent names", async () => {
+        // Real dashboards have long repo names and IDE surfaces; the fixtures use short ones, so set realistic text in place.
+        if (viewportName === "desktop") await page.setViewportSize({ width: 1280, height: 800 });
+        try {
+          await open("/sessions?range=all");
+          const result = await page.evaluate(() => {
+            const restore = [];
+            const setText = (element, value) => {
+              if (!element) return;
+              const node = [...element.childNodes].find((child) => child.nodeType === Node.TEXT_NODE) ?? element.appendChild(document.createTextNode(""));
+              restore.push([node, node.nodeValue]);
+              node.nodeValue = value;
+            };
+            for (const cell of document.querySelectorAll(".sessions-table .session-repo-cell .truncate")) setText(cell, "acme-platform-monorepo-payments-reconciliation-service");
+            for (const cell of document.querySelectorAll(".sessions-table .agent-cell small")) setText(cell, "Visual Studio Code - Insiders");
+            const wrap = document.querySelector(".sessions-table").closest(".table-wrap");
+            const cells = [...document.querySelectorAll(".sessions-table tbody td")].filter((td) => td.scrollWidth > td.clientWidth + 1).map((td) => `${td.dataset.label ?? "Session"} ${td.scrollWidth}>${td.clientWidth}`);
+            const out = { available: wrap.clientWidth, table: document.querySelector(".sessions-table").scrollWidth, overflowingCells: cells.slice(0, 5) };
+            for (const [node, value] of restore) node.nodeValue = value;
+            return out;
+          });
+          check(`${viewportName} seven session columns fit the table area`, result.table <= result.available + 1, JSON.stringify(result));
+          check(`${viewportName} no session cell overflows`, result.overflowingCells.length === 0, JSON.stringify(result));
+          const truncated = await page.locator(".sessions-table .session-repo-cell [title]").first().getAttribute("title");
+          check(`${viewportName} truncated repo keeps its full name`, Boolean(truncated), truncated);
+        } finally {
+          if (viewportName === "desktop") await page.setViewportSize(viewports.desktop.viewport);
+        }
+      });
+
+      await step("efficiency loads without the full dashboard and reuses its report", async () => {
+        const seen = [];
+        const record = (request) => {
+          const requestUrl = new URL(request.url());
+          if (requestUrl.pathname === "/api/dashboard" || requestUrl.pathname === "/api/efficiency") seen.push(requestUrl.pathname + (requestUrl.searchParams.has("optionsOnly") ? "?options" : ""));
+        };
+        page.on("request", record);
+        try {
+          const options = page.waitForResponse((response) => response.url().includes("optionsOnly=1"));
+          await open("/efficiency?range=all");
+          await page.getByText("Model and effort", { exact: true }).waitFor();
+          const choices = await (await options).json();
+          check(`${viewportName} direct efficiency skips the full dashboard`, !seen.includes("/api/dashboard") && seen.filter((item) => item === "/api/efficiency").length === 1, seen.join(","));
+          check(`${viewportName} efficiency filters still get their choices`, choices.sourceTotals?.length >= 5 && !("sessions" in choices), Object.keys(choices).join(","));
+          // Search loads this scope's sessions only once someone types, so the first report never waits for them.
+          await visible(page.getByRole("button", { name: "Search and saved views" })).click();
+          await page.getByLabel("Search current results").fill("Checkout regression");
+          await page.locator(".found button", { hasText: "Checkout regression" }).first().waitFor();
+          check(`${viewportName} efficiency search finds sessions on demand`, seen.includes("/api/dashboard") && await page.locator(".found button small", { hasText: "Session" }).count() > 0, seen.join(","));
+          await page.keyboard.press("Escape");
+          const spa = (target) => page.evaluate((next) => { history.pushState(null, "", next); window.dispatchEvent(new PopStateEvent("popstate")); }, target);
+          await spa("/models?range=all");
+          await ready();
+          seen.length = 0;
+          await spa("/efficiency?range=all");
+          check(`${viewportName} repeat efficiency visit is instant`, await page.getByText("Model and effort", { exact: true }).isVisible() && /^Updated/.test(await page.locator(".report-status").innerText()), await page.locator(".report-status").count());
+          await page.waitForTimeout(300);
+          check(`${viewportName} repeat efficiency visit reuses the report`, !seen.includes("/api/efficiency"), seen.join(","));
+          await page.getByRole("button", { name: "Filters", exact: true }).click();
+          check(`${viewportName} efficiency filters open`, await page.locator("#more-filters").isVisible());
+        } finally {
+          page.off("request", record);
+        }
+        let broken = true;
+        // A slow first read shows what is happening before the (here broken) report arrives.
+        await page.route("**/api/efficiency**", (route) => broken ? new Promise((resolve) => setTimeout(resolve, 1500)).then(() => route.fulfill({ contentType: "application/json", body: "unreadable" })) : route.continue());
+        try {
+          await page.goto(new URL("/efficiency?range=all", url).toString());
+          const loading = page.getByRole("status").filter({ hasText: "Building the efficiency report" });
+          await loading.waitFor();
+          check(`${viewportName} first efficiency read explains the wait`, await loading.getAttribute("aria-busy") === "true" && /reading local transcripts/i.test(await loading.innerText()));
+          await shot("efficiency-loading");
+          await page.getByText("Could not read the efficiency report.").waitFor();
+          await shot("efficiency-error");
+          broken = false;
+          await page.getByRole("button", { name: "Retry" }).click();
+          await page.getByText("Model and effort", { exact: true }).waitFor();
+          check(`${viewportName} efficiency recovers after retry`, true);
+        } finally {
+          await page.unroute("**/api/efficiency**");
+        }
+      });
+
+      await step("search follows the exact filters and scan", async () => {
+        const spa = (target) => page.evaluate((next) => { history.pushState(null, "", next); window.dispatchEvent(new PopStateEvent("popstate")); }, target);
+        const fullDashboard = [];
+        const record = (request) => {
+          const requestUrl = new URL(request.url());
+          if (requestUrl.pathname === "/api/dashboard" && !requestUrl.searchParams.has("optionsOnly")) fullDashboard.push(requestUrl.search);
+        };
+        const dialog = page.getByRole("dialog", { name: "Search and saved views" });
+        const search = async (term) => {
+          await page.getByLabel("Search current results").fill(term);
+          await dialog.getByRole("status").waitFor({ state: "hidden", timeout: 30_000 }).catch(() => {});
+          return dialog.locator(".found button").evaluateAll((nodes) => nodes.map((node) => node.textContent ?? ""));
+        };
+        page.on("request", record);
+        try {
+          // The unfiltered dashboard is already in memory; a filtered Efficiency must never search it.
+          await open("/?range=all");
+          await spa("/efficiency?range=all&source=gemini-cli");
+          await page.locator(".report-status").waitFor();
+          fullDashboard.length = 0;
+          await visible(page.getByRole("button", { name: "Search and saved views" })).click();
+          const outOfScope = await search("e2e-alpha");
+          check(`${viewportName} filtered efficiency search hides out-of-scope repos`, outOfScope.length === 0 && fullDashboard.some((item) => item.includes("source=gemini-cli")), JSON.stringify({ outOfScope, fullDashboard }));
+          const repo = await search("e2e-beta");
+          check(`${viewportName} filtered efficiency search finds in-scope repos`, repo.some((hit) => hit.startsWith("Repo")), repo.join(" | "));
+          const otherModels = await search("claude");
+          check(`${viewportName} filtered efficiency search hides other agents' models and sessions`, otherModels.length === 0, otherModels.join(" | "));
+          const scoped = await search("gemini");
+          check(`${viewportName} filtered efficiency search finds models and sessions in scope`, scoped.some((hit) => hit.startsWith("Model")) && scoped.some((hit) => hit.startsWith("Session")), scoped.join(" | "));
+          await page.keyboard.press("Escape");
+          // A rescan starts a new generation, so search loads again instead of reusing pre-rescan results.
+          const before = fullDashboard.length;
+          await page.locator(".page-header").getByRole("button", { name: "Refresh local scan" }).click();
+          await page.locator(".report-status").filter({ hasText: /^Updated/ }).waitFor({ timeout: 60_000 });
+          await visible(page.getByRole("button", { name: "Search and saved views" })).click();
+          const afterRescan = await search("gemini");
+          check(`${viewportName} search reloads after a rescan`, fullDashboard.length > before && afterRescan.some((hit) => hit.startsWith("Session")), JSON.stringify(fullDashboard));
+          await page.keyboard.press("Escape");
+          for (const target of ["/capacity", "/rtk?range=all"]) {
+            await spa(target);
+            await page.waitForURL((current) => current.pathname === target.split("?")[0]);
+            check(`${viewportName} ${target.split("?")[0]} offers no stale search`, await page.getByRole("button", { name: "Search and saved views" }).count() === 0);
+          }
+        } finally {
+          page.off("request", record);
+        }
+        // Duplicate titles: each title button is described by its own short id.
+        await open("/sessions?range=all&source=claude");
+        const descriptions = await page.getByRole("button", { name: "Refactor billing export pipeline" }).evaluateAll((buttons) => buttons.map((button) => document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent ?? ""));
+        check(`${viewportName} duplicate session titles have distinct descriptions`, descriptions.length >= 2 && descriptions.every(Boolean) && new Set(descriptions).size === descriptions.length, descriptions.join(" / "));
+        // The mixed-model Codex session shows its main model; searching that model finds it.
+        await open("/sessions?range=all&source=codex");
+        await page.getByPlaceholder("Search sessions...").fill("gpt-6.3-astra");
+        const mixedRows = await page.locator(".sessions-table tbody tr").filter({ hasText: "+1 more" }).count();
+        check(`${viewportName} sessions search matches the displayed main model`, mixedRows >= 1, mixedRows);
       });
 
       await step("UI source filter reaches API", async () => {
@@ -639,6 +1113,17 @@ async function browserChecks(url) {
         check(`${viewportName} cost lab calls /api/analysis`, analysisResponse.ok());
         const body = await text();
         for (const probe of [/what-if|simulat/i, /cache/i, /week/i, /commit/i, /cost per session/i, /historical/i, /API-equivalent/i]) check(`${viewportName} cost lab shows ${probe.source}`, probe.test(body));
+        await page.locator(".lab-tabs").getByText("Value Index").click();
+        await page.getByLabel("Benchmark effort").selectOption("Low");
+        check(`${viewportName} unranked Low configurations collapse behind a count`,await page.locator(".review-table tbody tr").count()===2);
+        await page.getByRole("button",{name:"Show 11 unranked configurations"}).click();
+        check(`${viewportName} all Low configurations`,await page.locator(".review-table tbody tr").count()===13);
+        await noOverflow("value-index");
+        await shot("value-index");
+        await page.getByRole("button",{name:"Try rate card for GPT-6.2 Sol · Low"}).click();
+        await page.locator(".sim-row").filter({hasText:"gpt-6.2-sol"}).first().waitFor({timeout:8000});
+        check(`${viewportName} replays an exact card from a benchmark`, true);
+        await open("/cost-lab?range=all");
         for(const name of ["Weekly changes","Cache","Historical rates","Cost per session & commit"]){
           await page.locator(".lab-tabs").getByRole("button",{name,exact:true}).click();
           await noOverflow("cost-lab-"+name);
@@ -687,6 +1172,8 @@ async function browserChecks(url) {
       });
       check(`${viewportName} copy says API-equivalent`, /API-equivalent/i.test(settingsBody + repoBody + (await text())));
 
+      check(`${viewportName} provider mock saw no unexpected calls`, !fs.readFileSync(providerLog, "utf8").includes("UNEXPECTED"), fs.readFileSync(providerLog, "utf8"));
+      check(`${viewportName} provider checks only start on Capacity`, providerChecks.length > 0 && providerChecks.every((pathname) => pathname === "/capacity"), providerChecks.join(","));
       check(`${viewportName} made no external requests`, external.length === 0, external.join(", "));
       check(`${viewportName} no page or console errors`, errors.length === 0, errors.join(" | "));
       await context.close();
@@ -703,7 +1190,7 @@ function checkPackageContents() {
   check("npm pack lists files", files.length > 0, packed.stderr);
   const forbidden = files.filter((file) => /^(\.logs|\.local|\.claude|\.codex|scripts|marketing|coverage|apps|packages)\/|e2e|fixture|\.env|\.tgz$|summary\.json$/i.test(file));
   check("npm package has no private/QA/generated files", forbidden.length === 0, forbidden.join(", "));
-  for (const required of ["dist/cli.js", "dist/main.js", "dist/scan-worker.js", "web-dist/index.html", "README.md", "CHANGELOG.md", "docs/llms.txt", "docs/pricing.md", "docs/pricing-data.json"]) check(`npm package includes ${required}`, files.includes(required));
+  for (const required of ["dist/cli.js", "dist/main.js", "dist/scan-worker.js", "web-dist/index.html", "README.md", "CHANGELOG.md", "docs/llms.txt", "docs/pricing.md", "docs/pricing-data.json", "docs/opencode-free-models.json"]) check(`npm package includes ${required}`, files.includes(required));
 }
 
 function freePort() {

@@ -1,6 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
-import { claudeUsage, runUsageCommand, mergeUsage, agyWindows, claudeWindows, codexWindows } from "./capacity.js";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
+import { claudeUsage, runUsageCommand, mergeUsage, agyWindows, claudeWindows, codexWindows, codexLiveWindows, codexUsage, pickCodex } from "./capacity.js";
 import { reductions } from "./reductions.js";
 import { createServer } from "./server.js";
 
@@ -127,4 +130,125 @@ it("checks Claude subscription access, extends only the usage timeout and return
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+// A fake `codex app-server`: replies per request id, records methods and signals, and exits on stdin EOF unless hung.
+function appServer(reply: (id: number) => object | undefined, methods: string[] = [], options: { hung?: boolean; before?: string[] } = {}) {
+  const signals: string[] = [];
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), exitCode: null as number | null, signalCode: null as string | null, signals });
+  const exit = (code: number | null, signal: string | null) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    Object.assign(child, { exitCode: code, signalCode: signal });
+    child.emit("exit", code, signal);
+  };
+  Object.assign(child, { kill: (signal = "SIGTERM") => (signals.push(signal), signal === "SIGKILL" && exit(null, signal), true) });
+  child.stdin.on("finish", () => options.hung || exit(0, null));
+  for (const line of options.before ?? []) child.stdout.write(line + "\n");
+  child.stdin.setEncoding("utf8").on("data", (chunk: string) => {
+    for (const line of chunk.split("\n").filter(Boolean)) {
+      const message = JSON.parse(line);
+      methods.push(message.method + (message.params === null ? ":null" : ""));
+      const body = message.id === undefined ? undefined : reply(message.id);
+      if (body) child.stdout.write(JSON.stringify({ id: message.id, ...body }) + "\n");
+    }
+  });
+  return child as typeof child & ChildProcess;
+}
+// The live probe's reply: a weekly-only account.
+const weeklyOnly = { result: { rateLimits: { primary: { usedPercent: 87, windowDurationMins: 10080, resetsAt: 1797894291 }, secondary: null } } };
+
+it("reads Codex limits from the app server without a model request and closes it with stdin EOF", async () => {
+  const methods: string[] = [];
+  let child: ReturnType<typeof appServer> | undefined;
+  const start = vi.fn(() => (child = appServer((id) => (id === 1 ? { result: {} } : weeklyOnly), methods)));
+  const result = await codexUsage(start, 1000);
+  expect(start).toHaveBeenCalledWith("codex", ["app-server"], expect.objectContaining({ stdio: ["pipe", "pipe", "ignore"] }));
+  expect(methods).toEqual(["initialize", "initialized", "account/rateLimits/read:null"]);
+  // Weekly only: no short window is invented from the missing secondary slot.
+  expect(result).toEqual({ rows: [expect.objectContaining({ provider: "Codex", pool: "Account", window: "Weekly", remaining: 13, reset: 1797894291000 })] });
+  expect(child?.stdin.writableEnded).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(child?.exitCode).toBe(0);
+  expect(child?.signals).toEqual([]);
+});
+
+it("ignores null lines and early, repeated or unknown responses", async () => {
+  const methods: string[] = [];
+  let reads = 0;
+  const start = () => appServer((id) => {
+    if (id === 1) return { result: {} };
+    reads += 1;
+    return weeklyOnly;
+  }, methods, { before: ["null", "42", '"x"', "[]", JSON.stringify({ id: 2, result: { rateLimits: { primary: { usedPercent: 1, windowDurationMins: 300 } } } }), JSON.stringify({ method: "account/rateLimits/updated", params: {} })] });
+  const result = await codexUsage(start, 1000);
+  expect(result.rows.map((w) => w.remaining)).toEqual([13]);
+  expect(methods).toEqual(["initialize", "initialized", "account/rateLimits/read:null"]);
+  expect(reads).toBe(1);
+});
+
+it("escalates to SIGTERM then SIGKILL only when the app server ignores stdin EOF", async () => {
+  let child: ReturnType<typeof appServer> | undefined;
+  expect(await codexUsage(() => (child = appServer(() => undefined, [], { hung: true })), 10, 10)).toEqual({ rows: [], failure: "timeout" });
+  expect(child?.stdin.writableEnded).toBe(true);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(child?.signals).toEqual(["SIGTERM", "SIGKILL"]);
+  expect(child?.signalCode).toBe("SIGKILL");
+});
+
+it("classifies Codex app server failures without leaking their text", async () => {
+  const cases: [Parameters<typeof codexUsage>[0], string][] = [
+    [() => appServer((id) => id === 1 ? { result: {} } : { error: { message: "not logged in as person@example.com" } }), "auth"],
+    [() => appServer((id) => id === 1 ? { result: {} } : { error: { message: "boom" } }), "command"],
+    [() => appServer((id) => id === 1 ? { error: { message: "bad" } } : weeklyOnly), "command"],
+    [() => appServer((id) => id === 1 ? { result: {} } : { result: { rateLimits: { limitId: "other", primary: { usedPercent: 1, windowDurationMins: 300 } } } }), "format"],
+    [() => appServer((id) => id === 1 ? { result: {} } : { result: null }), "format"],
+    [() => appServer(() => undefined), "timeout"],
+    [() => { const c = appServer(() => undefined); process.nextTick(() => c.emit("error", Object.assign(Error("x"), { code: "ENOENT" }))); return c; }, "missing"],
+    [() => { const c = appServer(() => undefined); process.nextTick(() => c.emit("exit", 1)); return c; }, "command"],
+    [() => { const c = appServer(() => undefined); process.nextTick(() => c.stdout.emit("error", Error("EPIPE"))); return c; }, "command"],
+    [() => { const c = appServer(() => undefined); process.nextTick(() => c.stdout.write("x".repeat(300 * 1024))); return c; }, "format"],
+    [() => { throw Object.assign(Error("x"), { code: "ENOENT" }); }, "missing"],
+  ];
+  for (const [start, failure] of cases) expect(await codexUsage(start, 50, 5)).toEqual({ rows: [], failure });
+});
+
+it("caps Codex app server output by cumulative raw bytes, including parsed lines and multibyte text", async () => {
+  // Each complete line of 4-byte characters is parsed and dropped under the cap, but four of them exceed 256 KiB.
+  const line = JSON.stringify({ method: "note", params: "😀".repeat(20 * 1024) }) + "\n";
+  expect(Buffer.byteLength(line)).toBeLessThan(256 * 1024);
+  const flood = () => {
+    const c = appServer(() => undefined);
+    process.nextTick(() => { for (let i = 0; i < 4; i++) c.stdout.write(line); });
+    return c;
+  };
+  expect(await codexUsage(flood, 200, 5)).toEqual({ rows: [], failure: "format" });
+  // A multibyte character split across chunks still decodes.
+  const split = () => {
+    const c = appServer((id) => (id === 2 ? weeklyOnly : undefined));
+    c.stdin.once("data", () => {
+      const reply = Buffer.from(JSON.stringify({ id: 1, result: { note: "é" } }) + "\n");
+      const at = reply.indexOf(0xc3) + 1;
+      c.stdout.write(reply.subarray(0, at));
+      c.stdout.write(reply.subarray(at));
+    });
+    return c;
+  };
+  expect((await codexUsage(split, 1000)).rows.map((w) => w.remaining)).toEqual([13]);
+});
+
+it("prefers per-limit Codex readings and never mixes live and log observations", () => {
+  const live = codexLiveWindows({
+    rateLimits: { limitId: "other", primary: { usedPercent: 99, windowDurationMins: 300 } },
+    rateLimitsByLimitId: { codex: { primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: null }, secondary: { usedPercent: 20, windowDurationMins: 10080 } } },
+  }, 5);
+  expect(live.map((w) => [w.window, w.remaining, w.reset])).toEqual([["5 hours", 90, null], ["Weekly", 80, null]]);
+  const log = [{ ...live[1]!, remaining: 50, observed: 9 }];
+  // A current successful live reading beats a newer log line from another session (possibly another account).
+  expect(pickCodex(live, log, false, 5 + 60_000)).toEqual({ rows: live, source: "app-server" });
+  // Once the live reading is older than 30 minutes, or the latest check failed, the newer observation wins.
+  expect(pickCodex(live, log, false, 5 + 1_800_001)).toEqual({ rows: log, source: "log" });
+  expect(pickCodex(live, log, true, 10)).toEqual({ rows: log, source: "log" });
+  expect(pickCodex(live, [{ ...log[0]!, observed: 1 }], true, 10)).toEqual({ rows: live, source: "app-server" });
+  expect(pickCodex([], log, true)).toEqual({ rows: log, source: "log" });
+  expect(pickCodex([], [])).toEqual({ rows: [] });
 });

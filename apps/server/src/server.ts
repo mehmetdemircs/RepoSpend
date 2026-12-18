@@ -5,8 +5,9 @@ import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyRequest } from "fastify";
 import { demoCapacity, demoNow } from "./demo/capacity.js";
 import { defaultPricing as demoPricing, pricingInfo, pricingContextRules, toCsv } from "@repospend/core";
-import type { CostAnalysisResponse, DashboardResponse, ModelPricing, RepoSpendConfig, UsageFilters } from "@repospend/types";
+import type { CostAnalysisResponse, DashboardFilterOptions, DashboardResponse, ModelPricing, RepoSpendConfig, UsageFilters } from "@repospend/types";
 import { clearRepoSpendLocalData, clearRepoSpendParseCache, exportCsv, exportJson, parseAnalysisOptions, parseDashboardOptions, parseFilters, readConfigData, readCostAnalysis, readDashboardData, readPricingData, warmDashboardCache, writeConfigData, writePricingData } from "./data.js";
+import { dashboardFilterOptions, responseRepos } from "./dashboard-query.js";
 import { readDemoEfficiency, readDemoReductions, demoModeEnabled, readDemoCostAnalysis, readDemoDashboardData, readDemoRtkGain } from "./demo/index.js";
 import { readRtkGain } from "./rtk.js";
 import { withLocalData, clearScanCache, readEfficiency } from "./data.js";
@@ -61,7 +62,7 @@ export function createServer(options: ServerOptions = {}) {
     return demoModeEnabled() ? demoCapacity() : capacity(true);
   });
 
-  app.get("/api/dashboard", async (request): Promise<DashboardResponse | DashboardResponse["summary"]> => {
+  app.get("/api/dashboard", async (request): Promise<DashboardResponse | DashboardResponse["summary"] | DashboardFilterOptions> => {
     const query = request.query as Record<string, unknown>;
     const filters = parseFilters(query);
     const dashboardOptions = parseDashboardOptions(query);
@@ -70,9 +71,11 @@ export function createServer(options: ServerOptions = {}) {
 
     const summary = { ...data.summary, skippedZeroTokenSessions: data.skippedZeroTokenSessions };
     if (query.summaryOnly === "1") return summary;
+    if (query.optionsOnly === "1") return dashboardFilterOptions(data);
     const configData = demoMode ? { path: "Demo · read-only", config: {} } : readConfigData();
     return {
       ...data,
+      repos: responseRepos(data.repos),
       appVersion: readPackageVersion(),
       summary,
       pricing: {

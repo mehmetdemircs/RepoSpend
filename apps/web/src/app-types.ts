@@ -66,7 +66,7 @@ export type SortDirection = "asc" | "desc";
 export type RepoSortKey = "repo" | "cost" | "tokens" | "input" | "cached" | "output" | "reasoning" | "sessions" | "cache" | "files" | "failed" | "roi" | "warnings";
 export type ModelSortKey = "model" | "cost" | "tokens" | "input" | "cached" | "output" | "reasoning" | "sessions" | "cache" | "repo" | "activity";
 export type SessionSortKey = "repo" | "app" | "session" | "model" | "started" | "cost" | "tokens" | "input" | "cached" | "output" | "reasoning" | "messages" | "prompts" | "commands" | "duration" | "files" | "failed" | "warnings";
-export type SessionColumnKey = "input" | "cached" | "output" | "reasoning" | "messages" | "prompts" | "commands" | "commandIssues" | "edits" | "parse" | "tokenMethod" | "confidence" | "checkpoints";
+export type SessionColumnKey = "outcome" | "duration" | "input" | "cached" | "output" | "reasoning" | "messages" | "prompts" | "commands" | "commandIssues" | "edits" | "parse" | "tokenMethod" | "confidence" | "checkpoints";
 export type ViewKey = "agents" | "dashboard" | "sessions" | "sessionDetail" | "repos" | "repoDetail" | "models" | "costLab" | "commands" | "insights" | "capacity" | "efficiency" | "rtk" | "settings";
 export type SessionDetailTab = "overview" | "timeline" | "files" | "tokens" | "metadata";
 export type TimelineRoleFilter = "all" | "user" | "assistant";
@@ -168,8 +168,11 @@ export const colors = ["#2dd4bf", "#38bdf8", "#f59e0b", "#22c55e", "#8b5cf6", "#
 export const chartLimitOptions = [5, 10, 15, 25];
 export const pageSizeOptions = [10, 25, 50, 100, 250];
 export const defaultDisplaySettings: DisplaySettings = { chartGroupLimit: 10, tablePageSize: 25, splitSourceApps: true };
-export const defaultSessionColumns: SessionColumnKey[] = ["input", "cached", "output", "reasoning", "messages", "prompts", "commands", "commandIssues", "edits"];
+// Seven always-on columns (session, cost, tokens, repo, agent, model, started) answer "what was this and what did it cost".
+export const defaultSessionColumns: SessionColumnKey[] = [];
 export const sessionColumnOptions: Array<{ key: SessionColumnKey; label: string; group: "Usage" | "Activity" | "Technical" }> = [
+  { key: "outcome", label: "Outcome", group: "Activity" },
+  { key: "duration", label: "Duration", group: "Activity" },
   { key: "input", label: "Total input tokens", group: "Usage" },
   { key: "cached", label: "Cached input", group: "Usage" },
   { key: "output", label: "Output tokens", group: "Usage" },

@@ -50,6 +50,38 @@ describe("buildUsageHealth", () => {
     expect(health.signals.length).toBeGreaterThan(0);
     expect(health.affectedSessionCount).toBeGreaterThan(0);
   });
+
+  it("counts only verified repos and names unresolved folders separately", () => {
+    const sessions = [
+      usage({ id: "a", repoRoot: "/tmp/repo-a" }),
+      usage({ id: "b", repoRoot: "/tmp/loose", repoName: "loose", warnings: ["repo_unverified_no_git_root"] }),
+    ];
+    const health = buildUsageHealth({ sessions, summary: summarize(sessions), repos: buildRepoRollups(sessions), sourceApps: [], scan: { repoCount: 2, sessionCount: 2, sourceAppCount: 1, zeroTokenSessionCount: 0 } });
+    const grouping = health.signals.find((signal) => signal.id === "repo-grouping");
+    expect(grouping?.detail).toContain("verified 1 Git repo");
+    expect(grouping?.detail).toContain("1 folder could not be matched");
+  });
+
+  it("counts only above-average token sessions without edits as affected", () => {
+    const sessions = [
+      usage({ id: "small-1", totalTokens: 100, fileEditCount: 0 }),
+      usage({ id: "small-2", totalTokens: 100, fileEditCount: 0 }),
+      usage({ id: "big", totalTokens: 10_000, fileEditCount: 0 }),
+    ];
+    const health = buildUsageHealth({ sessions, summary: summarize(sessions), repos: buildRepoRollups(sessions), sourceApps: [], scan: { repoCount: 1, sessionCount: 3, sourceAppCount: 1, zeroTokenSessionCount: 0 } });
+    expect(health.signals.find((signal) => signal.id === "no-code-sessions")?.affectedSessionIds).toEqual(["big"]);
+  });
+
+  it("skips the no-edit warning when every no-edit session is small", () => {
+    const sessions = [
+      usage({ id: "r1", totalTokens: 100, fileEditCount: 0 }),
+      usage({ id: "r2", totalTokens: 100, fileEditCount: 0 }),
+      usage({ id: "r3", totalTokens: 100, fileEditCount: 0 }),
+      usage({ id: "edit", totalTokens: 10_000, fileEditCount: 4 }),
+    ];
+    const health = buildUsageHealth({ sessions, summary: summarize(sessions), repos: buildRepoRollups(sessions), sourceApps: [], scan: { repoCount: 1, sessionCount: 4, sourceAppCount: 1, zeroTokenSessionCount: 0 } });
+    expect(health.signals.some((signal) => signal.id === "no-code-sessions")).toBe(false);
+  });
 });
 
 function usage(overrides: Partial<NormalizedUsage> = {}): NormalizedUsage {

@@ -29,9 +29,11 @@
 }
 .scope-row .date-range-picker {
   display: flex;
+  flex-direction: row;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
+  min-width: 0;
 }
 .scope-row .date-range-picker > span {
   display: none;
@@ -50,6 +52,9 @@
   margin-top: 14px;
   border-bottom: 1px solid #263348;
   gap: 8px;
+}
+.diagnostic-nav .nav-badge {
+  margin-left: 6px;
 }
 .diagnostic-nav button {
   font-weight: 600;
@@ -111,10 +116,17 @@
   flex-wrap: wrap;
   gap: 20px;
 }
-.chart-options .field {
+.chart-options :is(.field, .limit-select) {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+/* Both chart controls share one label style. */
+.chart-options .limit-select span {
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  text-transform: none;
 }
 .overview-chart-stack {
   grid-template-columns: minmax(0, 1fr);
@@ -157,8 +169,36 @@
   text-align: left;
   align-items: center;
 }
-.capacity-strip:hover {
-  border-color: #2dd4bf;
+.capacity-strip > span:first-child {
+  display: grid;
+  justify-items: start;
+}
+.capacity-strip .text-button {
+  font-size: 13px;
+  text-align: left;
+}
+@media (min-width: 961px) {
+  .capacity-strip > span + span {
+    border-left: 1px solid #253248;
+    padding-left: 16px;
+  }
+}
+.capacity-strip .is-muted {
+  color: #a9bbd0;
+  font-weight: 500;
+}
+.capacity-refresh:disabled {
+  border-color: #334155;
+  background: transparent;
+  color: #94a3b8;
+  font-weight: 500;
+  cursor: not-allowed;
+}
+.notice-warning {
+  padding: 12px 16px;
+  font-size: 14px;
+  color: #fcd9a0;
+  border-color: rgba(245, 182, 96, 0.4);
 }
 .capacity-strip > span:not(:first-child) {
   display: flex;
@@ -215,6 +255,11 @@ progress.low::-webkit-progress-value,
   font-size: clamp(18px, 2vw, 25px);
   font-weight: 600;
   margin-top: 4px;
+}
+.capacity-banner-detail {
+  margin-top: 2px;
+  color: #a7b9cf;
+  font-size: 14px;
 }
 .quota-list,
 .signal-grid,
@@ -420,11 +465,11 @@ progress.low::-webkit-progress-value,
   .chart-options .display-control-row {
     gap: 6px;
   }
-  .chart-options .field {
+  .chart-options :is(.field, .limit-select) {
     width: 100%;
     justify-content: space-between;
   }
-  .chart-options .field select {
+  .chart-options :is(.field, .limit-select) select {
     max-width: 48%;
   }
 }
@@ -507,3 +552,82 @@ progress.low::-webkit-progress-value,
 .demo-note .button { color: #78f3dd; border-color: #226763; }
 .demo-install { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; flex-basis: 100%; padding: .75rem; background: #0c1929; border-radius: .5rem; }
 .demo-install code { color: white; user-select: all; }
+
+/* Efficiency: status, collapsible sections and quiet empty states. */
+.report-head .scope-note {
+  margin: 2px 0 0;
+}
+.report-status {
+  font-size: 13px;
+  color: #a9bbd0;
+}
+.report-status.is-error {
+  color: #fbbf24;
+}
+.report-section > summary small {
+  margin-left: 8px;
+  font-weight: 500;
+  color: #a9bbd0;
+}
+.report-note,
+.report-empty {
+  margin-top: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #a9bbd0;
+}
+.report-empty-state {
+  padding: 16px;
+}
+.report-empty-state h2 {
+  font-weight: 600;
+}
+.report-empty-state p {
+  margin-top: 4px;
+  font-size: 14px;
+  color: #c0cee2;
+}
+.method-list {
+  display: grid;
+  gap: 8px;
+  padding-left: 18px;
+  list-style: disc;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #a9bbd0;
+}
+
+/* First Efficiency read: placeholder cards in the final layout, without motion. */
+.efficiency-loading-card {
+  border: 1px dashed rgba(148, 163, 184, 0.22);
+  border-radius: 10px;
+  color: #94a3b8;
+  font-size: 13px;
+}
+.efficiency-loading-card > strong {
+  color: #475569;
+}
+
+.rtk-missing {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  padding: 18px;
+}
+.rtk-missing h2 {
+  font-size: 16px;
+  font-weight: 650;
+}
+.rtk-command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.rtk-command code {
+  border: 1px solid #233447;
+  border-radius: 8px;
+  background: #091322;
+  padding: 8px 12px;
+  font-size: 14px;
+}

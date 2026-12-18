@@ -1,4 +1,4 @@
-import { isUsableModelPricing, normalizePricingModelId, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type SourceClient } from "@repospend/types";
+import { isOpenCodeFreeRequest, isUsableModelPricing, normalizePricingModelId, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type SourceClient } from "@repospend/types";
 
 export type { ModelPricing } from "@repospend/types";
 
@@ -54,6 +54,7 @@ export const pricingInfo = {
     { label: "Claude Haiku 5.5 and Sonnet cache update", url: "https://www.anthropic.com/claude-haiku-5-5" },
     { label: "Gemini API pricing", url: "https://aistudio.google.com/docs/pricing" },
     { label: "Gemini 4 caching pricing changes", url: "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes" },
+    { label: "Gemini Helium model reference", url: "https://aistudio.google.com/docs/models/gemini-helium" },
     { label: "GitHub Copilot model pricing reference", url: "https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing" },
   ],
   unit: "USD per 1M tokens",
@@ -83,6 +84,8 @@ export const defaultPricing: PricingTable = {
   "gemini-4-carbon": { inputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "Standard rates from December 1, 2026 (introductory $2 / $0.10 / $10 through November 30). Direct Gemini API cache writes become paid at 1.25x input from January 12, 2027; historical pricing applies that change by request date." },
   "gemini-4-neon": { inputPerMillion: 3, cachedInputPerMillion: 0.15, outputPerMillion: 15, reasoningOutputPerMillion: 15 },
   "gemini-4-hydrogen": { inputPerMillion: 1.5, cachedInputPerMillion: 0.075, outputPerMillion: 7.5, reasoningOutputPerMillion: 7.5 },
+  // No cache-write rate or January 12, 2027 change: the caching guide lists no explicit caching for Helium and that change names Gemini 4 only.
+  "gemini-helium": { inputPerMillion: 1.5, cachedInputPerMillion: 0.075, outputPerMillion: 7.5, reasoningOutputPerMillion: 7.5, note: "Gemini Helium Standard rates; output includes thinking. Implicit caching from 4,096 tokens; no explicit caching or paid cache writes are listed, so none are assumed. Antigravity records it as gemini-4-helium." },
   "mai-code-2": { inputPerMillion: 0.5, cachedInputPerMillion: 0.025, outputPerMillion: 2.5, reasoningOutputPerMillion: 2.5, note: "Introductory GitHub Copilot rate before May 17, 2027." },
   "mai-code-2-flash": { inputPerMillion: 0.05, cachedInputPerMillion: 0.005, outputPerMillion: 0.25, reasoningOutputPerMillion: 0.25, note: "Introductory GitHub Copilot rate before May 17, 2027." },
   "gpt-6-astra": { inputPerMillion: 10, cachedInputPerMillion: 1, cacheCreationInputPerMillion: 12.5, cacheCreationInput30mPerMillion: 12.5, cacheCreationInput12hPerMillion: 25, outputPerMillion: 50, reasoningOutputPerMillion: 50 },
@@ -260,7 +263,7 @@ export function calculateCostUsd(usage: CostUsage, pricing: PricingTable, reques
   return cost === undefined ? undefined : Number((cost + Number.EPSILON).toFixed(6));
 }
 
-type PricingRequestInput = CostUsage & { requestInputTokens?: number | undefined; timestamp?: string | undefined; sourceClient?: SourceClient | undefined };
+type PricingRequestInput = CostUsage & { requestInputTokens?: number | undefined; timestamp?: string | undefined; sourceClient?: SourceClient | undefined; provider?: string | undefined };
 
 export interface RequestCostOptions {
   /** Reprice each request with the rates in effect on its own date. Requests without a timestamp use current rates. */
@@ -303,6 +306,18 @@ export function calculateRequestCosts(requests: PricingRequestInput[], pricing: 
   const requestCoverage: PricingCoverageStatus[] = [];
   let total = 0;
   const requestCosts = requests.map((request) => {
+    // Provider-listed free models cost $0, unless the user priced this exact ID. Cache writes have no listed rate.
+    if (isOpenCodeFreeRequest(request) && !isUsableModelPricing(pricing[request.model!] ?? pricing[normalizePricingModelId(request.model!)])) {
+      const writes = (request.cacheCreationInputTokens ?? 0) + (request.cacheCreationInputTokens5m ?? 0) + (request.cacheCreationInputTokens1h ?? 0) + (request.cacheCreationInputTokens30m ?? 0) + (request.cacheCreationInputTokens12h ?? 0);
+      if (writes > 0) {
+        warnings.add(`unknown_pricing_model:${normalizePricingModelId(request.model!)}`);
+        requestCoverage.push("unknown");
+        return undefined;
+      }
+      assumptions.add(`free_model:opencode:${request.model}`);
+      requestCoverage.push("free");
+      return 0;
+    }
     const copilot = request.sourceClient === "copilot";
     const day = options.historical ? request.timestamp?.slice(0, 10) : undefined;
     if (options.historical && !day) assumptions.add("historical_pricing_untimed");

@@ -10,7 +10,8 @@ if (isBuiltin("node:sqlite")) {
 } else {
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (!(major === 22 && minor === 12) && !(major === 23 && minor < 4)) {
-    throw new Error("RepoSpend needs Node.js 22.12 or newer with built-in SQLite.");
+    console.error(`RepoSpend needs Node.js 22.12 or newer with built-in SQLite. Detected ${process.version}. Install Node.js 24 LTS from https://nodejs.org/ and run npx repospend doctor.`);
+    process.exit(1);
   }
   const main = fileURLToPath(new URL("./main.js", import.meta.url));
   const child = spawn(process.execPath, ["--experimental-sqlite", main, ...process.argv.slice(2)], { stdio: "inherit" });

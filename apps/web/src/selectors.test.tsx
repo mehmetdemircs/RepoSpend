@@ -1,13 +1,61 @@
 import { describe, expect, it } from "vitest";
 import type { Session } from "./app-types";
+import { savedSessionColumns, sessionFullTitle, sessionModelSummary, sessionShortId, sessionTitleSource, sortSessionRows } from "./selectors";
+import { currencyCompact } from "./format";
+import { sessionSearchItem } from "./view-tools";
+import { changedPricingModels, fillDayGaps, nextPricingDraft, freeModelsFromWarnings, pricingFree, pricingMissing } from "./selectors";
 import { compactModelLabel, modelUsageRows, objectsToCsv, pricingEditModel, pricingGapReason, pricingRows, pricingRowNote, readableWarning, repoDailyBreakdown, repoModelBreakdown, sessionDisplayTitle, sessionMatchesSearch, unpricedModelsFromWarnings, usedPricingModels } from "./selectors";
 
 describe("web selectors", () => {
   it("plots repo days from the server's request-time split, not the session start", () => {
     const session = usage({ startedAt: "2026-12-08T10:00:00.000Z", totalTokens: 311_000, estimatedCostUsd: 2.88 });
     const day = (id: string, totalTokens: number, estimatedCostUsd: number) => ({ id, label: id, totalTokens, estimatedCostUsd, knownCostSessions: 1, unknownCostSessions: 0, inputTokens: totalTokens, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, sessionCount: 1, messageCount: 0, warnings: [] });
-    expect(repoDailyBreakdown([session], [day("2026-12-11", 211_000, 2.08), day("2026-12-08", 100_000, 0.8)]).map((row) => [row.id, row.estimatedCostUsd])).toEqual([["2026-12-08", 0.8], ["2026-12-11", 2.08]]);
+    // Days without activity are filled as true zeros so the chart spaces dates honestly.
+    expect(repoDailyBreakdown([session], [day("2026-12-11", 211_000, 2.08), day("2026-12-08", 100_000, 0.8)]).map((row) => [row.id, row.estimatedCostUsd])).toEqual([["2026-12-08", 0.8], ["2026-12-09", 0], ["2026-12-10", 0], ["2026-12-11", 2.08]]);
     expect(repoDailyBreakdown([session]).map((row) => row.id)).toEqual(["2026-12-08"]);
+  });
+
+  it("keeps unpriced days unknown and marks partially priced days", () => {
+    const base = { label: "", inputTokens: 1, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 1, messageCount: 0, warnings: [] };
+    const rows = repoDailyBreakdown([], [
+      { ...base, id: "2026-12-01", estimatedCostUsd: undefined, knownCostSessions: 0, unknownCostSessions: 2, sessionCount: 2 },
+      { ...base, id: "2026-12-02", estimatedCostUsd: 1.5, knownCostSessions: 1, unknownCostSessions: 1, sessionCount: 2 },
+      { ...base, id: "2026-12-04", estimatedCostUsd: 0, knownCostSessions: 1, unknownCostSessions: 0, sessionCount: 1 },
+    ]);
+    expect(rows.map((row) => [row.id, row.estimatedCostUsd, row.unknownCostSessions])).toEqual([
+      ["2026-12-01", null, 2], ["2026-12-02", 1.5, 1], ["2026-12-03", 0, 0], ["2026-12-04", 0, 0],
+    ]);
+    // Session fallback: a day whose only session is unpriced stays null, never $0.
+    const fallback = repoDailyBreakdown([
+      usage({ startedAt: "2026-12-05T10:00:00.000Z", estimatedCostUsd: undefined }),
+      usage({ startedAt: "2026-12-06T10:00:00.000Z", estimatedCostUsd: 0.4 }),
+      usage({ startedAt: "2026-12-06T12:00:00.000Z", estimatedCostUsd: undefined }),
+    ]);
+    expect(fallback.map((row) => [row.id, row.estimatedCostUsd, row.unknownCostSessions])).toEqual([["2026-12-05", null, 1], ["2026-12-06", 0.4, 1]]);
+    expect(fillDayGaps([{ id: "2026-02-27" }, { id: "2026-03-02" }, { id: "Unknown" }], (id) => ({ id })).map((row) => row.id)).toEqual(["2026-02-27", "2026-02-28", "2026-03-01", "2026-03-02", "Unknown"]);
+    // Over 800 days the whole axis keeps active-day spacing, never a half-filled hybrid.
+    const long = [{ id: "2024-01-01" }, { id: "2026-10-01" }, { id: "2026-12-18" }];
+    expect(fillDayGaps(long, (id) => ({ id }))).toEqual(long);
+  });
+
+  it("lists only models whose draft rates differ from the saved table", () => {
+    const saved = { a: { inputPerMillion: 1, outputPerMillion: 2 }, b: { inputPerMillion: 3, outputPerMillion: 4 } };
+    expect(changedPricingModels(saved, saved)).toEqual([]);
+    expect(changedPricingModels({ ...saved, a: { outputPerMillion: 2, inputPerMillion: 1, cachedInputPerMillion: undefined } as typeof saved.a }, saved)).toEqual([]);
+    expect(changedPricingModels({ a: { inputPerMillion: 5, outputPerMillion: 2 }, c: { inputPerMillion: 0, outputPerMillion: 0 } }, saved)).toEqual(["a", "b", "c"]);
+  });
+
+  it("drops a pricing draft reverted to the saved table unless a save is in flight", () => {
+    const saved = { a: { inputPerMillion: 1, outputPerMillion: 2 } };
+    const edited = { a: { inputPerMillion: 9, outputPerMillion: 2 } };
+    expect(nextPricingDraft({ ...saved }, saved, false)).toBeNull();
+    expect(nextPricingDraft({ ...saved }, saved, true)).toEqual(saved);
+    expect(nextPricingDraft(edited, saved, false)).toBe(edited);
+  });
+
+  it("formats small money axis ticks without merging neighbours", () => {
+    expect([0, 0.15, 0.3, 0.45, 0.6].map(currencyCompact)).toEqual(["$0", "$0.15", "$0.3", "$0.45", "$0.6"]);
+    expect([2.5, 12.5, 1500].map(currencyCompact)).toEqual(["$2.5", "$12.5", "$1.5K"]);
   });
 
   it("edits inherited Haiku snapshots through their base card and keeps explicit overrides", () => {
@@ -101,6 +149,13 @@ describe("web selectors", () => {
     expect(sessionMatchesSearch(session, "cannot be priced")).toBe(true);
   });
 
+  it("finds the sessions behind Data quality parse and unverified-repo actions", () => {
+    expect(sessionMatchesSearch(usage({ parseStatus: "failed" }), "parsed partially")).toBe(true);
+    expect(sessionMatchesSearch(usage({ warnings: ["repo_unverified_no_git_root"] }), "repo unverified")).toBe(true);
+    expect(sessionMatchesSearch(usage({}), "parsed partially")).toBe(false);
+    expect(sessionMatchesSearch(usage({}), "repo unverified")).toBe(false);
+  });
+
   it("keeps chart model labels canonical", () => {
     expect(compactModelLabel("claude-opus-4-7")).toBe("claude-opus-4-7");
     expect(compactModelLabel("very-long-custom-model-name-that-needs-truncation")).toBe("very-long-custom-model-na...");
@@ -117,6 +172,84 @@ describe("web selectors", () => {
     });
 
     expect(sessionDisplayTitle(session)).toBe("Use $ui-ux-pro-max on this screen");
+  });
+
+  it("keeps extreme real-world titles to a clean preview and the original on detail", () => {
+    const essay = "<environment_context>\n  <cwd>/Users/me/app</cwd>\n</environment_context>\n# Fix the **checkout** flow\n\n- check `cart.ts`\n" + "lorem ipsum ".repeat(420) + "unbroken_" + "x".repeat(400);
+    const session = usage({ title: essay });
+    expect(essay.length).toBeGreaterThan(5000);
+    expect(sessionDisplayTitle(session).length).toBeLessThanOrEqual(160);
+    expect(sessionDisplayTitle(session).startsWith("Fix the checkout flow check cart.ts lorem")).toBe(true);
+    expect(sessionFullTitle(session)).not.toMatch(/environment_context|\*\*|`/);
+    expect(sessionTitleSource(session)).toBe(essay.trim());
+    expect(sessionDisplayTitle(usage({ title: "Fix Array<T> typing" }))).toBe("Fix Array<T> typing");
+  });
+
+  it("gives untitled sessions distinct labels instead of a shared source prefix", () => {
+    const ids = ["gemini-cli:e2e-gemini-json", "gemini-cli:e2e-gemini-historical", "copilot:3f1c2b7a-0000-4000-8000-1234567890ab", "copilot:3f1c2b7a-0000-4000-8000-ba0987654321"];
+    const titles = ids.map((id) => sessionDisplayTitle(usage({ id, title: undefined, promptTimeline: [] })));
+    expect(new Set(titles).size).toBe(ids.length);
+    expect(titles[0]).toBe("Untitled session · e2e-gemini-json");
+    expect(titles[1]).toBe("Untitled session · e2e-gemini-historical");
+    expect(sessionShortId("codex:019b2c3d-aaaa-7bbb-8ccc-0123456789ef")).toBe("456789ef");
+  });
+
+  it("keeps split Claude rows apart by day and model instead of a cut-off model tail", () => {
+    const base = "claude:6f1d2c3b-4a5e-4f60-9a1b-2c3d4e5f6a7b";
+    const day1 = sessionShortId(`${base}#2026-12-14#claude-sonnet-5-5`);
+    const day2 = sessionShortId(`${base}#2026-12-15#claude-sonnet-5-5`);
+    expect(day1).toBe("4e5f6a7b · Dec 14 · claude-sonnet-5-5");
+    expect(day2).toBe("4e5f6a7b · Dec 15 · claude-sonnet-5-5");
+    expect(sessionShortId("claude:e2e-claude-long-title#2026-12-15")).toBe("e2e-claude-long-title · Dec 15");
+  });
+
+  it("keeps code in titles and still finds sessions by their raw text", () => {
+    for (const title of ["Fix Promise<void> return type", "Use Vec<u8> for the buffer", "wrap the <button> in a form"]) {
+      expect(sessionFullTitle(usage({ title }))).toBe(title);
+    }
+    expect(sessionFullTitle(usage({ title: "<command-name>/review</command-name> the **auth** flow" }))).toBe("/review the auth flow");
+    expect(sessionFullTitle(usage({ title: 'Open <a href="https://x.invalid">docs</a> page' }))).toBe("Open docs page");
+    const markdown = usage({ title: "Make the **bold** header sticky" });
+    expect(sessionMatchesSearch(markdown, "**bold**")).toBe(true);
+    expect(sessionMatchesSearch(usage({ title: "Fix Promise<void> return type" }), "promise<void>")).toBe(true);
+  });
+
+  it("finds mixed-model sessions by the main model the row shows", () => {
+    const part = (model: string, totalTokens: number) => ({ model, totalTokens, requestCount: 1, inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0, reasoningTokens: 0 });
+    const mixed = usage({ model: "gpt-6.2-sol", modelUsage: [part("gpt-6.2-sol", 100), part("gpt-6.3-astra", 200)] } as Partial<Session>);
+    expect(sessionModelSummary(mixed).model).toBe("gpt-6.3-astra");
+    expect(sessionMatchesSearch(mixed, "gpt-6.3-astra")).toBe(true);
+    expect(sessionMatchesSearch(mixed, "gpt-6.2-sol")).toBe(true);
+    expect(sessionMatchesSearch(usage({ model: "gpt-6.2-sol" }), "gpt-6.3-astra")).toBe(false);
+  });
+
+  it("sorts sessions by the model and title each row shows", () => {
+    const part = (model: string, totalTokens: number) => ({ model, totalTokens, requestCount: 1, inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0, reasoningTokens: 0 });
+    const mixed = usage({ id: "mixed", model: "gpt-6.2-sol", modelUsage: [part("gpt-6.2-sol", 100), part("gpt-6.3-astra", 200)] } as Partial<Session>);
+    const plain = usage({ id: "plain", model: "gpt-6.3-alpha" });
+    expect(sortSessionRows([mixed, plain], { key: "model", direction: "asc" }).map((s) => s.id)).toEqual(["plain", "mixed"]);
+    const cleaned = usage({ id: "cleaned", title: "**Zeta** task" });
+    const other = usage({ id: "other", title: "Alpha task" });
+    expect(sortSessionRows([cleaned, other], { key: "session", direction: "desc" }).map((s) => s.id)).toEqual(["cleaned", "other"]);
+  });
+
+  it("carries customised session columns over from the old storage key", () => {
+    const oldDefault = JSON.stringify(["input", "cached", "output", "reasoning", "messages", "prompts", "commands", "commandIssues", "edits"]);
+    expect(savedSessionColumns(null, oldDefault)).toEqual([]);
+    expect(savedSessionColumns(null, JSON.stringify(["edits", "input", "not-a-column"]))).toEqual(["input", "edits"]);
+    expect(savedSessionColumns(JSON.stringify(["duration"]), JSON.stringify(["edits"]))).toEqual(["duration"]);
+    expect(savedSessionColumns(JSON.stringify([]), JSON.stringify(["edits"]))).toEqual([]);
+    expect(savedSessionColumns("{broken", null)).toEqual([]);
+  });
+
+  it("leads mixed-model sessions with the model that used the most tokens", () => {
+    const part = (model: string, totalTokens: number) => ({ model, totalTokens, requestCount: 1, inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0, reasoningTokens: 0 });
+    const session = usage({ model: "gpt-6.2-sol", modelUsage: [part("gpt-6.2-sol", 100), part("gpt-6.3-astra", 200)] } as Partial<Session>);
+    const summary = sessionModelSummary(session);
+    expect(summary.model).toBe("gpt-6.3-astra");
+    expect(summary.others).toBe(1);
+    expect(summary.mixed).toContain("gpt-6.3-astra 66.7%");
+    expect(sessionModelSummary(usage({ model: "gpt-6.2-sol" })).others).toBe(0);
   });
 
   it("labels a custom GPT base as a flat card only while its long-context card is untouched", () => {
@@ -335,6 +468,14 @@ describe("web selectors", () => {
   });
 });
 
+it("global search matches the full session title beyond the 160-character label", () => {
+  const title = "Refactor the capacity probe " + "and keep its tests honest ".repeat(8) + "zebra-suffix";
+  const item = sessionSearchItem(usage({ title }));
+  expect(item.label).not.toContain("zebra-suffix");
+  expect(item.search.toLowerCase()).toContain("zebra-suffix");
+  expect(item.search).toContain(item.label);
+});
+
 function usage(overrides: Partial<Session> = {}): Session {
   return {
     id: "id",
@@ -385,3 +526,25 @@ function usage(overrides: Partial<Session> = {}): Session {
     ...overrides,
   };
 }
+
+it("shows exact OpenCode free models as free only with free-request evidence and no unpriced request", () => {
+  const [pickle, near] = pricingRows({}, [{ id: "big-pickle" }, { id: "big-pickle-2" }] as never);
+  const free = freeModelsFromWarnings(["free_model:opencode:big-pickle", "free_model:opencode:big-pickle", "inherited_pricing:a:b", "unknown_pricing_model:x"]);
+  expect(free).toEqual(["big-pickle"]);
+  expect(pricingFree(pickle!, [], free)).toBe(true);
+  expect(pricingFree(pickle!, ["big-pickle"], free)).toBe(false);
+  // No OpenCode free request in scope (an added row, or a Cursor session without a token split): not free.
+  expect(pricingFree(pickle!, [], [])).toBe(false);
+  expect(pricingFree(near!, [], ["big-pickle-2"])).toBe(false);
+  expect(pricingMissing(near!)).toBe(true);
+  expect(pricingFree(pricingRows({ "big-pickle": { inputPerMillion: 1, outputPerMillion: 2 } }, [{ id: "big-pickle" }] as never)[0]!, [], free)).toBe(false);
+  expect(readableWarning("free_model:opencode:big-pickle")).toBe("big-pickle is a free OpenCode model, so its OpenCode requests cost $0.");
+});
+
+it("edits Gemini Helium aliases and effort variants on the canonical card", () => {
+  const draft = { "gemini-helium": { inputPerMillion: 1.5, cachedInputPerMillion: 0.075, outputPerMillion: 7.5 } };
+  for (const model of ["gemini-4-helium", "gemini-4-helium-high", "gemini-helium-xhigh"]) expect(pricingEditModel(model, draft), model).toBe("gemini-helium");
+  const [row] = pricingRows(draft, [{ id: "gemini-4-helium-medium" }] as never);
+  expect(row).toMatchObject({ sourceModel: "gemini-helium", pricing: { inputPerMillion: 1.5 } });
+  expect(pricingMissing(row!)).toBe(false);
+});

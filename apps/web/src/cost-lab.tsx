@@ -4,7 +4,11 @@ import React from "react";
 import { FlaskConical, GitCommitHorizontal, History, RefreshCw, Sparkles, TriangleAlert } from "lucide-react";
 import type { CacheInsightRow, CostAnalysisResponse, PricingCoverageStatus, WeeklyDriverRow } from "@repospend/types";
 import { compactNumber, count, formatDateTime, money, percent, tokens } from "./format";
-import { sourceLabel } from "./ui-utils";
+import { ValueIndex } from "./value-index";
+import { cacheShare, weekReport, weeklyAdvice, weeklyAdviceIsWarning } from "./week-report";
+import type { AgentActivity } from "@repospend/types";
+import { downloadText, sourceLabel } from "./ui-utils";
+import { sessionShortId, truncateText } from "./selectors";
 import type { Session } from "./app-types";
 
 type PricingMode = CostAnalysisResponse["pricingMode"];
@@ -17,22 +21,25 @@ const coverageLabels: Record<PricingCoverageStatus, { label: string; tone: strin
   override: { label: "Custom override", tone: "neutral", detail: "Priced with a rate you changed or added in Settings." },
   partial: { label: "Partial", tone: "warning", detail: "Priced with an assumption, such as short-context rates when the request size is missing." },
   unknown: { label: "Unknown", tone: "critical", detail: "No usable rate card, so these requests stay unpriced." },
+  free: { label: "Free", tone: "good", detail: "OpenCode lists this exact model as free on its own provider, so these requests cost $0. Other providers keep their own rates." },
 };
 
 /**
  * Local recalculation over the requests RepoSpend already scanned. Nothing here changes the dashboard's
  * stored estimates or pricing settings; switching modes only reprices in memory on the local server.
  */
-export function CostLabPage({ query, refreshKey, onOpenSession }: { query: string; refreshKey: number; onOpenSession: (sessionId: string) => void }) {
+export function CostLabPage({ query, refreshKey, onOpenSession, activity, initialSection }: { activity: AgentActivity[]; initialSection: string; query: string; refreshKey: number; onOpenSession: (sessionId: string) => void }) {
   const [pricingMode, setPricingMode] = React.useState<PricingMode>("current");
   const [targets, setTargets] = React.useState<string[]>(publicDemo ? ["gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon"] : []);
-  const [section, setSection] = React.useState("Simulator");
+  const [section, setSection] = React.useState(initialSection);
   const whatIfTarget = targets[0];
   const comparisonKey = JSON.stringify(targets.slice(1));
   const [whatIfFrom, setWhatIfFrom] = React.useState("");
   const [analysis, setAnalysis] = React.useState<CostAnalysisResponse | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
+  // Preselect one target once so the simulator opens with a result; a user who clears it keeps it empty.
+  const autoPicked = React.useRef(targets.length > 0);
 
   React.useEffect(() => {
     const params = new URLSearchParams(query);
@@ -52,6 +59,12 @@ export function CostLabPage({ query, refreshKey, onOpenSession }: { query: strin
         // A filter change can remove the replayed model or target; drop the stale choice instead of showing zero comparisons.
         if (whatIfFrom && !next.coverage.rows.some((row) => row.model === whatIfFrom)) setWhatIfFrom("");
         if (!controller.signal.aborted) setTargets(old => old.filter(t=>next.whatIfModels.includes(t)));
+        if (!autoPicked.current && next.totals.pricedRequests > 0) {
+          autoPicked.current = true;
+          const used = new Set(next.coverage.rows.map((row) => row.model));
+          const pick = next.whatIfModels.find((model) => !used.has(model)) ?? next.whatIfModels[0];
+          if (pick) setTargets(old => old.length ? old : [pick]);
+        }
       })
       .catch((fetchError: unknown) => {
         if (!controller.signal.aborted) setError(fetchError instanceof Error ? fetchError.message : String(fetchError));
@@ -82,8 +95,9 @@ export function CostLabPage({ query, refreshKey, onOpenSession }: { query: strin
       <div className="panel cost-lab-header">
         <div className="panel-heading">
           <div>
-            <h2>Cost lab</h2>
+            <h2>Pricing scope</h2>
             <p className="text-sm text-slate-400">Reprices your recorded requests locally to explain API-equivalent cost. Estimates only, not your bill.</p>
+            <p className="text-xs text-slate-500">The rate toggle applies to Cost lab only; the rest of the dashboard always uses current rates. Historical rates compares both.</p>
           </div>
           <div className="panel-actions">
             {loading ? <span className="cost-lab-status"><RefreshCw className="h-3.5 w-3.5" aria-hidden />Updating</span> : null}
@@ -94,8 +108,8 @@ export function CostLabPage({ query, refreshKey, onOpenSession }: { query: strin
           </div>
         </div>
         <div className="page-summary-panel p-4">
-          <Stat label={`Known cost at ${modeLabel}`} value={money(analysis.totals.knownCostUsd)} detail={`${count(analysis.totals.pricedRequests, "priced request")} · ${count(analysis.totals.sessionCount, "session")}`} />
-          <Stat label="Unpriced requests" value={compactNumber(analysis.totals.unpricedRequests)} detail={analysis.totals.unpricedRequests ? "Left out of every total below instead of guessed" : "Every request has a rate card"} />
+          <Stat label={`Known cost at ${modeLabel}`} value={money(analysis.totals.pricedRequests ? analysis.totals.knownCostUsd : undefined)} detail={`${count(analysis.totals.pricedRequests, "priced request")} · ${count(analysis.totals.sessionCount, "session")}`} />
+          <Stat label="Unpriced requests" value={compactNumber(analysis.totals.unpricedRequests)} detail={analysis.totals.unpricedRequests ? "Left out of every total below instead of guessed" : analysis.totals.pricedRequests ? "All recorded usage units have rates" : "No token usage to price"} />
           <Stat label="Request-level detail" value={percent(shareOf(analysis.granularity.request.totalTokens, analysis.totals.totalTokens))} detail={granularityDetail(analysis)} />
           <Stat label="Priced tokens" value={percent(analysis.coverage.pricedTokenShare)} detail={`${tokens(analysis.totals.totalTokens)} in this view`} />
         </div>
@@ -105,19 +119,21 @@ export function CostLabPage({ query, refreshKey, onOpenSession }: { query: strin
         {reconciliationNote(analysis)}
       </div>
 
-      {analysis.totals.totalTokens === 0 ? (
+      <div className="breakdown-tabs lab-tabs" role="group" aria-label="Cost lab reports">
+        {["Simulator","Value Index","Weekly changes","Cache","Cost per session & commit","Historical rates"].map(name=>
+          <button key={name} className={section===name?"active":""} aria-pressed={section===name} onClick={()=>setSection(name)}>{name}</button>)}
+      </div>
+      {section==="Weekly changes" ? <WeeklyPanel weekly={analysis.weekly} mode={analysis.pricingMode} pending={loading || !!error}/> :
+       section==="Value Index" ? <ValueIndex activity={activity} cards={loading || error || !analysis.totals.totalTokens ? [] : analysis.whatIfModels}
+         replay={card=>{ setTargets([card]); setSection("Simulator"); }} /> :
+       analysis.totals.totalTokens === 0 ? (
         <div className="panel empty-panel">
           <div className="font-semibold">No token-bearing usage in this filtered view</div>
           <p className="mt-1 text-sm text-slate-400">Widen the date range or clear filters. Sessions without token data can't be repriced, so they never get an invented cost.</p>
         </div>
       ) : (
         <>
-          <div className="breakdown-tabs lab-tabs" role="group" aria-label="Cost lab reports">
-            {["Simulator","Weekly changes","Cache","Cost per session & commit","Historical rates"].map(name=>
-              <button key={name} className={section===name?"active":""} aria-pressed={section===name} onClick={()=>setSection(name)}>{name}</button>)}
-          </div>
           {section==="Simulator" && <WhatIfPanel analysis={analysis} targets={targets} setTargets={setTargets} from={whatIfFrom} setFrom={setWhatIfFrom} pending={loading||!!error}/>}
-          {section==="Weekly changes" && <WeeklyPanel weekly={analysis.weekly} />}
           {section==="Cache" && <CachePanel cache={analysis.cache} />}
           {section==="Cost per session & commit" && <div className="cost-lab-grid">
             <TaskPanel tasks={analysis.tasks} onOpenSession={onOpenSession} />
@@ -210,11 +226,14 @@ function WhatIfPanel({ analysis, targets, setTargets, from, setFrom, pending }: 
   );
 }
 
-function WeeklyPanel({ weekly }: { weekly: CostAnalysisResponse["weekly"] }) {
+function WeeklyPanel({ weekly, mode, pending }: { weekly: CostAnalysisResponse["weekly"]; mode: PricingMode; pending: boolean }) {
+  const report = weekReport(weekly, mode, !!demoNow);
+  const [copied, setCopied] = React.useState("");
+  const comparable = weekly.previous.pricedRequests && weekly.current.pricedRequests;
   const [dimension, setDimension] = React.useState<DriverDimension>("byModel");
   const rows = weekly[dimension];
   const maxDelta = Math.max(...rows.map((row) => Math.abs(row.deltaUsd)), 0);
-  const empty = !weekly.current.pricedRequests && !weekly.previous.pricedRequests && !weekly.current.unpricedRequests && !weekly.previous.unpricedRequests;
+  const empty = !weekly.current.sessionCount && !weekly.previous.sessionCount;
   return (
     <div className="panel">
       <div className="panel-heading">
@@ -227,10 +246,25 @@ function WeeklyPanel({ weekly }: { weekly: CostAnalysisResponse["weekly"] }) {
       {empty ? <p className="p-4 text-sm text-slate-400">No dated usage in the last two weeks of this view.</p> : (
         <div className="p-4">
           <div className="page-summary-panel">
-            <Stat label="Previous 7 days" value={money(weekly.previous.knownCostUsd)} detail={tokens(weekly.previous.totalTokens)} />
-            <Stat label="Last 7 days" value={money(weekly.current.knownCostUsd)} detail={tokens(weekly.current.totalTokens)} />
-            <Stat label="Change" value={<span className={deltaClass(weekly.deltaUsd)}>{signedMoney(weekly.deltaUsd)}</span>} detail={weekly.previous.knownCostUsd ? `${weekly.deltaUsd >= 0 ? "+" : "−"}${percent(Math.abs(weekly.deltaUsd) / weekly.previous.knownCostUsd)}` : "No priced spend the week before"} />
+            <Stat label="Previous 7 days" value={money(weekly.previous.pricedRequests ? weekly.previous.knownCostUsd : undefined)} detail={tokens(weekly.previous.totalTokens) + " · " + cacheShare(weekly.previous) + " cache share"} />
+            <Stat label="Last 7 days" value={money(weekly.current.pricedRequests ? weekly.current.knownCostUsd : undefined)} detail={tokens(weekly.current.totalTokens) + " · " + cacheShare(weekly.current) + " cache share"} />
+            <Stat label="Known cost change" value={!comparable ? "—" : <span className={deltaClass(weekly.deltaUsd)}>{signedMoney(weekly.deltaUsd)}</span>} detail={comparable && weekly.previous.knownCostUsd ? `${weekly.deltaUsd >= 0 ? "+" : "−"}${percent(Math.abs(weekly.deltaUsd) / weekly.previous.knownCostUsd)}` : "No comparable baseline"} />
           </div>
+          <p className="mt-3 text-sm">Sessions with missing token usage · previous {weekly.previous.missingUsageSessions} of {weekly.previous.sessionCount} · latest {weekly.current.missingUsageSessions} of {weekly.current.sessionCount}</p>
+          <p className={"review-lead" + (weeklyAdviceIsWarning(weekly) ? " is-warning" : "")}>{weeklyAdvice(weekly)}</p>
+          <details className="week-preview">
+            <summary>Preview weekly report</summary>
+            <p>Only totals and anonymous groups appear below. Check the numbers and dates before sharing.</p>
+            <pre>{report}</pre>
+            <div className="flex flex-wrap items-center gap-2">
+              <button className="button" disabled={pending} onClick={()=>downloadText("repospend-week-" + weekly.currentWeek.to.slice(0,10) + ".md", report)}>Download Markdown</button>
+              <button className="button" disabled={pending} onClick={()=>{
+                void navigator.clipboard?.writeText(report).then(()=>setCopied("Copied"),()=>setCopied("Copy failed · use Download"));
+              }}>Copy Markdown</button>
+              {copied && <span role="status" className="text-sm text-slate-400">{copied}</span>}
+            </div>
+          </details>
+          {rows.length > 0 && <p className="mt-3 text-sm text-slate-400">Largest changes in known cost · previous → latest · unpriced amounts contribute zero</p>}
           <ul className="driver-list mt-3">
             {rows.map((row) => <DriverRow key={row.id} row={row} dimension={dimension} maxDelta={maxDelta} />)}
           </ul>
@@ -264,23 +298,23 @@ function CachePanel({ cache }: { cache: CostAnalysisResponse["cache"] }) {
       <div className="panel-heading">
         <div>
           <h2>Cache insights</h2>
-          <p className="text-sm text-slate-400">What cache reads saved and what cache writes cost, versus plain input rates</p>
+          <p className="text-sm text-slate-400">How cache reads and writes change estimated API-equivalent cost versus plain input rates. Not savings on your bill.</p>
         </div>
         <Tabs value={dimension} onChange={setDimension} label="Cache breakdown" options={[["byModel", "Model"], ["bySource", "Source"], ["byRepo", "Repo"]]} />
       </div>
       <div className="p-4">
         <div className="page-summary-panel">
           <Stat label="Cache hit rate" value={percent(totals.hitRate)} detail={`${tokens(totals.cachedInputTokens)} read from cache`} />
-          <Stat label="Read savings" value={money(totals.readSavingsUsd)} />
+          <Stat label="Read discount" value={money(totals.readSavingsUsd)} detail="Below plain input rates" />
           <Stat label="Write premium" value={signedMoney(totals.writePremiumUsd)} detail={`${tokens(totals.cacheWriteTokens)} written`} />
-          <Stat label="Net effect" value={<span className={deltaClass(-totals.netSavingsUsd)}>{money(totals.netSavingsUsd)} saved</span>} />
+          <Stat label="Net cache effect" value={<span className={deltaClass(-totals.netSavingsUsd)}>{money(Math.abs(totals.netSavingsUsd))} {totals.netSavingsUsd >= 0 ? "lower" : "higher"}</span>} detail="Read discount minus write premium" />
         </div>
         {totals.unknownDurationWriteTokens > 0 ? (
           <p className="cost-lab-note mt-3"><TriangleAlert className="h-4 w-4" aria-hidden />{tokens(totals.unknownDurationWriteTokens)} of cache writes have no recorded duration, so they are priced at the model's default write rate rather than an invented split.</p>
         ) : null}
         <div className="table-wrap mt-3">
           <table className="cost-lab-table">
-            <thead><tr><th>{dimension === "byModel" ? "Model" : dimension === "bySource" ? "Source" : "Repo"}</th><th className="numeric">Input</th><th className="numeric">Hit rate</th><th className="numeric">Saved</th><th className="numeric">Write premium</th></tr></thead>
+            <thead><tr><th>{dimension === "byModel" ? "Model" : dimension === "bySource" ? "Source" : "Repo"}</th><th className="numeric">Input</th><th className="numeric">Hit rate</th><th className="numeric">Read discount</th><th className="numeric">Write premium</th></tr></thead>
             <tbody>
               {cache[dimension].map((row: CacheInsightRow) => (
                 <tr key={row.id}>
@@ -324,7 +358,7 @@ function TaskPanel({ tasks, onOpenSession }: { tasks: CostAnalysisResponse["task
                   <tr key={task.sessionId}>
                     <td>
                       <button className="row-link-button cost-lab-task" type="button" onClick={() => onOpenSession(task.sessionId)} title={task.title ?? task.sessionId}>
-                        {task.title ?? `Session ${task.sessionId.slice(0, 8)}`}
+                        {task.title ? truncateText(task.title.replace(/\s+/g, " "), 160) : `Untitled session · ${sessionShortId(task.sessionId)}`}
                       </button>
                       <div className="cost-lab-muted">{formatDateTime(task.startedAt)} · {count(task.userPromptCount, "prompt")}</div>
                     </td>
@@ -502,7 +536,13 @@ function reconciliationNote(analysis: CostAnalysisResponse): React.ReactNode {
   const gap = analysis.totals.knownCostUsd - analysis.totals.dashboardKnownCostUsd;
   if (Math.abs(gap) < 0.01) return null;
   const dashboard = analysis.totals.dashboardKnownCostUsd;
-  return <p className="cost-lab-note mx-4 mb-4"><TriangleAlert className="h-4 w-4" aria-hidden />The dashboard sums fully priced sessions{dashboard > 0 ? ` (${money(dashboard)})` : ""}. Cost lab also counts known requests in partially priced sessions and estimates from totals when request details are missing.{analysis.pricingMode === "historical" ? " This view also uses historical rates where available." : ""}</p>;
+  // Name only the causes present in this view, most likely first.
+  const causes = [
+    analysis.pricingMode === "historical" ? "Cost lab uses the rates in effect on each request date while the dashboard uses current rates" : "",
+    analysis.totals.unpricedRequests > 0 ? `Cost lab counts known requests in partially priced sessions (${count(analysis.totals.unpricedRequests, "request")} unpriced)` : "",
+    analysis.granularity.session.sessions > 0 ? `Cost lab estimates ${count(analysis.granularity.session.sessions, "session")} from totals because request details are missing` : "",
+  ].filter(Boolean);
+  return <p className="cost-lab-note mx-4 mb-4"><TriangleAlert className="h-4 w-4" aria-hidden />Cost lab shows {money(analysis.totals.knownCostUsd)} here; the dashboard shows {money(dashboard)}. {causes.length ? `${causes.join("; ")}.` : "Request-level repricing rounds differently from session totals."}</p>;
 }
 
 function granularityDetail(analysis: CostAnalysisResponse): string {

@@ -5,6 +5,7 @@ import path from "node:path";
 import { normalizePricingModelId, resolvePricingForModel } from "@repospend/types";
 import { afterEach, describe, expect, it } from "vitest";
 import { calculateCostUsd, calculateRequestCosts, calculateRequestCostsUsd, defaultPricing, pricingAtDate, pricingContextRules, pricingCoverageForModel, pricingInfo, pricingOverrides, scheduledPricingChanges } from "./pricing.js";
+import { normalizeAntigravityModel } from "./sources/antigravity.js";
 
 const tempDirs: string[] = [];
 
@@ -611,3 +612,37 @@ describe("0.2.0 pricing: current default, history, Copilot cards and coverage", 
 function pricingContextRulesForTest() {
   return pricingContextRules();
 }
+
+describe("Gemini Helium", () => {
+  const usage = (model: string, timestamp = "2026-12-18T00:00:00Z") => ({ model, inputTokens: 200_000, cachedInputTokens: 100_000, outputTokens: 4_000, reasoningTokens: 6_000, timestamp, sourceClient: "antigravity" as const });
+  // 100K input × 1.5 + 100K cached × 0.075 + (4K output + 6K thinking) × 7.5, per 1M tokens.
+  const cost = 0.2325;
+
+  it("prices the canonical id, the Antigravity alias and effort variants exactly", () => {
+    for (const model of ["gemini-helium", "gemini-4-helium", "Gemini-4-Helium-High", "gemini-4-helium-medium", "gemini-helium-xhigh", "gemini-helium-low", "models/gemini-helium"]) {
+      expect(resolvePricingForModel(model, defaultPricing), model).toMatchObject({ sourceModel: "gemini-helium", inherited: false });
+      const result = calculateRequestCosts([usage(model)], defaultPricing);
+      expect(result.costUsd, model).toBe(cost);
+      expect(result.requestCoverage, model).toEqual(["exact"]);
+      expect(result.assumptions, model).toEqual([]);
+    }
+    expect(normalizeAntigravityModel("Gemini 4 Helium (High)")).toBe("gemini-4-helium");
+    // Near matches are not Helium.
+    for (const model of ["gemini-helium-lite", "gemini-4-helium-max", "gemini-5-helium"]) expect(calculateRequestCosts([usage(model)], defaultPricing).costUsd, model).toBeUndefined();
+  });
+
+  it("keeps implicit caching and current rates in historical mode, including after the Gemini 4 change", () => {
+    expect(defaultPricing["gemini-helium"]?.cacheCreationInputPerMillion).toBeUndefined();
+    expect(scheduledPricingChanges.some((change) => change.model === "gemini-helium")).toBe(false);
+    for (const day of ["2026-11-01T00:00:00Z", "2027-01-12T00:00:00Z"]) {
+      expect(calculateRequestCosts([usage("gemini-4-helium-high", day)], defaultPricing, { historical: true }).costUsd, day).toBe(cost);
+    }
+  });
+
+  it("applies a saved canonical override to the alias and lets an alias-specific row win", () => {
+    const pricing = { ...defaultPricing, "gemini-helium": { inputPerMillion: 3, cachedInputPerMillion: 0.15, outputPerMillion: 15 } };
+    expect(calculateRequestCosts([usage("gemini-4-helium-high")], pricing)).toMatchObject({ costUsd: cost * 2, requestCoverage: ["override"] });
+    const aliasRow = { ...pricing, "gemini-4-helium": { inputPerMillion: 1, outputPerMillion: 1 } };
+    expect(resolvePricingForModel("gemini-4-helium", aliasRow).sourceModel).toBe("gemini-4-helium");
+  });
+});

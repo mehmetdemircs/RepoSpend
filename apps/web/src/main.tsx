@@ -5,7 +5,7 @@ import { Capacity, CapacityStrip, SubscriptionPolicy, Efficiency, Reductions } f
 import { BatteryMedium, Gauge } from "lucide-react";
 import ReactDOM from "react-dom/client";
 import { AppWindow, ArrowDownUp, Blocks, Bot, BrainCircuit, Calculator, ChartNoAxesCombined, CircleDollarSign, Code2, Columns3, Command, Copy, Cpu, Database, Download, ExternalLink, Filter, FlaskConical, FolderGit2, FolderOpen, Github, GitBranch, Info, LayoutDashboard, LayoutPanelTop, MonitorCog, PanelLeftClose, PanelLeftOpen, RefreshCw, Rocket, Search, Settings, Sparkles, SquareTerminal, Terminal, TriangleAlert, X } from "lucide-react";
-import { resolvePricingForModel } from "@repospend/types";
+import { resolvePricingForModel, type DashboardFilterOptions } from "@repospend/types";
 import {
   Bar,
   BarChart,
@@ -33,7 +33,6 @@ import {
   type ApiData,
   type AgentFrictionRepo,
   type BreakdownTab,
-  type DashboardResponse,
   type DisplaySettings,
   type FilterSortMode,
   type Filters,
@@ -75,7 +74,10 @@ import {
   type UsageGroup,
   type ViewKey,
 } from "./app-types";
-import { compactNumber, count, countExact, currencyCompact, formatDateTime, formatDuration, money, percent, percentExact, shortPath, tokens, tokensExact } from "./format";
+import type { TooltipProps } from "recharts";
+import type { NameType, ValueType } from "recharts/types/component/DefaultTooltipContent";
+import { compactNumber, count, countExact, currencyCompact, formatDateTime, formatDuration, formatShortDateTime, money, moneyExact, percent, percentExact, shortPath, tokens, tokensExact } from "./format";
+import { newestSnapshot, REPORT_FRESH_MS } from "./report-cache";
 import { buildUrlPath, buildUrlSearch, parseUrlState } from "./url-state";
 import { CostLabPage } from "./cost-lab";
 import {
@@ -97,6 +99,8 @@ import {
   toggleFilterValue,
   tooltipMetric,
   uniquePickerOptions,
+  withRepoSessions,
+  metricValue,
 } from "./ui-utils";
 import {
   agentFrictionRepos,
@@ -120,7 +124,11 @@ import {
   parseTokenAmount,
   polishCostLanguage,
   pricingMissing,
+  pricingFree,
+  freeModelsFromWarnings,
   pricingEditModel,
+  changedPricingModels,
+  nextPricingDraft,
   pricingGapReason,
   pricingProvider,
   pricingRows,
@@ -135,6 +143,7 @@ import {
   repoCostConcentration,
   repoCostDriverExplanation,
   repoDailyBreakdown,
+  fillDayGaps,
   repoModelBreakdown,
   repoRows,
   repoRowsFromGroup,
@@ -144,6 +153,10 @@ import {
   sessionConcernSignals,
   sessionCostOutlierThreshold,
   sessionDisplayTitle,
+  sessionFullTitle,
+  sessionModelSummary,
+  sessionShortId,
+  sessionTitleSource,
   sessionMatchesQuickFilter,
   sessionMatchesRepoQuickFilter,
   sessionMatchesSearch,
@@ -153,6 +166,8 @@ import {
   sortedRtkCommands,
   sortModelRows,
   sortRepoRows,
+  savedSessionColumns,
+  sessionSurfaceLabel,
   sortSessionRows,
   sourceDetectedPaths,
   sourceEmptyFix,
@@ -212,7 +227,7 @@ const viewIcons: Record<ViewKey, React.ReactElement> = {
   commands: <TriangleAlert />,
   insights: <Info />,
   capacity: <BatteryMedium />,
-  efficiency: <Gauge />,
+  efficiency: <Sparkles />,
   rtk: <Command />,
   settings: <Settings />,
 };
@@ -220,6 +235,7 @@ const viewIcons: Record<ViewKey, React.ReactElement> = {
 const repoDetailSessionColumns: SessionColumnKey[] = ["commands", "commandIssues", "edits"];
 
 type SessionSearchIntent = { search: string; key: number };
+type PricingFeedback = { tone: "info" | "success" | "error"; text: string };
 
 const diagnosticViews = [
   {id:"commands", label:"Command failures"},
@@ -232,7 +248,7 @@ function App() {
   const [menuOpen,setMenuOpen] = React.useState(false);
   const initialUrlState = React.useMemo(() => parseUrlState(), []);
   const [data, setData] = React.useState<ApiData | null>(null);
-  const [optionsSnapshot, setOptionsSnapshot] = React.useState<{query:string; data:ApiData} | null>(null);
+  const [optionsSnapshot, setOptionsSnapshot] = React.useState<{query:string; data:ApiData; at:number} | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [rangePreset, setRangePreset] = React.useState<RangePreset>(initialUrlState.rangePreset);
@@ -243,8 +259,12 @@ function App() {
   const [selectedRepo, setSelectedRepo] = React.useState<string | null>(initialUrlState.selectedRepo);
   const [selectedSessionId, setSelectedSessionId] = React.useState<string | null>(initialUrlState.selectedSessionId);
   const [sessionDetailInitialTab, setSessionDetailInitialTab] = React.useState<SessionDetailTab>("overview");
+  const [labSection, setLabSection] = React.useState("Simulator");
   const [activeView, setActiveView] = React.useState<ViewKey>(initialUrlState.activeView);
-  const [pricingDraft, setPricingDraft] = React.useState<Record<string, ModelPricing>>({});
+  // null = no unsaved edits; the editor then shows the saved table, so a refresh can never overwrite a draft.
+  const [pricingDraft, setPricingDraft] = React.useState<Record<string, ModelPricing> | null>(null);
+  const [pricingSaving, setPricingSaving] = React.useState(false);
+  const [pricingFeedback, setPricingFeedback] = React.useState<PricingFeedback | null>(null);
   const [pricingStatus, setPricingStatus] = React.useState<string | null>(null);
   const [sessionSearchIntent, setSessionSearchIntent] = React.useState<SessionSearchIntent | null>(null);
   const [filterSortMode, setFilterSortMode] = React.useState<FilterSortMode>(() => readFilterSortMode());
@@ -284,8 +304,28 @@ function App() {
   const [dense,setDense] = React.useState(()=>{try{return localStorage.getItem(preferenceKey("repospend.dense"))==="true"}catch{return false}});
   const loaded = React.useRef<{query:string;nonce:number;at:number} | null>(null);
   const standalone = activeView === "capacity" || activeView === "rtk";
+  // Efficiency reads its own compact report. Its filters only need choices, never the session payload.
+  const lightView = activeView === "efficiency";
+  const [shell, setShell] = React.useState<{query:string;nonce:number;data:DashboardFilterOptions;at:number} | null>(null);
+  const shellData = shell?.query === filterOptionsQuery && shell.nonce === refreshNonce ? shell.data : null;
+  const [searchResults, setSearchResults] = React.useState<{ query: string; nonce: number; data?: SearchData; at?: number; status?: "loading" | "error" } | null>(null);
+  // Efficiency's filter choices expire with its report (one minute) and are refetched on the next visit.
+  const lightOptions = newestSnapshot(filterOptionsData && optionsSnapshot, shellData && shell);
+  const fresh = (at: number | undefined) => at !== undefined && Date.now() - at < REPORT_FRESH_MS;
   React.useEffect(() => {
-    if (standalone) return;
+    if (!lightView) return;
+    // Another page's dashboard error does not apply here; a failed rescan still reports below.
+    setLoading(false);
+    setError(null);
+    if (!lightOptions.stale) return;
+    let live = true;
+    fetchJson<DashboardFilterOptions>(`/api/dashboard?${filterOptionsQuery ? filterOptionsQuery + "&" : ""}optionsOnly=1`)
+      .then(options => { if (live) setShell({query:filterOptionsQuery, nonce:refreshNonce, data:options, at:Date.now()}); })
+      .catch(() => { /* Filters keep their selected values; the report shows its own errors. */ });
+    return () => { live = false; };
+  }, [lightView, filterOptionsQuery, refreshNonce, Boolean(filterOptionsData), Boolean(shellData)]); // Staleness alone never refetches while the page stays open.
+  React.useEffect(() => {
+    if (standalone || lightView) return;
     if (loaded.current?.query === query && loaded.current.nonce === refreshNonce && Date.now()-loaded.current.at < 60000 && filterOptionsData) {
       setError(null);
       setLoading(false);
@@ -294,16 +334,18 @@ function App() {
     let mounted = true;
     setLoading(true);
     setError(null);
-    fetchJson<DashboardResponse>(`/api/dashboard?${query}`)
+    fetchJson<ApiData>(`/api/dashboard?${query}`)
+      .then(withRepoSessions)
       .then((dashboard) => {
         if (!mounted) return;
         loaded.current={query,nonce:refreshNonce,at:Date.now()};
         setData(dashboard);
-        if (query === filterOptionsQuery) setOptionsSnapshot({query:filterOptionsQuery,data:dashboard});
+        if (query === filterOptionsQuery) setOptionsSnapshot({query:filterOptionsQuery,data:dashboard,at:Date.now()});
         else if (!filterOptionsData) {
-          void fetchJson<DashboardResponse>(`/api/dashboard${filterOptionsQuery ? `?${filterOptionsQuery}` : ""}`)
+          void fetchJson<ApiData>(`/api/dashboard${filterOptionsQuery ? `?${filterOptionsQuery}` : ""}`)
+            .then(withRepoSessions)
             .then((optionDashboard) => {
-              if (mounted) setOptionsSnapshot({query:filterOptionsQuery,data:optionDashboard});
+              if (mounted) setOptionsSnapshot({query:filterOptionsQuery,data:optionDashboard,at:Date.now()});
             })
             .catch(() => {
               if (mounted) setOptionsSnapshot(null);
@@ -319,7 +361,7 @@ function App() {
     return () => {
       mounted = false;
     };
-  }, [filterOptionsQuery, query, refreshNonce, standalone]);
+  }, [filterOptionsQuery, query, refreshNonce, standalone, lightView]);
 
   React.useEffect(() => {
     const repoSource = filterOptionsData ?? data;
@@ -402,6 +444,7 @@ function App() {
 
   const refetchDashboard = React.useCallback(() => {
     setOptionsSnapshot(null);
+    setShell(null);
     const preset = latestPreset.current;
     if (preset !== "custom") setFilters(current => ({ ...current, ...presetRange(preset) }));
     setRefreshNonce((current) => current + 1);
@@ -416,16 +459,34 @@ function App() {
     }).catch(()=>{setLoading(false);setError("Could not refresh the local scan. Please retry.");});
   }, [refetchDashboard]);
 
-  const optionSource = filterOptionsData ?? data;
+  // Never offer another date range's choices on a page that skipped the dashboard read.
+  const optionSource = lightView ? lightOptions.data : filterOptionsData ?? data;
   const pickerSortMode: FilterSortMode = "usage";
-  const sourceOptions = buildSourcePickerOptions(optionSource?.sources ?? data?.sources ?? [], optionSource?.sessions ?? data?.sessions ?? [], filters.source, pickerSortMode);
+  const sourceOptions = buildSourcePickerOptions(optionSource?.sources ?? [], !optionSource ? [] : "sourceTotals" in optionSource ? optionSource.sourceTotals : optionSource.sessions, filters.source, pickerSortMode);
   const repoOptions = buildGroupPickerOptions(optionSource?.repos ?? [], filters.repo, pickerSortMode, "repo");
   const modelOptions = buildGroupPickerOptions(optionSource?.models ?? [], filters.model, pickerSortMode, "model");
   const appOptions = buildGroupPickerOptions(optionSource?.sourceApps ?? [], filters.sourceApp, pickerSortMode, "app");
   const filterBarVisible = viewShowsFiltersBar(activeView);
   const hiddenFilterNotice = !standalone && !filterBarVisible ? compactHiddenFilterNotice(filters, rangePreset) : null;
+  // Search only ever offers the exact current scope (filters and scan). Data from another query or an earlier
+  // refresh is never searched; Efficiency loads this scope's dashboard only once something is typed.
+  // Efficiency never reloads the dashboard itself, so its search treats a dashboard over a minute old as expired.
+  const dataMatchesScope = Boolean(data && loaded.current?.query === query && loaded.current.nonce === refreshNonce && (!lightView || fresh(loaded.current.at)));
+  const searchReady = searchResults?.query === query && searchResults.nonce === refreshNonce ? searchResults : null;
+  const searchData = standalone ? null : dataMatchesScope ? data : searchReady?.data ?? emptySearchData;
+  const searchStatus = dataMatchesScope ? undefined : searchReady?.status ?? (lightView ? undefined : "loading");
+  const loadSearchResults = React.useCallback(() => {
+    if (searchReady?.status === "loading" || (searchReady?.data && fresh(searchReady.at))) return;
+    const key = { query, nonce: refreshNonce };
+    // Expired results stay searchable while they reload.
+    setSearchResults({ ...searchReady, ...key, status: "loading" });
+    fetchJson<ApiData>(`/api/dashboard?${query}`)
+      .then((dashboard) => setSearchResults((current) => current?.query === key.query && current.nonce === key.nonce ? { ...key, data: { repos: dashboard.repos, models: dashboard.models, sessions: dashboard.sessions }, at: Date.now() } : current))
+      .catch(() => setSearchResults((current) => current?.query === key.query && current.nonce === key.nonce ? { ...current, status: "error" } : current));
+  }, [query, refreshNonce, searchReady]);
 
   const navigateToView = React.useCallback((view: ViewKey) => {
+    setLabSection("Simulator");
     setMenuOpen(false);
     setActiveView(view);
   }, []);
@@ -475,9 +536,16 @@ function App() {
     setActiveView("repoDetail");
   }
 
+  const savedPricing = data?.pricing.models;
+  const pricingEdited = React.useMemo(() => pricingDraft && savedPricing ? changedPricingModels(pricingDraft, savedPricing) : [], [pricingDraft, savedPricing]);
+  const hasUnsavedPricing = pricingEdited.length > 0 && !demoNow;
   React.useEffect(() => {
-    if (data?.pricing.models) setPricingDraft(data.pricing.models);
-  }, [data?.pricing.models]);
+    if (!hasUnsavedPricing) return;
+    // Browser reloads and tab closes ask before discarding unsaved pricing edits.
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasUnsavedPricing]);
 
   function exploreModel(id:string) {
     setFilters(current=>({...current,model:[id]}));
@@ -529,7 +597,7 @@ function App() {
           <span className="nav-caption">Optimisation</span>
           <NavButton icon={<Sparkles />} label="Efficiency" active={activeView==="efficiency"} onClick={()=>navigateToView("efficiency")} />
           <NavButton icon={<FlaskConical />} label="Cost lab" active={activeView === "costLab"} onClick={() => navigateToView("costLab")} />
-          <NavButton icon={<Gauge />} label="Diagnostics" active={diagnostic} onClick={() => navigateToView("insights")} badge={data && data.health.attentionCount > 0 ? compactNumber(data.health.attentionCount) : undefined} />
+          <NavButton icon={<Gauge />} label="Diagnostics" active={diagnostic} onClick={() => navigateToView("insights")} badge={data && data.health.attentionCount > 0 ? compactNumber(data.health.attentionCount) : undefined} badgeLabel="data quality items needing attention" />
           <NavButton icon={<Settings />} label="Settings" active={activeView === "settings"} onClick={() => navigateToView("settings")} />
         </nav>
 
@@ -539,7 +607,7 @@ function App() {
             <div>Read-only</div>
             <span>{data?.appVersion ? `v${data.appVersion} · ${demoNow ? "demo" : "local sources"}` : demoNow ? "demo" : "local sources"}</span>
           </div>
-          {!demoNow && <button className="icon-button" onClick={standalone ? refetchDashboard : rescanLocalLogs} title="Refresh" aria-label="Refresh local scan" type="button">
+          {!demoNow && activeView !== "capacity" && <button className="icon-button" onClick={standalone ? refetchDashboard : rescanLocalLogs} title="Refresh" aria-label="Refresh local scan" type="button">
             <RefreshCw className="h-4 w-4" aria-hidden />
           </button>}
         </div>
@@ -547,15 +615,16 @@ function App() {
 
       <section className="content-shell">
         <PageHeader
-          tools={data && !standalone && <ViewTools key={preferenceVersion} data={data} compact={dense} toggle={()=>{
+          tools={searchData && <ViewTools key={preferenceVersion} data={searchData} compact={dense} toggle={()=>{
             setDense(!dense);
             try{localStorage.setItem(preferenceKey("repospend.dense"),String(!dense))}catch{/* optional */}
           }} canSave={filterBarVisible && activeView!=="repoDetail"} onRestore={path=>{
             history.pushState(null,"",path);
             window.dispatchEvent(new PopStateEvent("popstate"));
-          }} onSession={openSession} onRepo={openRepo} onModel={id=>{setFilters(current=>({...current,model:[id]}));navigateToView("models")}}/>}
+          }} onSession={openSession} onRepo={openRepo} onModel={id=>{setFilters(current=>({...current,model:[id]}));navigateToView("models")}}
+          onNeedSessions={lightView && !dataMatchesScope ? loadSearchResults : undefined} sessionsStatus={searchStatus}/>}
           view={activeView}
-          data={data}
+          scannedAt={(data ?? filterOptionsData ?? shellData)?.scan.lastScannedAt}
           filterNotice={hiddenFilterNotice}
           onRefresh={standalone ? refetchDashboard : rescanLocalLogs}
           onResetFilters={() => {
@@ -569,7 +638,11 @@ function App() {
         />
         {demoNow && <DemoBanner />}
         {diagnostic && <nav className="diagnostic-nav" aria-label="Diagnostics">
-          {diagnosticViews.map(item=><button type="button" key={item.id} aria-current={activeView===item.id?"page":undefined} onClick={()=>navigateToView(item.id)}>{item.label}</button>)}
+          {diagnosticViews.map(item=>{
+            // Tab counts make the sidebar badge traceable to the tab that raised it.
+            const tabCount = !data ? 0 : item.id==="insights" ? data.health.attentionCount : item.id==="commands" ? data.sessions.filter(sessionNeedsCommandReview).length : 0;
+            return <button type="button" key={item.id} aria-current={activeView===item.id?"page":undefined} aria-label={tabCount ? `${item.label}, ${tabCount} ${item.id==="insights" ? "needing attention" : "sessions with command issues"}` : undefined} onClick={()=>navigateToView(item.id)}>{item.label}{tabCount ? <strong className="nav-badge">{compactNumber(tabCount)}</strong> : null}</button>;
+          })}
         </nav>}
         {filterBarVisible ? (
           <FiltersBar
@@ -594,38 +667,60 @@ function App() {
             }}
           />
         ) : null}
-        {!standalone && !error && loading ? data ? <p className="scope-note" role="status">Updating local usage… Previous results remain visible.</p> : <LoadingState compact={false} data={null} /> : null}
+        {!standalone && !lightView && !error && loading ? data ? <p className="scope-note" role="status">Updating local usage… Previous results remain visible.</p> : <LoadingState compact={false} data={null} /> : null}
 
         {!standalone && error ? <ErrorState message={error} onRetry={rescanLocalLogs} /> : null}
         {!error && activeView === "dashboard" && !loading && data && data.sessions.length === 0 ? (
           <div className="mt-4 space-y-4">
             <ComparePeriod key={query+":"+refreshNonce} data={data} query={query} filters={filters}/>
             <DataHealthCard data={data} onOpenSettings={() => navigateToView("settings")} />
-            <EmptyState data={data} onRefresh={rescanLocalLogs} />
+            <EmptyState data={data} onRefresh={rescanLocalLogs} filters={filters} clear={()=>{
+              setRangePreset("all");
+              setFilters({ source: [], sourceApp: [], repo: [], model: [], from: "", to: "" });
+            }} />
           </div>
         ) : null}
 
         {!error && data && activeView === "settings" ? (
           <SettingsPage
             data={data}
-            draft={pricingDraft}
-            setDraft={setPricingDraft}
+            draft={pricingDraft ?? data.pricing.models}
+            setDraft={(next) => {
+              setPricingDraft(nextPricingDraft(next, data.pricing.models, pricingSaving));
+              // A save error stays only while its edits are unsaved; reverting to the saved table retires it.
+              const reverted = changedPricingModels(next, data.pricing.models).length === 0;
+              setPricingFeedback((current) => current?.tone === "success" || (current?.tone === "error" && reverted) ? null : current);
+            }}
+            pricingEdited={pricingEdited}
+            pricingSaving={pricingSaving}
+            pricingFeedback={pricingFeedback}
             status={pricingStatus}
             filterSortMode={filterSortMode}
             setFilterSortMode={setFilterSortMode}
             displaySettings={displaySettings}
             setDisplaySettings={updateDisplaySettings}
             onSave={async () => {
-              setPricingStatus("Saving local pricing...");
-              const saved = await savePricing(pricingDraft);
-              setData({ ...data, pricing: saved });
-              setPricingDraft(saved.models);
-              setPricingStatus(`Saved pricing to ${saved.path ?? "local pricing file"}. Refreshing cost estimates...`);
-              refetchDashboard();
+              const submitted = pricingDraft;
+              if (!submitted || pricingSaving || demoNow) return;
+              setPricingSaving(true);
+              setPricingFeedback({ tone: "info", text: "Saving local pricing…" });
+              try {
+                const saved = await savePricing(submitted);
+                // Functional updates: a dashboard refresh may have landed while the save was in flight.
+                setData((current) => current ? { ...current, pricing: saved } : current);
+                // Edits typed during the save stay as a newer draft instead of being wiped.
+                setPricingDraft((current) => current === submitted ? null : current);
+                setPricingFeedback({ tone: "success", text: `Saved to ${shortPath(saved.path ?? "local pricing file")}. Cost estimates are refreshing.` });
+                refetchDashboard();
+              } catch (saveError) {
+                setPricingFeedback({ tone: "error", text: `Pricing was not saved${saveError instanceof Error && saveError.message ? ` (${saveError.message})` : ""}. Your edits are kept; try again.` });
+              } finally {
+                setPricingSaving(false);
+              }
             }}
             onReset={() => {
-              setPricingDraft(data.pricing.models);
-              setPricingStatus("Reset unsaved edits.");
+              setPricingDraft(null);
+              setPricingFeedback({ tone: "info", text: "Discarded unsaved edits." });
             }}
             onSaveConfig={async (nextConfig) => {
               setPricingStatus("Saving local source settings...");
@@ -637,6 +732,9 @@ function App() {
             onClearLocalData={async () => {
               setPricingStatus("Clearing RepoSpend local data...");
               const result = await clearLocalData();
+              // Saved overrides are gone, so an old draft or save message must not bring them back.
+              setPricingDraft(null);
+              setPricingFeedback(null);
               try {
                 window.localStorage.removeItem(preferenceKey("repospend.filterSortMode"));
                 window.localStorage.removeItem(preferenceKey("repospend.displaySettings.v2"));
@@ -644,6 +742,7 @@ function App() {
                 window.localStorage.removeItem(preferenceKey("repospend.dense"));
                 window.localStorage.removeItem(preferenceKey("repospend.charts"));
                 window.localStorage.removeItem(preferenceKey("repospend.columns"));
+                window.localStorage.removeItem(preferenceKey("repospend.columns.v2"));
               } catch {
                 // Local browser preferences are optional.
               }
@@ -666,7 +765,7 @@ function App() {
           />
         ) : null}
 
-        {!error && data && activeView === "insights" ? <InsightsPage data={data} onNavigate={navigateToView} onReviewUnpricedSessions={() => openSessionsWithSearch("cannot be priced")} /> : null}
+        {!error && data && activeView === "insights" ? <InsightsPage data={data} onNavigate={navigateToView} onReviewUnpricedSessions={() => openSessionsWithSearch("cannot be priced")} onOpenSessionsWithSearch={openSessionsWithSearch} /> : null}
 
         {!error && data && (["agents", "repos", "repoDetail", "models", "sessions", "sessionDetail"].includes(activeView)) &&
           <div className="mt-4"><CapacityStrip key={refreshNonce} onOpen={()=>navigateToView("capacity")} /></div>}
@@ -716,20 +815,26 @@ function App() {
           />
         ) : null}
 
-        {!error && data && activeView === "costLab" ? <CostLabPage query={query} refreshKey={refreshNonce} onOpenSession={openSession} /> : null}
+        {!error && data && activeView === "costLab" ? <CostLabPage initialSection={labSection} activity={loading ? [] : data.agentActivity ?? []} query={query} refreshKey={refreshNonce} onOpenSession={openSession} /> : null}
 
         {!error && data && activeView === "commands" ? <AgentFrictionPage data={data} onOpenRepo={openRepo} onOpenSession={openSession} displaySettings={displaySettings} setDisplaySettings={updateDisplaySettings} /> : null}
 
         {activeView === "capacity" && <Capacity key={refreshNonce} />}
-        {!error && data && activeView === "efficiency" && !loading && <Efficiency onOpenSession={openSession} key={query+":"+refreshNonce} query={query} />}
+        {activeView === "efficiency" && <Efficiency onOpenSession={openSession} generation={refreshNonce} query={query} />}
         {activeView === "rtk" && <>
-          <Reductions onRepo={repo=>setFilters(current=>({...current,repo:[repo]}))} key={query+":"+refreshNonce} query={query} unavailable={<RtkInstallGuide />} />
+          <Reductions onRepo={repo=>setFilters(current=>({...current,repo:[repo]}))} onRefresh={refetchDashboard} key={query+":"+refreshNonce} query={query} unavailable={<RtkInstallGuide />} />
           <GlobalRtk displaySettings={displaySettings} />
         </>}
 
         {!error && data && data.sessions.length > 0 && activeView === "dashboard" ? (
           <div className="mt-4 space-y-4">
             <OverviewKpis data={data} onOpenRepo={openRepo} />
+            <div className="review-controls text-sm">
+              <span>Start with a repository, then open a session to see what drove its usage.</span>
+              {["Weekly changes","Value Index"].map(name=><button key={name} className="text-button" onClick={()=>{
+                navigateToView("costLab"); setLabSection(name);
+              }}>{name === "Weekly changes" ? "Weekly report →" : "Compare model value →"}</button>)}
+            </div>
             {!loading && <ComparePeriod key={query+":"+refreshNonce} data={data} query={query} filters={filters}/>}
             <CapacityStrip key={refreshNonce} onOpen={()=>navigateToView("capacity")} />
             <div className="panel chart-options">
@@ -742,7 +847,7 @@ function App() {
                   options={metricOptions}
                 />
                 <LimitSelect
-                  label="Chart groups"
+                  label="Rows per ranking"
                   value={displaySettings.chartGroupLimit}
                   options={chartLimitOptions}
                   onChange={(value) => updateDisplaySettings({ chartGroupLimit: value })}
@@ -795,13 +900,13 @@ function App() {
             <AgentPanel data={data} compact {...agentActions}/>
             <TopActionsCard data={data} onNavigate={navigateToView} onOpenRepo={openRepo} onOpenSession={openSession} />
 
+            <WasteSignalsSection data={data} onOpenSession={openSession} onOpenSessions={() => navigateToView("sessions")} />
             <details className="panel more-charts"><summary>Repository table and folder details</summary>
             <TopRepositoriesSection data={data} onOpenRepos={() => navigateToView("repos")} onOpenRepo={openRepo} pageSize={displaySettings.tablePageSize} />
             </details>
             <details className="panel more-charts"><summary>Provider breakdown and usage details</summary>
               <SecondaryMetrics summary={data.summary} />
               <SourceBreakdownPanel data={data} />
-              <WasteSignalsSection data={data} onOpenSessions={() => navigateToView("sessions")} />
             </details>
           </div>
         ) : null}
@@ -864,64 +969,17 @@ function FiltersBar({
     }
   };
   const displayedFilters = repoNavigationMode && selectedRepo ? { ...filters, repo: [selectedRepo] } : filters;
-  if (rtkOnly) return <div className="panel flex flex-wrap items-center gap-3 p-3">
-    <DateRangePicker value={rangePreset} onChange={updatePreset} />
-    {rangePreset==="custom" && <>
+  // RTK history only supports date and repository scope, so it keeps the shared bar without the filter drawer.
+  if (rtkOnly) return <div className="panel focus-filters">
+    <div className="scope-row">
+      <DateRangePicker value={rangePreset} onChange={updatePreset} />
+      {filters.repo.length>0&&<button className="button" type="button" onClick={()=>setFilters({...filters,repo:[]})}>Clear {count(filters.repo.length, "repository filter")}</button>}
+    </div>
+    {rangePreset==="custom" && <div className="mt-3 grid gap-3 md:grid-cols-2">
       <DateInput label="From" value={dateInputValue(filters.from)} onChange={value=>setFilters({...filters,from:value})} />
       <DateInput label="To" value={dateInputValue(filters.to)} onChange={value=>setFilters({...filters,to:value})} />
-    </>}
-    {filters.repo.length>0&&<button className="button" onClick={()=>setFilters({...filters,repo:[]})}>Clear {filters.repo.length} repository filters</button>}
+    </div>}
   </div>;
-  if (repoNavigationMode && selectedRepo) {
-    return (
-      <div className="panel repo-compact-filters filter-panel">
-        <div className="repo-compact-filter-row">
-          <DateRangePicker value={rangePreset} onChange={updatePreset} />
-          <FilterDropdown icon={<Bot />} iconKind="source" label="AI providers" values={filters.source} onChange={(value) => toggleFilter("source", value)} options={sources} />
-          <FilterDropdown icon={<LayoutPanelTop />} iconKind="app" label="Apps / surfaces" values={filters.sourceApp} onChange={(value) => toggleFilter("sourceApp", value)} options={sourceApps} collapsedLimit={8} />
-          <FilterDropdown icon={<BrainCircuit />} iconKind="model" label="Model" values={filters.model} onChange={(value) => toggleFilter("model", value)} options={models} collapsedLimit={10} align="end" />
-          <details className="repo-more-filters">
-            <summary>
-              <Settings className="h-4 w-4" aria-hidden />
-              More filters
-            </summary>
-            <div className="repo-more-filter-body">
-              <FilterPillPicker icon={<FolderGit2 />} iconKind="repo" label="Scoped repo / folder" values={[selectedRepo]} onChange={(value) => toggleFilter("repo", value)} options={repos} />
-              {rangePreset === "custom" ? (
-                <div className="repo-custom-dates">
-                  <DateInput label="From" value={dateInputValue(filters.from)} onChange={(value) => setFilters({ ...filters, from: value })} />
-                  <DateInput label="To" value={dateInputValue(filters.to)} onChange={(value) => setFilters({ ...filters, to: value })} />
-                </div>
-              ) : (
-                <div className="text-xs text-slate-500">{rangeLabel(rangePreset, filters)}</div>
-              )}
-              <ActiveFiltersSummary
-                filters={displayedFilters}
-                rangePreset={rangePreset}
-                sources={sources}
-                sourceApps={sourceApps}
-                repos={repos}
-                models={models}
-                onClearValue={(key, value) => {
-                  if (key === "repo") {
-                    onRepoAll?.();
-                    return;
-                  }
-                  setFilters({ ...filters, [key]: filters[key].filter((item) => item !== value) });
-                }}
-                onResetDate={() => {
-                  setRangePreset("last7");
-                  setFilters({ ...filters, ...presetRange("last7") });
-                }}
-                onResetAll={resetFilters}
-              />
-            </div>
-          </details>
-        </div>
-        {rangePreset !== "custom" ? <div className="repo-filter-date-note">{rangeLabel(rangePreset, filters)}</div> : null}
-      </div>
-    );
-  }
   return (
     <div className="panel focus-filters">
       <div className="scope-row">
@@ -964,17 +1022,20 @@ function FiltersBar({
   );
 }
 
+type SearchData = Pick<ApiData, "repos" | "models" | "sessions">;
+const emptySearchData: SearchData = { repos: [], models: [], sessions: [] };
+
 function PageHeader({
   tools,
   view,
-  data,
+  scannedAt,
   filterNotice,
   onRefresh,
   onResetFilters,
 }: {
   tools: React.ReactNode;
   view: ViewKey;
-  data: ApiData | null;
+  scannedAt: string | undefined;
   filterNotice?: string | null;
   onRefresh: () => void;
   onResetFilters: () => void;
@@ -995,23 +1056,23 @@ function PageHeader({
           ) : null}
         </div>
       </div>
-      {view !== "capacity" && <div className="page-header-actions">
-        {!demoNow && view !== "rtk" && <div className="page-header-badge" title={data?.scan.lastScannedAt ? `Last scanned ${formatDateTime(data.scan.lastScannedAt)}` : "Waiting for first scan"}>
+      <div className="page-header-actions">
+        {!demoNow && view !== "rtk" && view !== "capacity" && <div className="page-header-badge" title={scannedAt ? `Last scanned ${formatDateTime(scannedAt)}` : "Waiting for first scan"}>
           <span className="status-dot" />
-          {data?.scan.lastScannedAt ? `Last scan ${formatDateTime(data.scan.lastScannedAt)}` : "Local-first · no telemetry"}
+          {scannedAt ? `Last scan ${formatDateTime(scannedAt)}` : "Local-first · no telemetry"}
         </div>}
         {tools}
-        {!demoNow && <button className="icon-button" onClick={onRefresh} title="Refresh local scan" aria-label="Refresh local scan" type="button">
+        {!demoNow && view !== "capacity" && <button className="icon-button" onClick={onRefresh} title="Refresh local scan" aria-label="Refresh local scan" type="button">
           <RefreshCw className="h-4 w-4" aria-hidden />
         </button>}
-      </div>}
+      </div>
     </header>
   );
 }
 
-function NavButton({ icon, label, active, onClick, badge }: { icon: React.ReactElement; label: string; active: boolean; onClick: () => void; badge?: string | undefined }) {
+function NavButton({ icon, label, active, onClick, badge, badgeLabel = "needing attention" }: { icon: React.ReactElement; label: string; active: boolean; onClick: () => void; badge?: string | undefined; badgeLabel?: string }) {
   return (
-    <button aria-current={active?"page":undefined} aria-label={badge ? `${label}, ${badge} needing attention` : label} className={`nav-item ${active ? "active" : ""}`} onClick={onClick} type="button">
+    <button aria-current={active?"page":undefined} aria-label={badge ? `${label}, ${badge} ${badgeLabel}` : label} className={`nav-item ${active ? "active" : ""}`} onClick={onClick} type="button">
       {React.cloneElement(icon, { className: "h-4 w-4" })}
       <span>{label}</span>
       {badge ? <strong className="nav-badge">{badge}</strong> : null}
@@ -1020,7 +1081,7 @@ function NavButton({ icon, label, active, onClick, badge }: { icon: React.ReactE
 }
 
 type TimelineGranularity = "day" | "hour";
-type TimelineRow = UsageGroup & { chartLabel: string; fullLabel: string; chartValue: number };
+type TimelineRow = UsageGroup & { chartLabel: string; fullLabel: string; chartValue: number | null };
 
 function MetricTimelinePanel({ data, metric }: { data: ApiData; metric: MetricKey }) {
   const fillId = React.useId().replace(/:/g, "");
@@ -1048,10 +1109,15 @@ function MetricTimelinePanel({ data, metric }: { data: ApiData; metric: MetricKe
   return (
     <ChartPanel title={timeline.title} className="overview-chart-panel timeline-chart-panel" actions={agents.length>1&&<button className="button" aria-pressed={grouped} onClick={toggleSplit}>{grouped?"Show total":"Split by agent"}</button>}>
       <div className="timeline-context-row">
-        <TimelineContextItem label="Granularity" value={count(timeline.rows.length, timeline.granularity === "hour" ? "active hour" : "active day")} />
-        <TimelineContextItem label="Peak" value={timeline.peak ? `${timeline.peak.fullLabel} · ${formatTimelineMetric(metric, timeline.peak.chartValue)}` : "No activity"} />
-        <TimelineContextItem label="Average" value={formatTimelineMetric(metric, timeline.averageValue)} />
+        <TimelineContextItem label="Granularity" value={timeline.granularity === "hour" ? count(timeline.activeCount, "active hour") : timeline.activeCount < timeline.rows.length ? `${count(timeline.activeCount, "active day")} of ${count(timeline.rows.length, "day")}` : count(timeline.activeCount, "active day")} />
+        <TimelineContextItem label="Peak" value={timeline.peak ? `${timeline.peak.fullLabel} · ${formatTimelineMetric(metric, timeline.peak.chartValue)}` : timeline.activeCount ? "Not priced" : "No activity"} />
+        <TimelineContextItem label={timeline.partialRows || timeline.unpricedRows ? `Average per priced ${timeline.granularity}` : `Average per active ${timeline.granularity}`} value={formatTimelineMetric(metric, timeline.averageValue)} />
       </div>
+      {timeline.partialRows || timeline.unpricedRows ? (
+        <p className="timeline-coverage-note" role="note">
+          Partial cost coverage: {[timeline.unpricedRows ? `${count(timeline.unpricedRows, `unpriced ${timeline.granularity}`)} shown as gaps` : "", timeline.partialRows ? `${count(timeline.partialRows, timeline.granularity)} ${timeline.partialRows === 1 ? "includes" : "include"} unpriced sessions` : ""].filter(Boolean).join(" · ")}. Gaps are unknown cost, not $0.
+        </p>
+      ) : null}
 
       <ResponsiveContainer width="100%" height={timeline.sparse ? 232 : 248}>
         {grouped ? (
@@ -1068,13 +1134,7 @@ function MetricTimelinePanel({ data, metric }: { data: ApiData; metric: MetricKe
             <CartesianGrid strokeDasharray="3 3" stroke="rgba(148, 163, 184, 0.14)" />
             <XAxis dataKey="chartLabel" angle={timeline.rows.length > 2 ? -18 : 0} textAnchor={timeline.rows.length > 2 ? "end" : "middle"} height={timeline.rows.length > 2 ? 62 : 36} tick={{ fontSize: 12, fill: "#94a3b8" }} />
             <YAxis tickFormatter={(value) => metricTick(metric, Number(value))} width={62} tick={{ fill: "#94a3b8" }} />
-            <Tooltip
-              contentStyle={chartTooltipStyle}
-              labelStyle={chartTooltipLabelStyle}
-              itemStyle={chartTooltipItemStyle}
-              labelFormatter={(_, payload) => payload?.[0]?.payload?.fullLabel ?? ""}
-              formatter={(value) => tooltipMetric(metric, Number(value))}
-            />
+            <Tooltip filterNull={false} content={timelineTooltipContent(metric, (row) => row.fullLabel ?? "")} />
             <Bar isAnimationActive={false} dataKey="chartValue" name={metricName} radius={[5, 5, 0, 0]} minPointSize={positiveBarMinPointSize}>
               {timeline.rows.map((_, index) => (
                 <Cell key={index} fill={colors[index % colors.length]} />
@@ -1092,13 +1152,7 @@ function MetricTimelinePanel({ data, metric }: { data: ApiData; metric: MetricKe
             <CartesianGrid strokeDasharray="3 3" stroke="rgba(148, 163, 184, 0.14)" />
             <XAxis dataKey="chartLabel" tick={{ fontSize: 12, fill: "#94a3b8" }} />
             <YAxis tickFormatter={(value) => metricTick(metric, Number(value))} width={62} tick={{ fill: "#94a3b8" }} />
-            <Tooltip
-              contentStyle={chartTooltipStyle}
-              labelStyle={chartTooltipLabelStyle}
-              itemStyle={chartTooltipItemStyle}
-              labelFormatter={(_, payload) => payload?.[0]?.payload?.fullLabel ?? ""}
-              formatter={(value) => tooltipMetric(metric, Number(value))}
-            />
+            <Tooltip filterNull={false} content={timelineTooltipContent(metric, (row) => row.fullLabel ?? "")} />
             <Legend />
             <Area isAnimationActive={false} type="monotone" dataKey="chartValue" name={metricName} stroke="#2dd4bf" strokeWidth={3} fill={`url(#${fillId})`} fillOpacity={1} dot={{ r: 4, fill: "#0b1424", strokeWidth: 2 }} activeDot={{ r: 5 }} />
           </AreaChart>
@@ -1117,34 +1171,76 @@ function TimelineContextItem({ label, value }: { label: string; value: string })
   );
 }
 
-function buildMetricTimeline(data: ApiData, metric: MetricKey): { title: string; granularity: TimelineGranularity; rows: TimelineRow[]; sparse: boolean; peak: TimelineRow | undefined; averageValue: number } {
+type MetricTimeline = { title: string; granularity: TimelineGranularity; rows: TimelineRow[]; activeCount: number; sparse: boolean; peak: TimelineRow | undefined; averageValue: number | undefined; partialRows: number; unpricedRows: number };
+
+function buildMetricTimeline(data: ApiData, metric: MetricKey): MetricTimeline {
   const dayRows = buildTimelineRows(data.days, metric, "day");
   const hourRows = buildTimelineRows(data.hours, metric, "hour");
-  const useHours = dayRows.length <= 3 && hourRows.length >= 4;
+  const activeDays = dayRows.filter((row) => row.sessionCount > 0).length;
+  const useHours = activeDays <= 3 && hourRows.length >= 4;
   const granularity: TimelineGranularity = useHours ? "hour" : "day";
   const rows = useHours ? hourRows : dayRows;
-  const peak = [...rows].sort((a, b) => b.chartValue - a.chartValue)[0];
-  const averageValue = rows.length ? rows.reduce((sum, row) => sum + row.chartValue, 0) / rows.length : 0;
-  const title = useHours ? `${metricLabel(metric)} by active hour` : rows.length <= 3 ? `${metricLabel(metric)} by active day` : `${metricLabel(metric)} over time`;
-  return { title, granularity, rows, sparse: useHours || rows.length <= 3, peak, averageValue };
+  const active = rows.filter((row) => row.sessionCount > 0);
+  const valued = active.filter((row) => row.chartValue !== null);
+  const peak = [...valued].sort((a, b) => (b.chartValue ?? 0) - (a.chartValue ?? 0))[0];
+  // Averages use only buckets with a value: unpriced days are unknown, not free.
+  const averageValue = valued.length ? valued.reduce((sum, row) => sum + (row.chartValue ?? 0), 0) / valued.length : undefined;
+  const isCost = metric === "estimatedCostUsd";
+  const partialRows = isCost ? active.filter((row) => row.chartValue !== null && row.unknownCostSessions > 0).length : 0;
+  const unpricedRows = isCost ? active.length - valued.length : 0;
+  const title = useHours ? `${metricLabel(metric)} by active hour` : rows.length <= 3 ? `${metricLabel(metric)} by day` : `${metricLabel(metric)} over time`;
+  return { title, granularity, rows, activeCount: active.length, sparse: useHours || rows.length <= 3, peak, averageValue, partialRows, unpricedRows };
 }
 
 function buildTimelineRows(groups: UsageGroup[], metric: MetricKey, granularity: TimelineGranularity): TimelineRow[] {
-  return [...groups]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((group) => ({
-      ...group,
-      chartLabel: granularity === "hour" ? formatHourBucket(group.id, "short") : formatDayBucket(group.id, "short"),
-      fullLabel: granularity === "hour" ? formatHourBucket(group.id, "long") : formatDayBucket(group.id, "long"),
-      chartValue: timelineMetricValue(group, metric),
-    }));
+  const sorted = [...groups].sort((a, b) => a.id.localeCompare(b.id));
+  // Hours stay active-only (the chart says so); days get empty calendar days so spacing is honest.
+  const rows = granularity === "day" ? fillDayGaps(sorted, emptyUsageGroup) : sorted;
+  return rows.map((group) => ({
+    ...group,
+    chartLabel: granularity === "hour" ? formatHourBucket(group.id, "short") : formatDayBucket(group.id, "short"),
+    fullLabel: granularity === "hour" ? formatHourBucket(group.id, "long") : formatDayBucket(group.id, "long"),
+    chartValue: timelineMetricValue(group, metric),
+  }));
 }
 
-function timelineMetricValue(group: UsageGroup, metric: MetricKey): number {
-  return metric === "estimatedCostUsd" ? group.estimatedCostUsd ?? 0 : group[metric];
+function emptyUsageGroup(id: string): UsageGroup {
+  return { id, label: id, estimatedCostUsd: 0, knownCostSessions: 0, unknownCostSessions: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, sessionCount: 0, messageCount: 0, warnings: [] };
 }
 
-function formatTimelineMetric(metric: MetricKey, value: number): string {
+function timelineMetricValue(group: UsageGroup, metric: MetricKey): number | null {
+  if (metric !== "estimatedCostUsd") return group[metric];
+  if (group.sessionCount === 0) return 0;
+  return group.knownCostSessions > 0 ? group.estimatedCostUsd ?? null : null;
+}
+
+type TimelineTooltipRow = { id?: string; fullLabel?: string; unknownCostSessions?: number };
+
+// Recharts drops null values before calling a formatter, so unpriced buckets need their own content renderer.
+function timelineTooltipContent(metric: MetricKey, label: (row: TimelineTooltipRow) => string) {
+  return function TimelineTooltipContent({ active, payload }: TooltipProps<ValueType, NameType>) {
+    const item = payload?.[0];
+    const row = item?.payload as TimelineTooltipRow | undefined;
+    if (!active || !item || !row) return null;
+    const [value, name] = timelineTooltip(metric, item.value, row);
+    return (
+      <div className="timeline-tooltip" style={{ ...chartTooltipStyle, padding: "8px 10px" }}>
+        <p style={chartTooltipLabelStyle}>{label(row)}</p>
+        <p style={chartTooltipItemStyle}>{name}: {value}</p>
+      </div>
+    );
+  };
+}
+
+function timelineTooltip(metric: MetricKey, value: unknown, row: TimelineTooltipRow | undefined): [string, string] {
+  if (metric !== "estimatedCostUsd") return tooltipMetric(metric, Number(value)) as [string, string];
+  if (value === null || value === undefined) return ["Not priced", metricLabel(metric)];
+  const unpriced = row?.unknownCostSessions ?? 0;
+  return [`${moneyExact(Number(value))}${unpriced ? ` · partial, ${count(unpriced, "unpriced session")}` : ""}`, metricLabel(metric)];
+}
+
+function formatTimelineMetric(metric: MetricKey, value: number | null | undefined): string {
+  if (value === null || value === undefined) return metric === "estimatedCostUsd" ? "Not priced" : "—";
   return metric === "estimatedCostUsd" ? money(value) : tokens(Math.round(value));
 }
 
@@ -1405,7 +1501,7 @@ function DataHealthCard({ data, onOpenSettings }: { data: ApiData; onOpenSetting
           <Info className="mt-1 h-5 w-5 text-teal" aria-hidden />
           <div>
             <h2>Data Health</h2>
-            <p>{demoNow ? "These checks cover fictional sessions only." : "RepoSpend reads local logs only. No telemetry, no cloud sync, no login."}</p>
+            <p>{demoNow ? "These checks cover fictional sessions only." : "Usage scans read local logs only. No telemetry, no cloud sync, no login."}</p>
           </div>
         </div>
         <button className="button" type="button" onClick={onOpenSettings}>View data sources</button>
@@ -2037,17 +2133,17 @@ function RepoTable({
   const peakTokens = repos.reduce((n,r)=>Math.max(n,r.totalTokens),1);
   return (
     <div className="table-wrap">
-      <table className={compact ? "compact-table repo-table" : "repo-table"}>
+      <table className={`${compact ? "compact-table " : ""}repo-table table-cards`}>
         <thead>
           <tr>
             <SortableTh label="Repo / folder" column="repo" sort={sort} setSort={setSort} />
             <SortableTh label="API-equivalent cost" column="cost" sort={sort} setSort={setSort} />
             <SortableTh label="Total tokens" column="tokens" sort={sort} setSort={setSort} />
             <SortableTh label="Sessions" column="sessions" sort={sort} setSort={setSort} />
-            {!compact ? <SortableTh label="Total input" column="input" sort={sort} setSort={setSort} /> : null}
-            {!compact ? <SortableTh label="Cached input" column="cached" sort={sort} setSort={setSort} /> : null}
-            {!compact ? <SortableTh label="Output" column="output" sort={sort} setSort={setSort} /> : null}
-            {!compact ? <SortableTh label="Reasoning" column="reasoning" sort={sort} setSort={setSort} /> : null}
+            {!compact ? <SortableTh label="Total input" column="input" sort={sort} setSort={setSort} className="col-detail" /> : null}
+            {!compact ? <SortableTh label="Cached input" column="cached" sort={sort} setSort={setSort} className="col-detail" /> : null}
+            {!compact ? <SortableTh label="Output" column="output" sort={sort} setSort={setSort} className="col-detail" /> : null}
+            {!compact ? <SortableTh label="Reasoning" column="reasoning" sort={sort} setSort={setSort} className="col-detail" /> : null}
             <SortableTh label="Files edited" column="files" sort={sort} setSort={setSort} />
             <SortableTh label="Tokens per edit" column="roi" sort={sort} setSort={setSort} />
             {!compact ? <SortableTh label="Cache hit" column="cache" sort={sort} setSort={setSort} /> : null}
@@ -2056,26 +2152,24 @@ function RepoTable({
         </thead>
         <tbody>
           {pager.items.map((repo) => (
+            // The name button is the row's keyboard target, so the cost popover is never nested inside another control.
             <tr
               key={repo.id}
               onClick={() => onSelect(repo.id)}
-              onKeyDown={(event) => activateClickableRow(event, () => onSelect(repo.id))}
               className={`clickable-row ${selectedRepo === repo.id ? "selected" : ""}`}
-              role="button"
-              tabIndex={0}
             >
-              <td className="font-medium"><RepoLabel name={repo.label} verified={repo.verified === true} />{!compact && <DailyTrend days={repo.days??[]} axis={trendAxis}/>}</td>
-              <td><CostValue value={repo.estimatedCostUsd} breakdown={repo} /></td>
-              <td><TokenValue value={repo.totalTokens} showUnit={false} /><span aria-hidden className="repo-meter" style={{width:(100*repo.totalTokens/peakTokens)+"%"}} /></td>
-              <td><CountValue value={repo.sessionCount} noun="session" showUnit={false} /></td>
-              {!compact ? <td><TokenValue value={repo.inputTokens} showUnit={false} /></td> : null}
-              {!compact ? <td><TokenValue value={repo.cachedInputTokens} showUnit={false} /></td> : null}
-              {!compact ? <td><TokenValue value={repo.outputTokens} showUnit={false} /></td> : null}
-              {!compact ? <td><TokenValue value={repo.reasoningTokens} showUnit={false} /></td> : null}
-              <td><CountValue value={repo.fileEditCount} noun="file" showUnit={false} /></td>
-              <td><TokenIntensityValue label={repo.tokenRoiLabel} title={repo.tokenRoiTitle} /></td>
-              {!compact ? <td><PercentValue value={repo.inputTokens ? repo.cachedInputTokens / repo.inputTokens : 0} /></td> : null}
-              <td><RepoWarningBadges warnings={repo.warnings} commandIssueCount={repo.failedCommandCount} /></td>
+              <td className="font-medium"><button className="row-link-button" type="button" aria-current={selectedRepo === repo.id ? "true" : undefined}><RepoLabel name={repo.label} verified={repo.verified === true} /></button>{!compact && <DailyTrend days={repo.days??[]} axis={trendAxis}/>}</td>
+              <td data-label="API-equivalent cost"><CostValue value={repo.estimatedCostUsd} breakdown={repo} /></td>
+              <td data-label="Total tokens"><TokenValue value={repo.totalTokens} showUnit={false} /><span aria-hidden className="repo-meter" style={{width:(100*repo.totalTokens/peakTokens)+"%"}} /></td>
+              <td data-label="Sessions"><CountValue value={repo.sessionCount} noun="session" showUnit={false} /></td>
+              {!compact ? <td className="col-detail" data-label="Total input"><TokenValue value={repo.inputTokens} showUnit={false} /></td> : null}
+              {!compact ? <td className="col-detail" data-label="Cached input"><TokenValue value={repo.cachedInputTokens} showUnit={false} /></td> : null}
+              {!compact ? <td className="col-detail" data-label="Output"><TokenValue value={repo.outputTokens} showUnit={false} /></td> : null}
+              {!compact ? <td className="col-detail" data-label="Reasoning"><TokenValue value={repo.reasoningTokens} showUnit={false} /></td> : null}
+              <td data-label="Files edited"><CountValue value={repo.fileEditCount} noun="file" showUnit={false} /></td>
+              <td data-label="Tokens per edit"><TokenIntensityValue label={repo.tokenRoiLabel} title={repo.tokenRoiTitle} /></td>
+              {!compact ? <td data-label="Cache hit"><PercentValue value={repo.inputTokens ? repo.cachedInputTokens / repo.inputTokens : 0} /></td> : null}
+              <td data-label="Warnings"><RepoWarningBadges warnings={repo.warnings} commandIssueCount={repo.failedCommandCount} /></td>
             </tr>
           ))}
         </tbody>
@@ -2265,7 +2359,7 @@ function RepoRecordHeader({
         <p>{count(repo.sessionCount, "session")} · {count(repo.fileEditCount, "file")} edited · {tokens(repo.totalTokens)}</p>
         <p className={`repo-record-issue ${primaryIssue ? `repo-record-issue-${primaryIssue.tone}` : "repo-record-issue-good"}`}>
           {primaryIssue ? <TriangleAlert className="h-4 w-4" aria-hidden /> : <Info className="h-4 w-4" aria-hidden />}
-          <span>{primaryIssue ? `${primaryIssue.title}: ${primaryIssue.detail}` : "No major review item detected in this filtered view."}</span>
+          <span>{primaryIssue ? `${primaryIssue.title}: ${primaryIssue.detail}` : "No data-quality or command warnings in this filtered view."}</span>
         </p>
       </div>
       <dl className="repo-record-stats" aria-label="Repo summary">
@@ -2323,48 +2417,32 @@ function RepoAttentionCard({
       </div>
       {hasReviewItems ? (
         <div className="repo-attention-list">
-          <div className={`repo-attention-row ${repo.failedCommandCount > 0 ? "attention-critical" : "attention-good"}`}>
-            <span className="attention-step">1</span>
-            <TriangleAlert className="h-4 w-4" aria-hidden />
-            <div>
-              <strong>{repo.failedCommandCount > 0 ? `Review ${count(repo.failedCommandCount, "possible failed command")}` : "No possible failed commands"}</strong>
-              <span>{repo.failedCommandCount > 0 ? "Start here because command failures are the clearest friction signal." : "No command review needed in this filtered view."}</span>
-            </div>
-            <button className="button compact-button" type="button" onClick={() => onSelectTab("commands")} disabled={repo.failedCommandCount === 0}>Commands</button>
-          </div>
-          {topSession ? (
-            <div className={`repo-attention-row ${concentration.extreme ? "attention-warning" : ""}`}>
-              <span className="attention-step">2</span>
-              <CircleDollarSign className="h-4 w-4" aria-hidden />
+          {/* Steps are numbered from what is shown, real issues first; a clean command check is a footnote. */}
+          {[
+            repo.failedCommandCount > 0 && { key: "commands", tone: "attention-critical", icon: <TriangleAlert className="h-4 w-4" aria-hidden />,
+              title: <>Review {count(repo.failedCommandCount, "possible failed command")}</>, detail: "Start here because command failures are the clearest friction signal.",
+              action: <button className="button compact-button" type="button" onClick={() => onSelectTab("commands")}>Commands</button> },
+            topSession && { key: "session", tone: concentration.extreme ? "attention-warning" : "", icon: <CircleDollarSign className="h-4 w-4" aria-hidden />,
+              title: <>Open top cost session <CostValue value={topSession.estimatedCostUsd} session={topSession} /></>, detail: sessionDisplayTitle(topSession),
+              action: <button className="button compact-button" type="button" onClick={() => onOpenSession?.(topSession.id)}>Open</button> },
+            pricingCount > 0 && { key: "pricing", tone: "attention-warning", icon: <Calculator className="h-4 w-4" aria-hidden />,
+              title: count(pricingCount, "pricing gap"), detail: "Some API-equivalent costs need token splits, model metadata, or pricing coverage.",
+              action: <button className="button compact-button" type="button" onClick={() => onSelectTab("metadata")}>Details</button> },
+            dataNoteCount > 0 && { key: "data", tone: "attention-info", icon: <Info className="h-4 w-4" aria-hidden />,
+              title: count(dataNoteCount, "data note"), detail: "Local log caveats explain how RepoSpend interpreted this activity.",
+              action: <button className="button compact-button" type="button" onClick={() => onSelectTab("metadata")}>Metadata</button> },
+          ].filter((row) => !!row).map((row, index) => (
+            <div key={row.key} className={`repo-attention-row ${row.tone}`}>
+              <span className="attention-step">{index + 1}</span>
+              {row.icon}
               <div>
-                <strong>Open top cost session <CostValue value={topSession.estimatedCostUsd} session={topSession} /></strong>
-                <span title={sessionDisplayTitle(topSession)}>{sessionDisplayTitle(topSession)}</span>
+                <strong>{row.title}</strong>
+                <span title={row.detail}>{row.detail}</span>
               </div>
-              <button className="button compact-button" type="button" onClick={() => onOpenSession?.(topSession.id)}>Open</button>
+              {row.action}
             </div>
-          ) : null}
-          {pricingCount > 0 ? (
-            <div className="repo-attention-row attention-warning">
-              <span className="attention-step">{topSession ? "3" : "2"}</span>
-              <Calculator className="h-4 w-4" aria-hidden />
-              <div>
-                <strong>{count(pricingCount, "pricing gap")}</strong>
-                <span>Some API-equivalent costs need token splits, model metadata, or pricing coverage.</span>
-              </div>
-              <button className="button compact-button" type="button" onClick={() => onSelectTab("metadata")}>Details</button>
-            </div>
-          ) : null}
-          {dataNoteCount > 0 ? (
-            <div className="repo-attention-row attention-info">
-              <span className="attention-step">{topSession || pricingCount > 0 ? "4" : "2"}</span>
-              <Info className="h-4 w-4" aria-hidden />
-              <div>
-                <strong>{count(dataNoteCount, "data note")}</strong>
-                <span>Local log caveats explain how RepoSpend interpreted this activity.</span>
-              </div>
-              <button className="button compact-button" type="button" onClick={() => onSelectTab("metadata")}>Metadata</button>
-            </div>
-          ) : null}
+          ))}
+          {repo.failedCommandCount === 0 ? <p className="detail-muted px-[14px] py-3 text-sm">No possible failed commands in this filtered view.</p> : null}
         </div>
       ) : <p className="success-state">No review items detected in this filtered view.</p>}
     </section>
@@ -2406,6 +2484,8 @@ function RepoFactsCard({ concentration, topModel, warningDetails, onSelectTab }:
 function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: Session[] }) {
   const modelRows = repoModelBreakdown(sessions, repo);
   const dayRows = repoDailyBreakdown(sessions, repo.days);
+  const unpricedDays = dayRows.filter((row) => row.sessionCount > 0 && row.estimatedCostUsd === null).length;
+  const partialDays = dayRows.filter((row) => row.estimatedCostUsd !== null && row.unknownCostSessions > 0).length;
   const topModel = modelRows[0];
   return (
     <section className="repo-overview-usage-section">
@@ -2429,13 +2509,18 @@ function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: S
       </div>
       <div className="grid gap-4 xl:grid-cols-[1.1fr_0.9fr]">
         <ChartPanel title="Estimated API-equivalent cost over time">
+          {unpricedDays || partialDays ? (
+            <p className="chart-coverage-note" role="note">
+              Partial cost coverage: {[unpricedDays ? `${count(unpricedDays, "unpriced day")} shown as gaps` : "", partialDays ? `${count(partialDays, "day")} ${partialDays === 1 ? "includes" : "include"} unpriced sessions` : ""].filter(Boolean).join(" · ")}. Gaps are unknown cost, not $0.
+            </p>
+          ) : null}
           <ResponsiveContainer width="100%" height={260}>
             <LineChart data={dayRows}>
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(148, 163, 184, 0.14)" />
-              <XAxis dataKey="label" tick={{ fontSize: 12, fill: "#94a3b8" }} />
+              <XAxis dataKey="id" tickFormatter={(value) => formatDayBucket(String(value), "short")} tick={{ fontSize: 12, fill: "#94a3b8" }} />
               <YAxis tickFormatter={(value) => currencyCompact(Number(value))} width={62} tick={{ fill: "#94a3b8" }} />
-              <Tooltip contentStyle={chartTooltipStyle} labelStyle={chartTooltipLabelStyle} itemStyle={chartTooltipItemStyle} formatter={(value) => money(Number(value))} />
-              <Line isAnimationActive={false} type="monotone" dataKey="estimatedCostUsd" name="Estimated cost" stroke="#6d5dfc" strokeWidth={2} dot={false} />
+              <Tooltip filterNull={false} content={timelineTooltipContent("estimatedCostUsd", (row) => formatDayBucket(row.id ?? "", "long"))} />
+              <Line isAnimationActive={false} type="monotone" dataKey="estimatedCostUsd" name="Estimated cost" stroke="#6d5dfc" strokeWidth={2} dot={dayRows.length <= 31 || unpricedDays > 0 ? { r: 2.5 } : false} />
             </LineChart>
           </ResponsiveContainer>
         </ChartPanel>
@@ -2451,7 +2536,7 @@ function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: S
           </ResponsiveContainer>
         </ChartPanel>
       </div>
-      <div className="grid gap-4 xl:grid-cols-2">
+      <div className="grid gap-4">
         <div className="detail-card">
           <h3>Model cost drivers</h3>
           <div className="repo-model-list">
@@ -2464,12 +2549,8 @@ function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: S
             {!modelRows.length ? <p className="text-sm text-slate-600">No model breakdown is available.</p> : null}
           </div>
         </div>
-        <div className="detail-card">
-          <h3>Cost driver explanation</h3>
-          <p className="mt-2 text-sm text-slate-600">{repoCostDriverExplanation(repo, modelRows[0])}</p>
-          <p className="mt-3 text-xs text-slate-500">Estimated API-equivalent cost is not your actual subscription bill.</p>
-        </div>
       </div>
+      <p className="text-xs text-slate-500">Estimated API-equivalent cost is not your actual subscription bill.</p>
     </section>
   );
 }
@@ -2499,8 +2580,8 @@ function TopSessionsToReviewCard({ sessions, compact = false, onOpenSession }: {
     <div className="repo-basic-panel overflow-hidden">
       <div className="panel-heading">
         <div>
-          <h2>Top sessions to review</h2>
-          <p className="text-sm text-slate-600">{compact ? "The three sessions most worth opening first." : "Picked by cost, duration, outcome, possible failed commands, and unusual token volume."}</p>
+          <h2>Sessions worth opening</h2>
+          <p className="text-sm text-slate-600">{compact ? `${sessions.length === 1 ? "The session" : `The ${sessions.length} sessions`} most worth opening first.` : "Picked by cost, duration, outcome, possible failed commands, and unusual token volume."}</p>
         </div>
       </div>
       <div className="repo-review-list">
@@ -2514,7 +2595,7 @@ function TopSessionsToReviewCard({ sessions, compact = false, onOpenSession }: {
               <span><CostValue value={session.estimatedCostUsd} session={session} /></span>
               {!compact ? <span><TokenValue value={session.totalTokens} /></span> : null}
               {!compact ? <span>{formatDuration(session.durationMs)}</span> : null}
-              <OutcomeBadge outcome={session.sessionOutcome} />
+              {outcomeLabel(session.sessionOutcome) !== "Unknown" ? <OutcomeBadge outcome={session.sessionOutcome} /> : null}
               <button className="button" type="button" onClick={() => onOpenSession?.(session.id)}>
                 <ExternalLink className="h-4 w-4" aria-hidden />
                 Open
@@ -2522,7 +2603,7 @@ function TopSessionsToReviewCard({ sessions, compact = false, onOpenSession }: {
             </div>
           </div>
         ))}
-        {!sessions.length ? <p className="p-4 text-sm text-slate-600">No sessions need review in this filtered view.</p> : null}
+        {!sessions.length ? <p className="p-4 text-sm text-slate-600">No sessions in this filtered view.</p> : null}
       </div>
     </div>
   );
@@ -2572,6 +2653,9 @@ function repoWarningDetail(warning: string): RepoWarningDetail {
   };
   if (normalized === "unknown_request_context" || normalized.startsWith("unknown_pricing_model:")) {
     return { key: warning, title: normalized === "unknown_request_context" ? "Missing request lengths" : "Unpriced request model", detail: readableWarning(warning), category: "pricing", categoryLabel: "Pricing incomplete", tone: "warning", actionLabel: "Pricing review" };
+  }
+  if (normalized.startsWith("free_model:")) {
+    return { ...fallback, title: "Free model", category: "pricing", categoryLabel: "Pricing note", actionLabel: "Pricing review" };
   }
   if (normalized.startsWith("inherited_pricing:")) {
     return { ...fallback, title: "Inherited rate", category: "pricing", categoryLabel: "Pricing assumption", actionLabel: "Pricing review" };
@@ -2850,20 +2934,26 @@ function SessionsTable({
   const pager = usePagination(sortedSessions, pageSize);
   const hasColumn = React.useCallback((column: SessionColumnKey) => visibleColumns.includes(column), [visibleColumns]);
   const costOutlierThreshold = React.useMemo(() => sessionCostOutlierThreshold(sessions), [sessions]);
+  // Identical titles (retries, "continue") get their short id so each row stays identifiable.
+  const titleCounts = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const session of pager.items) counts.set(sessionDisplayTitle(session), (counts.get(sessionDisplayTitle(session)) ?? 0) + 1);
+    return counts;
+  }, [pager.items]);
   return (
     <div className="table-wrap">
-      <table className={`sessions-table ${compact ? "compact-table" : ""}`}>
+      <table className={`sessions-table session-cards ${compact ? "compact-table" : ""}`}>
         <thead>
           <tr>
             <SortableTh label="Session" column="session" sort={sort} setSort={setSort} />
             <SortableTh label="API-equivalent cost" column="cost" sort={sort} setSort={setSort} />
-            <SortableTh label="Total" column="tokens" sort={sort} setSort={setSort} />
+            <SortableTh label="Tokens" column="tokens" sort={sort} setSort={setSort} />
             {!compact ? <SortableTh label="Repo / folder" column="repo" sort={sort} setSort={setSort} /> : null}
-            {!compact ? <SortableTh label="Provider / app/surface" column="app" sort={sort} setSort={setSort} /> : null}
+            {!compact ? <SortableTh label="Agent" column="app" sort={sort} setSort={setSort} /> : null}
             <SortableTh label="Model" column="model" sort={sort} setSort={setSort} />
-            <th>Outcome</th>
             <SortableTh label="Started" column="started" sort={sort} setSort={setSort} />
-            <SortableTh label="Duration" column="duration" sort={sort} setSort={setSort} />
+            {hasColumn("outcome") ? <th>Outcome</th> : null}
+            {hasColumn("duration") ? <SortableTh label="Duration" column="duration" sort={sort} setSort={setSort} /> : null}
             {!compact && hasColumn("input") ? <SortableTh label="Total input" column="input" sort={sort} setSort={setSort} /> : null}
             {!compact && hasColumn("cached") ? <SortableTh label="Cached" column="cached" sort={sort} setSort={setSort} /> : null}
             {!compact && hasColumn("output") ? <SortableTh label="Output" column="output" sort={sort} setSort={setSort} /> : null}
@@ -2880,39 +2970,49 @@ function SessionsTable({
           </tr>
         </thead>
         <tbody>
-          {pager.items.map((session) => (
+          {pager.items.map((session) => {
+            const title = sessionDisplayTitle(session);
+            const full = sessionFullTitle(session);
+            const app = session.sourceApp || surfaceLabel(session.detectedSurface);
+            const surface = sessionSurfaceLabel(session);
+            const duplicate = (titleCounts.get(title) ?? 0) > 1;
+            // Rows sharing a title are told apart by their short id, for screen readers too.
+            const metaId = `session-meta-${session.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+            return (
             <tr
               key={session.id}
               onClick={() => onSelectSession?.(session.id)}
-              onKeyDown={onSelectSession ? (event) => activateClickableRow(event, () => onSelectSession(session.id)) : undefined}
               className={`${selectedSessionId === session.id ? "selected" : ""} ${isCostOutlier(session, costOutlierThreshold) ? "cost-outlier-row" : ""} ${onSelectSession ? "clickable-row" : ""}`}
-              role={onSelectSession ? "button" : undefined}
-              tabIndex={onSelectSession ? 0 : undefined}
             >
-              <td className="session-title-first font-medium" title={sessionDisplayTitle(session)}>{sessionDisplayTitle(session)}</td>
-              <td><CostValue value={session.estimatedCostUsd} session={session} /></td>
-              <td><TokenValue value={session.totalTokens} showUnit={false} /></td>
-              {!compact ? <td><RepoLabel name={session.repoName} verified={sessionIsRepoVerified(session)} /></td> : null}
-              {!compact ? <td><div className="source-app-cell"><SourceBadge source={session.sourceClient} /><AppLabel app={session.sourceApp} surface={session.detectedSurface} /></div></td> : null}
-              <td><ModelLabel model={sessionDisplayModel(session)} /></td>
-              <td><OutcomeBadge outcome={session.sessionOutcome} /></td>
-              <td>{session.startedAt ? session.startedAt.slice(0, 10) : "Unknown"}</td>
-              <td>{formatDuration(session.durationMs)}</td>
-              {!compact && hasColumn("input") ? <td><TokenValue value={session.inputTokens} showUnit={false} /></td> : null}
-              {!compact && hasColumn("cached") ? <td><TokenValue value={session.cachedInputTokens} showUnit={false} /></td> : null}
-              {!compact && hasColumn("output") ? <td><TokenValue value={session.outputTokens} showUnit={false} /></td> : null}
-              {!compact && hasColumn("reasoning") ? <td><TokenValue value={session.reasoningTokens} showUnit={false} /></td> : null}
-              {hasColumn("messages") ? <td><CountValue value={session.messageCount} noun="message" showUnit={false} /></td> : null}
-              {hasColumn("prompts") ? <td><CountValue value={session.userPromptCount ?? 0} noun="prompt" showUnit={false} /></td> : null}
-              {hasColumn("commands") ? <td><CountValue value={session.shellCommandCount ?? 0} noun="command" showUnit={false} /></td> : null}
-              {hasColumn("commandIssues") ? <td><CountValue value={importantCommandFailures(session)} noun="issue" showUnit={false} /></td> : null}
-              {hasColumn("edits") ? <td><CountValue value={session.fileEditCount ?? 0} noun="edit" showUnit={false} /></td> : null}
-              {hasColumn("parse") ? <td><Badge label={session.parseStatus ?? "unknown"} title={(session.parseErrors ?? []).join("\n") || "No parse errors"} /></td> : null}
-              {!compact && hasColumn("tokenMethod") ? <td><Badge label={aggregationMethodLabel(session.tokenAggregationMethod ?? "unknown")} /></td> : null}
-              {!compact && hasColumn("confidence") ? <td><Badge label={session.tokenConfidence ?? "low"} /></td> : null}
-              {!compact && hasColumn("checkpoints") ? <td><CountValue value={session.tokenSnapshotCount ?? 0} noun="checkpoint" showUnit={false} /></td> : null}
+              <td className="session-title-first" title={full.length > 600 ? full.slice(0, 600) + "…" : full}>
+                {/* The row is clickable for pointers; this button is the keyboard and screen reader target. */}
+                {onSelectSession ? <button type="button" className="session-title-link" aria-describedby={duplicate ? metaId : undefined}>{title}</button> : <span className="session-title-link">{title}</span>}
+                {duplicate ? <small className="session-title-meta" id={metaId}>{sessionShortId(session.id)}</small> : null}
+              </td>
+              <td data-label="API-equivalent cost"><CostValue value={session.estimatedCostUsd} session={session} /></td>
+              <td data-label="Tokens"><TokenValue value={session.totalTokens} showUnit={false} /></td>
+              {!compact ? <td className="session-repo-cell" data-label="Repo / folder"><RepoLabel name={session.repoName} verified={sessionIsRepoVerified(session)} truncate /></td> : null}
+              {!compact ? <td className="session-wrap-cell" data-label="Agent"><span className="agent-cell" title={app === "Unknown" ? sourceLabel(session.sourceClient) : app}><SourceBadge source={session.sourceClient} />{surface ? <small>{surface}</small> : null}</span></td> : null}
+              <td className="session-wrap-cell" data-label="Model"><SessionModelLabel session={session} /></td>
+              <td className="session-wrap-cell" data-label="Started" title={formatDateTime(session.startedAt)}>{formatShortDateTime(session.startedAt, demoNow ? new Date(demoNow) : undefined)}</td>
+              {hasColumn("outcome") ? <td data-label="Outcome"><OutcomeBadge outcome={session.sessionOutcome} /></td> : null}
+              {hasColumn("duration") ? <td data-label="Duration">{formatDuration(session.durationMs)}</td> : null}
+              {!compact && hasColumn("input") ? <td data-label="Total input"><TokenValue value={session.inputTokens} showUnit={false} /></td> : null}
+              {!compact && hasColumn("cached") ? <td data-label="Cached"><TokenValue value={session.cachedInputTokens} showUnit={false} /></td> : null}
+              {!compact && hasColumn("output") ? <td data-label="Output"><TokenValue value={session.outputTokens} showUnit={false} /></td> : null}
+              {!compact && hasColumn("reasoning") ? <td data-label="Reasoning"><TokenValue value={session.reasoningTokens} showUnit={false} /></td> : null}
+              {hasColumn("messages") ? <td data-label="Messages"><CountValue value={session.messageCount} noun="message" showUnit={false} /></td> : null}
+              {hasColumn("prompts") ? <td data-label="Prompts"><CountValue value={session.userPromptCount ?? 0} noun="prompt" showUnit={false} /></td> : null}
+              {hasColumn("commands") ? <td data-label="Commands"><CountValue value={session.shellCommandCount ?? 0} noun="command" showUnit={false} /></td> : null}
+              {hasColumn("commandIssues") ? <td data-label="Possible failed commands"><CountValue value={importantCommandFailures(session)} noun="issue" showUnit={false} /></td> : null}
+              {hasColumn("edits") ? <td data-label="Edits"><CountValue value={session.fileEditCount ?? 0} noun="edit" showUnit={false} /></td> : null}
+              {hasColumn("parse") ? <td data-label="Parse"><Badge label={session.parseStatus ?? "unknown"} title={(session.parseErrors ?? []).join("\n") || "No parse errors"} /></td> : null}
+              {!compact && hasColumn("tokenMethod") ? <td data-label="Token method"><Badge label={aggregationMethodLabel(session.tokenAggregationMethod ?? "unknown")} /></td> : null}
+              {!compact && hasColumn("confidence") ? <td data-label="Confidence"><Badge label={session.tokenConfidence ?? "low"} /></td> : null}
+              {!compact && hasColumn("checkpoints") ? <td data-label="Checkpoints"><CountValue value={session.tokenSnapshotCount ?? 0} noun="checkpoint" showUnit={false} /></td> : null}
             </tr>
-          ))}
+            );
+          })}
         </tbody>
       </table>
       <PaginationControls
@@ -2932,8 +3032,10 @@ function SessionDetailPanel({ session, initialTab = "overview" }: { session: Ses
   const [timelineSearch, setTimelineSearch] = React.useState("");
   const [timelineRole, setTimelineRole] = React.useState<TimelineRoleFilter>("all");
   const [expandedTimelineItems, setExpandedTimelineItems] = React.useState<Set<string>>(() => new Set());
+  const [titleOpen, setTitleOpen] = React.useState(false);
 
   React.useEffect(() => {
+    setTitleOpen(false);
     setActiveTab(initialTab);
     setTimelineSearch("");
     setTimelineRole("all");
@@ -2948,6 +3050,7 @@ function SessionDetailPanel({ session, initialTab = "overview" }: { session: Ses
       </div>
     );
   }
+  const originalTitle = sessionTitleSource(session);
   const positives = sessionPositiveSignals(session);
   const concerns = sessionConcernSignals(session);
   const importantIssues = (session.commandIssueSamples ?? []).filter((issue) => issue.severity === "critical" || issue.severity === "warning");
@@ -2979,12 +3082,17 @@ function SessionDetailPanel({ session, initialTab = "overview" }: { session: Ses
     <div className="panel session-detail-panel overflow-hidden">
       <div className="session-detail-heading">
         <div>
-          <div className="session-detail-eyebrow">Session summary</div>
+          <div className="session-detail-eyebrow">Session · {session.repoName} · {formatDateTime(session.startedAt)}</div>
           <h2 title={sessionDisplayTitle(session)}>{sessionDisplayTitle(session)}</h2>
+          {originalTitle && originalTitle !== sessionDisplayTitle(session) ? (
+            <button type="button" className="text-button" aria-expanded={titleOpen} aria-controls="session-original-title" onClick={() => setTitleOpen(!titleOpen)}>
+              {titleOpen ? "Hide original" : `Show original · ${countExact(originalTitle.length, "character")}`}
+            </button>
+          ) : null}
+          {titleOpen ? <pre id="session-original-title" className="session-original-title">{originalTitle}</pre> : null}
           <div className="session-summary-meta">
-            <OutcomeBadge outcome={session.sessionOutcome} />
             <span>{sourceLabel(session.sourceClient)}</span>
-            <span>{session.sourceApp || surfaceLabel(session.detectedSurface)}</span>
+            {sessionSurfaceLabel(session) ? <span>{sessionSurfaceLabel(session)}</span> : null}
             <span>{formatDuration(session.durationMs)}</span>
             <span>{money(session.estimatedCostUsd)} estimated</span>
           </div>
@@ -2997,10 +3105,24 @@ function SessionDetailPanel({ session, initialTab = "overview" }: { session: Ses
         <MiniStat label="Estimated cost" value={<CostValue value={session.estimatedCostUsd} session={session} />} />
         <MiniStat label="Total tokens" value={<TokenValue value={session.totalTokens} />} />
         <MiniStat label="Duration" value={formatDuration(session.durationMs)} />
-        <MiniStat label="Model" value={<ModelLabel model={sessionDisplayModel(session)} />} />
+        <div className="session-model-stat"><MiniStat label={session.modelUsage && session.modelUsage.length > 1 ? "Main model" : "Model"} value={<SessionModelLabel session={session} />} /></div>
         <MiniStat label="File edits" value={<CountValue value={session.fileEditCount ?? 0} noun="edit" />} />
         <MiniStat label="Commands" value={<CountValue value={session.shellCommandCount ?? 0} noun="command" />} />
       </div>
+
+      {session.modelUsage && session.modelUsage.length > 1 ? (
+        <div className="session-model-mix">
+          <h3>Models in this session <small>share of recorded tokens</small></h3>
+          <ul>
+            {[...session.modelUsage].sort((a, b) => b.totalTokens - a.totalTokens).map((part, index) => (
+              <li key={index}>
+                <ModelLabel model={part.model} />
+                <span>{tokens(part.totalTokens)} · {session.totalTokens ? percent(part.totalTokens / session.totalTokens) : "—"}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       <div className="session-detail-tabs" role="tablist" aria-label="Session detail sections">
         {tabs.map((tab) => (
@@ -3030,6 +3152,9 @@ function SessionDetailPanel({ session, initialTab = "overview" }: { session: Ses
             </SessionDetailCard>
             <SessionDetailCard title="Review before action">
               {concerns.length ? <SignalList items={concerns} /> : <p className="detail-muted">No obvious issues detected for this session.</p>}
+              {session.parseStatus && session.parseStatus !== "ok" ? (
+                <button className="text-button mt-2" type="button" onClick={() => setActiveTab("metadata")}>View parser details in Metadata</button>
+              ) : null}
             </SessionDetailCard>
             <SessionDetailCard title="Session activity">
               <div className="session-mini-grid">
@@ -3043,7 +3168,6 @@ function SessionDetailPanel({ session, initialTab = "overview" }: { session: Ses
                   value={<CompactionSummary compaction={session.compaction} />}
                   help={compactionHelpText(session.compaction)}
                 />
-                <MiniStat label="Outcome" value={<OutcomeBadge outcome={session.sessionOutcome} />} />
               </div>
             </SessionDetailCard>
             <SessionDetailCard title="Token breakdown">
@@ -3269,13 +3393,25 @@ function SessionDetailPage({ session, initialTab, onBack }: { session: Session |
   return (
     <section className="mt-4 space-y-4">
       <button className="text-button" type="button" onClick={onBack}>Back to sessions</button>
-      {session?.modelUsage && session.modelUsage.length>1 && <div className="panel rank-panel">
-        <header><h2>Models in this session</h2><small>Share of recorded tokens</small></header>
-        {session.modelUsage.map((part,index)=><p key={index}>{part.model??"Unknown"} · {tokens(part.totalTokens)} · {session.totalTokens?percent(part.totalTokens/session.totalTokens):"—"}</p>)}
-      </div>}
       <SessionDetailPanel session={session} initialTab={initialTab} />
     </section>
   );
+}
+
+const phoneQuery = "(max-width: 700px)";
+
+/** Tracks the phone breakpoint, including window resizes and rotation. */
+function usePhoneLayout(): boolean {
+  const [phone, setPhone] = React.useState(() => typeof window.matchMedia === "function" && window.matchMedia(phoneQuery).matches);
+  React.useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia(phoneQuery);
+    const sync = () => setPhone(query.matches);
+    sync();
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
+  return phone;
 }
 
 function SortableTh<T extends string>({
@@ -3283,17 +3419,20 @@ function SortableTh<T extends string>({
   column,
   sort,
   setSort,
+  className,
 }: {
   label: string;
+  className?: string;
   column: T;
   sort: { key: T; direction: SortDirection };
   setSort: (sort: { key: T; direction: SortDirection }) => void;
 }) {
   const active = sort.key === column;
   return (
-    <th>
+    <th className={className} aria-sort={active ? (sort.direction === "asc" ? "ascending" : "descending") : undefined}>
       <button
         className={`sort-header ${active ? "active" : ""}`}
+        aria-label={`Sort by ${label}${active ? `, currently ${sort.direction === "asc" ? "ascending" : "descending"}` : ""}`}
         onClick={() => setSort({ key: column, direction: active && sort.direction === "desc" ? "asc" : "desc" })}
         type="button"
       >
@@ -3305,11 +3444,19 @@ function SortableTh<T extends string>({
   );
 }
 
-function EmptyState({ data, onRefresh }: { data: ApiData; onRefresh: () => void }) {
+function EmptyState({ data, onRefresh, filters, clear }: { data: ApiData; onRefresh: () => void; filters: Filters; clear: () => void }) {
   if (demoNow) return <div className="panel mt-4 p-6">
     <h2>No sample sessions match these filters.</h2>
     <a className="text-button" href="/">Return to the full demo week →</a>
   </div>;
+  const narrowed = filters.source.length || filters.repo.length || filters.sourceApp.length || filters.model.length;
+  if (narrowed || data.scan.sessionCount || ((filters.from || filters.to) && data.sourceStats.some(s=>s.sessionsImported))) {
+    return <div className="panel p-4 space-y-3">
+      <h2>No sessions match this view</h2>
+      <p>Check the date range, agent, repository and model. A narrow filter can hide earlier activity.</p>
+      <button className="button" onClick={clear}>Clear filters and show all dates</button>
+    </div>;
+  }
   const sourceLabels = data.sources.map((source) => source.label).join(", ") || "Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, OpenCode";
   const sourcePaths = data.sources.flatMap((source) => source.paths);
   return (
@@ -3317,8 +3464,10 @@ function EmptyState({ data, onRefresh }: { data: ApiData; onRefresh: () => void 
       <div className="flex items-start gap-3">
         <Search className="mt-1 h-5 w-5 text-amber" aria-hidden />
         <div>
-          <h2 className="text-base font-semibold">RepoSpend could not find local usage sessions yet.</h2>
+          <h2 className="text-base font-semibold">No local usage in this scan</h2>
           <p className="mt-1 text-sm text-slate-600">Providers scanned: {sourceLabels}. Run Codex, Claude Code, GitHub Copilot, Antigravity, Gemini CLI, or OpenCode locally, then refresh the scan. RepoSpend reads local files read-only and never mutates source data.</p>
+          <p className="my-3 text-sm">Check the paths below with <code>npx repospend doctor</code> on Node.js 22.12+ or explore fictional sessions with <code>npx repospend demo</code>. Keep diagnostic output private.</p>
+          {(filters.from || filters.to) && <button className="button" onClick={clear}>Check all dates</button>}
           <div className="source-checklist mt-4">
             {data.sourceStats.map((source) => (
               <div className="source-check-row" key={source.sourceId ?? source.homePath ?? source.sessionsPath ?? source.statePath ?? "source"}>
@@ -3557,7 +3706,9 @@ function SettingsPricingTab({
   data,
   draft,
   setDraft,
-  status,
+  edited,
+  saving,
+  feedback,
   onSave,
   onReset,
   onReviewUnpricedSessions,
@@ -3565,16 +3716,25 @@ function SettingsPricingTab({
   data: ApiData;
   draft: Record<string, ModelPricing>;
   setDraft: (draft: Record<string, ModelPricing>) => void;
-  status: string | null;
+  edited: string[];
+  saving: boolean;
+  feedback: PricingFeedback | null;
   onSave: () => Promise<void>;
   onReset: () => void;
   onReviewUnpricedSessions: () => void;
 }) {
+  const [expanded, setExpanded] = React.useState<ReadonlySet<string>>(() => new Set());
+  const toggleExpanded = (model: string) => setExpanded((current) => {
+    const next = new Set(current);
+    if (!next.delete(model)) next.add(model);
+    return next;
+  });
   const [newModel, setNewModel] = React.useState("");
   const [search, setSearch] = React.useState("");
   const [providerFilter, setProviderFilter] = React.useState<PricingProviderFilter>("all");
   const [viewFilter, setViewFilter] = React.useState<PricingViewFilter>("used");
   const warningModels = React.useMemo(() => unpricedModelsFromWarnings(data.sessions.flatMap((session) => session.warnings)), [data.sessions]);
+  const freeModels = React.useMemo(() => freeModelsFromWarnings(data.sessions.flatMap((session) => session.warnings)), [data.sessions]);
   const usedModels = React.useMemo(() => usedPricingModels(draft, data.models.map((model) => model.id), warningModels, data.pricing.contextRules), [draft, data.models, warningModels, data.pricing.contextRules]);
   const usageCounts = React.useMemo(() => new Map(data.models.map((model) => [model.id, model.sessionCount])), [data.models]);
   const rows = pricingRows(draft, data.models, warningModels);
@@ -3616,7 +3776,7 @@ function SettingsPricingTab({
     const model = row.model.toLowerCase();
     const used = usedModels.has(row.model);
     const provider = pricingProvider(row.model);
-    const missing = pricingMissing(row);
+    const missing = pricingMissing(row) && !pricingFree(row, warningModels, freeModels);
     const matchesSearch = !search.trim() || matchesModel(model,search);
     if (!matchesSearch) return false;
     if (providerFilter !== "all" && provider !== providerFilter) return false;
@@ -3634,10 +3794,6 @@ function SettingsPricingTab({
         <div>
           <h2>Model pricing</h2>
           <p>{apiEquivalentCopy}</p>
-        </div>
-        <div className="settings-primary-actions">
-          <button className="button" type="button" onClick={onReset}>Reset edits</button>
-          <button className="button active-button" type="button" disabled={!!demoNow} onClick={() => void onSave()}>Save pricing</button>
         </div>
       </div>
 
@@ -3687,44 +3843,60 @@ function SettingsPricingTab({
         <MiniStat label="Hidden unused" value={<CountValue value={Math.max(hiddenUnused - visibleUnused, 0)} noun="model" />} />
       </div>
 
+      <p className="pricing-units-note">All rates are USD per 1M tokens. Open <strong>More rates</strong> on a model for reasoning and cache-write rates.</p>
       <div className="table-wrap settings-table-wrap">
-        <table className="pricing-table spacious-pricing-table">
+        <table className="pricing-table spacious-pricing-table pricing-cards">
           <thead>
             <tr>
               <th>Model</th>
-              <th>Input</th>
-              <th>Cache write 5m</th>
-              <th>Cache write 1h</th>
-              <th>Cache write 30m</th>
-              <th>Cache write 12h</th>
-              <th>Cached input</th>
-              <th>Output</th>
-              <th>Reasoning</th>
+              <th>Input <small>$/1M</small></th>
+              <th>Cached input <small>$/1M</small></th>
+              <th>Output <small>$/1M</small></th>
+              <th><span className="sr-only">More rates</span></th>
             </tr>
           </thead>
           <tbody>
-            {visibleRows.map((row) => (
-              <tr key={row.model}>
+            {visibleRows.map((row) => {
+              const open = expanded.has(row.model);
+              const extraId = `pricing-extra-${row.model.replace(/[^a-z0-9_-]/gi, "-")}`;
+              return (
+              <React.Fragment key={row.model}>
+              <tr className={edited.includes(pricingEditModel(row.model, draft)) ? "pricing-row-edited" : undefined}>
                 <td>
                   <div className="pricing-model-cell">
                   <div className="font-medium"><ModelLabel model={row.model} /></div>
                     <div className="pricing-model-meta">
                       {row.model === "claude-haiku-5-5-long-context" ? "Rate card for Haiku 5.5 prompts above 100K" : row.model.endsWith("-long-context") ? "Rate card for requests above 272K input tokens" : warningModels.includes(row.model) ? "Unpriced request model in current scan" : usedModels.has(row.model) ? `${count(usageCounts.get(row.model) ?? 0, "session")} in current scan` : "Unused in current scan"}
                       {pricingRowNote(row, draft, data.pricing.defaults, data.pricing.contextRules) ? <span>{pricingRowNote(row, draft, data.pricing.defaults, data.pricing.contextRules)}</span> : null}
-                      {pricingMissing(row) ? <span className="warning-text">Missing price</span> : null}
+                      {pricingFree(row, warningModels, freeModels) ? <span>Free on OpenCode · $0 in current scan</span> : pricingMissing(row) ? <span className="warning-text">Missing price</span> : null}
                     </div>
                   </div>
                 </td>
-                <PriceInput value={row.pricing.inputPerMillion} onChange={(value) => updatePrice(row.model, "inputPerMillion", value)} />
-                <PriceInput value={row.pricing.cacheCreationInput5mPerMillion ?? row.pricing.cacheCreationInputPerMillion} onChange={(value) => updatePrice(row.model, "cacheCreationInput5mPerMillion", value)} />
-                <PriceInput value={row.pricing.cacheCreationInput1hPerMillion ?? row.pricing.cacheCreationInputPerMillion} onChange={(value) => updatePrice(row.model, "cacheCreationInput1hPerMillion", value)} />
-                <PriceInput value={row.pricing.cacheCreationInput30mPerMillion ?? row.pricing.cacheCreationInputPerMillion} onChange={(value) => updatePrice(row.model, "cacheCreationInput30mPerMillion", value)} />
-                <PriceInput value={row.pricing.cacheCreationInput12hPerMillion ?? row.pricing.cacheCreationInputPerMillion} onChange={(value) => updatePrice(row.model, "cacheCreationInput12hPerMillion", value)} />
-                <PriceInput value={row.pricing.cachedInputPerMillion} onChange={(value) => updatePrice(row.model, "cachedInputPerMillion", value)} />
-                <PriceInput value={row.pricing.outputPerMillion} onChange={(value) => updatePrice(row.model, "outputPerMillion", value)} />
-                <PriceInput value={row.pricing.reasoningOutputPerMillion} onChange={(value) => updatePrice(row.model, "reasoningOutputPerMillion", value)} />
+                <PriceInput value={row.pricing.inputPerMillion} label="Input" model={row.model} onChange={(value) => updatePrice(row.model, "inputPerMillion", value)} />
+                <PriceInput value={row.pricing.cachedInputPerMillion} label="Cached input" model={row.model} onChange={(value) => updatePrice(row.model, "cachedInputPerMillion", value)} />
+                <PriceInput value={row.pricing.outputPerMillion} label="Output" model={row.model} onChange={(value) => updatePrice(row.model, "outputPerMillion", value)} />
+                <td className="pricing-more-cell">
+                  <button className="text-button pricing-more-button" type="button" aria-expanded={open} aria-controls={extraId} aria-label={`${open ? "Hide" : "Show"} more rates for ${row.model}`} onClick={() => toggleExpanded(row.model)}>
+                    {open ? "Hide rates" : "More rates"}
+                  </button>
+                </td>
               </tr>
-            ))}
+              {open ? (
+                <tr className="pricing-extra-row" id={extraId}>
+                  <td colSpan={5}>
+                    <div className="pricing-extra-grid">
+                      <PriceField value={row.pricing.reasoningOutputPerMillion} label="Reasoning" model={row.model} onChange={(value) => updatePrice(row.model, "reasoningOutputPerMillion", value)} />
+                      <PriceField value={row.pricing.cacheCreationInput5mPerMillion ?? row.pricing.cacheCreationInputPerMillion} label="Cache write 5m" model={row.model} onChange={(value) => updatePrice(row.model, "cacheCreationInput5mPerMillion", value)} />
+                      <PriceField value={row.pricing.cacheCreationInput1hPerMillion ?? row.pricing.cacheCreationInputPerMillion} label="Cache write 1h" model={row.model} onChange={(value) => updatePrice(row.model, "cacheCreationInput1hPerMillion", value)} />
+                      <PriceField value={row.pricing.cacheCreationInput30mPerMillion ?? row.pricing.cacheCreationInputPerMillion} label="Cache write 30m" model={row.model} onChange={(value) => updatePrice(row.model, "cacheCreationInput30mPerMillion", value)} />
+                      <PriceField value={row.pricing.cacheCreationInput12hPerMillion ?? row.pricing.cacheCreationInputPerMillion} label="Cache write 12h" model={row.model} onChange={(value) => updatePrice(row.model, "cacheCreationInput12hPerMillion", value)} />
+                    </div>
+                  </td>
+                </tr>
+              ) : null}
+              </React.Fragment>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -3742,7 +3914,28 @@ function SettingsPricingTab({
         {(data.pricing.info.sourceUrls ?? [{ label: data.pricing.info.sourceName, url: data.pricing.info.sourceUrl }]).map((source) => (
           <a className="text-button" href={source.url} key={source.url}>{source.label}</a>
         ))}
-        {status ? <p className="font-semibold text-teal">{status}</p> : null}
+      </div>
+      <PricingSaveBar edited={edited} saving={saving} feedback={feedback} onSave={onSave} onReset={onReset} />
+    </div>
+  );
+}
+
+function PricingSaveBar({ edited, saving, feedback, onSave, onReset }: { edited: string[]; saving: boolean; feedback: PricingFeedback | null; onSave: () => Promise<void>; onReset: () => void }) {
+  const dirty = edited.length > 0;
+  // A save error only matters while there is still something to save; reverting the edits clears it.
+  const message = saving
+    ? { tone: "info", text: "Saving local pricing…" }
+    : demoNow
+      ? { tone: "info", text: dirty ? "Demo is read-only: edits are not saved." : "Demo is read-only." }
+      : dirty
+        ? feedback?.tone === "error" ? feedback : { tone: "info", text: `Unsaved changes to ${count(edited.length, "model")}: ${edited.slice(0, 3).join(", ")}${edited.length > 3 ? "…" : ""}` }
+        : feedback && feedback.tone !== "error" ? feedback : { tone: "info", text: "All rates are saved." };
+  return (
+    <div className={`pricing-save-bar ${dirty ? "pricing-save-bar-dirty" : ""}`} role="region" aria-label="Pricing changes">
+      <p className={`pricing-save-status pricing-save-${message.tone}`} role={message.tone === "error" ? "alert" : "status"}>{message.text}</p>
+      <div className="settings-primary-actions">
+        <button className="button" type="button" disabled={!dirty || saving} onClick={onReset}>Reset edits</button>
+        <button className="button active-button" type="button" disabled={!!demoNow || !dirty || saving} aria-busy={saving} onClick={() => void onSave()}>{saving ? "Saving…" : "Save pricing"}</button>
       </div>
     </div>
   );
@@ -3905,7 +4098,7 @@ function SettingsPrivacyTab() {
   if (demoNow) return (
     <div className="settings-tab-panel">
       <h2>Demo privacy</h2>
-      <p>This demo uses fictional sessions, commits and quotas. It never scans your coding logs, reads your repositories or checks provider accounts.</p>
+      <p>This demo uses fictional sessions and commits, and its limits are simulated. It never scans your coding logs, reads your repositories or checks provider accounts.</p>
       <p>Display preferences stay in this browser. Shared links can include your selected filters.</p>
     </div>
   );
@@ -3914,12 +4107,12 @@ function SettingsPrivacyTab() {
       <div className="settings-section-header">
         <div>
           <h2>Privacy</h2>
-          <p>RepoSpend scans source logs in read-only mode. It has no telemetry, login or cloud sync.</p>
+          <p>Your history stays on this computer. RepoSpend has no telemetry, login or cloud sync.</p>
         </div>
       </div>
       <div className="privacy-grid">
-        <InfoPanel title="Local-first" text="Scans run against files on this machine. RepoSpend does not upload prompts, session content, token counts, or pricing settings." />
-        <InfoPanel title="No account required" text="There is no RepoSpend login. Only an explicit Capacity refresh runs the Claude Code and Antigravity usage commands. These tools may contact their providers and update their own local state. Codex readings come from local logs." />
+        <InfoPanel title="Your history stays on this computer" text="Scans read files on this machine. RepoSpend never uploads prompts, code, session content, token counts or settings." />
+        <InfoPanel title="We only check your limits" text="Capacity checks your subscription limits when you open it, every minute while it’s open and when you refresh. Your signed-in tools may contact their providers and update their own local data. No AI responses are requested." />
         <InfoPanel title="Read-only source logs" text="Usage scans leave local AI coding tool files unchanged. Experimental sources stay off unless enabled in Data Sources." />
         <InfoPanel title="Read-only Git history" text="Cost lab reads local commit times and subjects for repos it already detected, to estimate spend per commit. It never writes to repositories or contacts remotes." />
       </div>
@@ -4063,11 +4256,11 @@ function DemoBanner() {
     <strong>Demo</strong>
     <span>Fictional usage and quotas · Dec 9–15, 2026</span>
     <a href="/">Reset demo filters</a>
-    {publicDemo && <button type="button" className="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <button type="button" className="button" aria-expanded={open} onClick={() => setOpen(!open)}>
       {open ? "Hide instructions" : "Run on your machine →"}
-    </button>}
+    </button>
     {open && <div className="demo-install">
-      <span>Run in a terminal with Node.js 22.12+ to see your own local usage.</span>
+      <span>Run in a terminal with Node.js 22.12+. Open your busiest repository, then inspect its largest session. If no sessions appear, run npx repospend doctor.</span>
       <code>npx repospend</code>
       <button className="button" type="button" onClick={async () => {
         try { await navigator.clipboard.writeText("npx repospend"); setCopyState("Copied"); }
@@ -4081,6 +4274,9 @@ function SettingsPage({
   data,
   draft,
   setDraft,
+  pricingEdited,
+  pricingSaving,
+  pricingFeedback,
   status,
   filterSortMode,
   setFilterSortMode,
@@ -4097,6 +4293,9 @@ function SettingsPage({
   data: ApiData;
   draft: Record<string, ModelPricing>;
   setDraft: (draft: Record<string, ModelPricing>) => void;
+  pricingEdited: string[];
+  pricingSaving: boolean;
+  pricingFeedback: PricingFeedback | null;
   status: string | null;
   filterSortMode: FilterSortMode;
   setFilterSortMode: (mode: FilterSortMode) => void;
@@ -4135,16 +4334,17 @@ function SettingsPage({
         {activeTab === "about" && (
           <section className="settings-tab-panel">
             <h2 className="font-semibold">RepoSpend {data.appVersion && `v${data.appVersion}`}</h2>
-            <p className="text-sm text-slate-400">Usage logs stay on this device. Project links open in a new tab.</p>
+            <p className="text-sm text-slate-400">Your history stays on this computer. Project links open in a new tab.</p>
             <div className="grid max-w-xl gap-2 sm:grid-cols-2">
               <QuickLink href="https://github.com/mehmetdemircs/RepoSpend" label="GitHub repo" icon={<Github className="h-4 w-4" aria-hidden />} tone="github" />
+              <QuickLink href="https://github.com/mehmetdemircs/RepoSpend/issues/new?template=weekly_feedback.yml" label="Public feedback · omit private details" icon={<Github className="h-4 w-4" aria-hidden />} tone="github" />
               <QuickLink href="https://github.com/mehmetdemircs/RepoSpend/blob/main/CHANGELOG.md" label="Changelog" icon={<Info className="h-4 w-4" aria-hidden />} tone="github" />
               <QuickLink href="https://www.npmjs.com/package/repospend" label="npm package" icon={<NpmIcon />} tone="npm" />
             </div>
           </section>
         )}
         {activeTab === "pricing" ? (
-          <SettingsPricingTab data={data} draft={draft} setDraft={setDraft} status={status} onSave={onSave} onReset={onReset} onReviewUnpricedSessions={onReviewUnpricedSessions} />
+          <SettingsPricingTab data={data} draft={draft} setDraft={setDraft} edited={pricingEdited} saving={pricingSaving} feedback={pricingFeedback} onSave={onSave} onReset={onReset} onReviewUnpricedSessions={onReviewUnpricedSessions} />
         ) : null}
         {activeTab === "sources" ? <SettingsDataSourcesTab data={data} status={status} onSaveConfig={onSaveConfig} /> : null}
         {activeTab === "doctor" ? <SettingsDataDoctorTab data={data} /> : null}
@@ -4166,10 +4366,19 @@ function SettingsPage({
   );
 }
 
-function PriceInput({ value, onChange }: { value: number | undefined; onChange: (value: string) => void }) {
+function PriceField({ value, label, model, onChange }: { value: number | undefined; label: string; model: string; onChange: (value: string) => void }) {
   return (
-    <td>
-      <input className="price-input" min="0" step="0.001" type="number" value={value ?? ""} onChange={(event) => onChange(event.target.value)} />
+    <label className="price-field">
+      <span>{label} <small>$/1M</small></span>
+      <input className="price-input" aria-label={`${model} ${label} rate, USD per 1M tokens`} min="0" step="0.001" type="number" inputMode="decimal" value={value ?? ""} onChange={(event) => onChange(event.target.value)} />
+    </label>
+  );
+}
+
+function PriceInput({ value, label, model, onChange }: { value: number | undefined; label: string; model: string; onChange: (value: string) => void }) {
+  return (
+    <td data-label={label}>
+      <input className="price-input" aria-label={`${model} ${label} rate, USD per 1M tokens`} min="0" step="0.001" type="number" inputMode="decimal" value={value ?? ""} onChange={(event) => onChange(event.target.value)} />
     </td>
   );
 }
@@ -4219,12 +4428,11 @@ function SessionsPage({ data, displaySettings, setDisplaySettings, onOpenSession
   const [quickFilter, setQuickFilter] = React.useState<QuickSessionFilter | "">("");
   const [visibleColumns, setVisibleColumns] = React.useState<SessionColumnKey[]>(()=>{
     try {
-      const keys: unknown=JSON.parse(localStorage.getItem(preferenceKey("repospend.columns"))??"null");
-      if(Array.isArray(keys))return sessionColumnOptions.filter(item=>keys.includes(item.key)).map(item=>item.key);
-    } catch { /* optional */ }
-    return defaultSessionColumns;
+      // v2: the old key stored the previous default for everyone who never chose columns; customised lists carry over.
+      return savedSessionColumns(localStorage.getItem(preferenceKey("repospend.columns.v2")), localStorage.getItem(preferenceKey("repospend.columns")));
+    } catch { return defaultSessionColumns; }
   });
-  React.useEffect(()=>{try{localStorage.setItem(preferenceKey("repospend.columns"),JSON.stringify(visibleColumns))}catch{/* optional */}},[visibleColumns]);
+  React.useEffect(()=>{try{localStorage.setItem(preferenceKey("repospend.columns.v2"),JSON.stringify(visibleColumns))}catch{/* optional */}},[visibleColumns]);
   React.useEffect(() => {
     if (!searchIntent) return;
     setSearch(searchIntent.search);
@@ -4245,6 +4453,10 @@ function SessionsPage({ data, displaySettings, setDisplaySettings, onOpenSession
   const filteredReviewSessions = filteredSessions.filter(sessionNeedsCommandReview).length;
   const costOutlierThreshold = React.useMemo(() => sessionCostOutlierThreshold(filteredSessions), [filteredSessions]);
   const costOutlierCount = filteredSessions.filter((session) => isCostOutlier(session, costOutlierThreshold)).length;
+  // Phones start with secondary metrics and quick filters collapsed so results sit near the top.
+  const phone = usePhoneLayout();
+  const [moreStats, setMoreStats] = React.useState(false);
+  const [filtersOpen, setFiltersOpen] = React.useState(false);
   const quickOptions: Array<{ value: QuickSessionFilter; label: string }> = [
     { value: "highToken", label: "1M+ tokens" },
     { value: "long", label: "1h or longer" },
@@ -4260,14 +4472,23 @@ function SessionsPage({ data, displaySettings, setDisplaySettings, onOpenSession
   ];
   return (
     <section className="mt-4 space-y-4">
-      <div className="page-summary-panel">
+      <div className="page-summary-panel" id="session-summary-stats">
         <MiniStat label="Loaded sessions" value={<CountValue value={filteredSessions.length} noun="session" />} />
         <MiniStat label="Total tokens" value={<TokenValue value={filteredTokens} />} />
         <MiniStat label="API-equivalent cost" value={<CostValue value={filteredKnownCost} />} />
-        <MiniStat label="Sessions needing review" value={<CountValue value={filteredReviewSessions} noun="session" />} />
-        <MiniStat label="File edits detected" value={<CountValue value={filteredEdits} noun="edit" />} />
-        <MiniStat label="Commands run" value={<CountValue value={filteredCommands} noun="command" />} />
+        {!phone || moreStats ? (
+          <>
+            <MiniStat label="Sessions with command issues" value={<CountValue value={filteredReviewSessions} noun="session" />} />
+            <MiniStat label="File edits detected" value={<CountValue value={filteredEdits} noun="edit" />} />
+            <MiniStat label="Commands run" value={<CountValue value={filteredCommands} noun="command" />} />
+          </>
+        ) : null}
       </div>
+      {phone ? (
+        <button className="text-button mobile-disclosure" type="button" aria-expanded={moreStats} aria-controls="session-summary-stats" onClick={() => setMoreStats(!moreStats)}>
+          {moreStats ? "Fewer metrics" : "More metrics"}
+        </button>
+      ) : null}
 
       <div className="panel overflow-hidden">
         <div className="panel-heading">
@@ -4288,10 +4509,19 @@ function SessionsPage({ data, displaySettings, setDisplaySettings, onOpenSession
             <Search className="h-4 w-4" aria-hidden />
             <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search sessions..." />
           </label>
-          <div className="quick-filter-row">
+          {phone ? (
+            <button className="button mobile-disclosure" type="button" aria-expanded={filtersOpen} aria-controls="session-quick-filters" onClick={() => setFiltersOpen(!filtersOpen)}>
+              <Filter className="h-4 w-4" aria-hidden />
+              Quick filters{quickFilter ? `: ${quickOptions.find((option) => option.value === quickFilter)?.label ?? ""}` : ""}
+            </button>
+          ) : null}
+          {!phone || filtersOpen ? (
+          <div className="quick-filter-row" id="session-quick-filters">
             <button className={`quick-filter ${quickFilter === "" ? "active" : ""}`} type="button" onClick={() => setQuickFilter("")}>All</button>
             {quickOptions.map((option) => {
               const countForFilter = data.sessions.filter((session) => sessionMatchesQuickFilter(session, option.value)).length;
+              // Phones skip empty filters to keep results near the top; desktop keeps them for orientation.
+              if (phone && countForFilter === 0 && quickFilter !== option.value) return null;
               return (
                 <button
                   className={`quick-filter ${quickFilter === option.value ? "active" : ""}`}
@@ -4301,11 +4531,12 @@ function SessionsPage({ data, displaySettings, setDisplaySettings, onOpenSession
                   onClick={() => setQuickFilter(option.value)}
                   title={countForFilter === 0 ? "No matching sessions in this view" : `${countForFilter} matching sessions`}
                 >
-                  {option.label}
+                  {option.label} <span className="quick-filter-count">{compactNumber(countForFilter)}</span>
                 </button>
               );
             })}
           </div>
+          ) : null}
           <ResultsSummary shown={filteredSessions.length} total={data.sessions.length} itemLabel="sessions" />
           {costOutlierCount > 0 ? (
             <div className="session-table-legend" aria-label="Session table legend">
@@ -4404,13 +4635,13 @@ function ModelsPage({
   const topReasoningModel = [...rows].sort((a, b) => b.reasoningTokens - a.reasoningTokens)[0];
   const modelShareRows = React.useMemo(
     () => [...rows]
-      .map((row) => ({ id: row.id, label: row.label, value: timelineMetricValue(row, modelMetric) }))
+      .map((row) => ({ id: row.id, label: row.label, value: metricValue(row, modelMetric) }))
       .filter((row) => row.value > 0)
       .sort((a, b) => b.value - a.value)
       .slice(0, displaySettings.chartGroupLimit),
     [displaySettings.chartGroupLimit, modelMetric, rows],
   );
-  const modelShareTotal = React.useMemo(() => rows.reduce((sum, row) => sum + Math.max(timelineMetricValue(row, modelMetric), 0), 0), [modelMetric, rows]);
+  const modelShareTotal = React.useMemo(() => rows.reduce((sum, row) => sum + Math.max(metricValue(row, modelMetric), 0), 0), [modelMetric, rows]);
   return (
     <section className="mt-4 space-y-4">
       <div className="page-summary-panel">
@@ -4421,35 +4652,21 @@ function ModelsPage({
         <MiniStat label="Unpriced token models" value={<CountValue value={modelsWithUnknownCost} noun="model" />} />
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-[1.15fr_0.85fr]">
-        <ChartPanel
-          title={`Models: ${metricLabel(modelMetric)}`}
-          className="overview-chart-panel model-chart-panel"
-          actions={(
-            <Select
-              icon={<Calculator />}
-              label="Chart metric"
-              value={modelMetric}
-              onChange={(value) => setModelMetric(value as MetricKey)}
-              options={metricOptions}
-            />
-          )}
-        >
-          <ResponsiveContainer width="100%" height={300}>
-            <BarChart data={groupUsageForChart(rows, modelMetric, displaySettings.chartGroupLimit)} layout="vertical" margin={{ left: 16, right: 16 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="rgba(148, 163, 184, 0.14)" />
-              <XAxis type="number" tickFormatter={(value) => metricTick(modelMetric, Number(value))} tick={{ fill: "#94a3b8" }} />
-              <YAxis dataKey="label" type="category" width={170} tickFormatter={(value) => compactModelLabel(String(value))} tick={{ fontSize: 12, fill: "#94a3b8" }} />
-              <Tooltip contentStyle={chartTooltipStyle} labelStyle={chartTooltipLabelStyle} itemStyle={chartTooltipItemStyle} formatter={(value) => tooltipMetric(modelMetric, Number(value))} />
-              <Bar shape={drillBar(onFilterModel,modelMetric)} isAnimationActive={false} dataKey={modelMetric} name={metricLabel(modelMetric)} fill={modelMetric === "estimatedCostUsd" ? "#f59e0b" : "#2dd4bf"} minPointSize={positiveBarMinPointSize} />
-            </BarChart>
-          </ResponsiveContainer>
-        </ChartPanel>
+      <div className="grid gap-4">
         <div className="panel model-shape-panel">
           <div className="panel-heading">
             <div>
               <h2>Model distribution</h2>
-              <p className="text-sm text-slate-600">Share of {metricLabel(modelMetric).toLowerCase()} in this filtered view.</p>
+              <p className="text-sm text-slate-600">Share of {metricLabel(modelMetric).toLowerCase()} in this filtered view. Select a model to filter the dashboard.</p>
+            </div>
+            <div className="panel-actions">
+              <Select
+                icon={<Calculator />}
+                label="Chart metric"
+                value={modelMetric}
+                onChange={(value) => setModelMetric(value as MetricKey)}
+                options={metricOptions}
+              />
             </div>
           </div>
           <ModelShareList onPick={onFilterModel} rows={modelShareRows} total={modelShareTotal} metric={modelMetric} />
@@ -4503,7 +4720,7 @@ function ModelShareList({ rows, total, metric, onPick }: { onPick:(id:string)=>v
     <div className="model-share-list">
       {rows.map((row) => {
         const share = row.value / total;
-        const [valueLabel] = tooltipMetric(metric, row.value);
+        const valueLabel = formatTimelineMetric(metric, row.value);
         return (
           <div className="model-share-row" key={row.id} tabIndex={0} role="button" onClick={()=>onPick(row.id)} onKeyDown={e=>activateClickableRow(e,()=>onPick(row.id))}>
             <div className="model-share-copy">
@@ -4539,17 +4756,17 @@ function ModelTable({
   const pager = usePagination(sortedRows, pageSize);
   return (
     <div className="table-wrap">
-      <table className="model-table">
+      <table className="model-table table-cards">
         <thead>
           <tr>
             <SortableTh label="Model" column="model" sort={sort} setSort={setSort} />
-            <th>Provider</th>
+            <th className="col-detail">Provider</th>
             <SortableTh label="API-equivalent cost" column="cost" sort={sort} setSort={setSort} />
             <SortableTh label="Total tokens" column="tokens" sort={sort} setSort={setSort} />
-            <SortableTh label="Total input" column="input" sort={sort} setSort={setSort} />
-            <SortableTh label="Cached input" column="cached" sort={sort} setSort={setSort} />
-            <SortableTh label="Output" column="output" sort={sort} setSort={setSort} />
-            <SortableTh label="Reasoning" column="reasoning" sort={sort} setSort={setSort} />
+            <SortableTh label="Total input" column="input" sort={sort} setSort={setSort} className="col-detail" />
+            <SortableTh label="Cached input" column="cached" sort={sort} setSort={setSort} className="col-detail" />
+            <SortableTh label="Output" column="output" sort={sort} setSort={setSort} className="col-detail" />
+            <SortableTh label="Reasoning" column="reasoning" sort={sort} setSort={setSort} className="col-detail" />
             <SortableTh label="Sessions" column="sessions" sort={sort} setSort={setSort} />
             <SortableTh label="Cache hit" column="cache" sort={sort} setSort={setSort} />
             <SortableTh label="Top repo / folder" column="repo" sort={sort} setSort={setSort} />
@@ -4561,31 +4778,31 @@ function ModelTable({
           {pager.items.map((model) => (
             <tr key={model.id}>
               <td className="font-medium"><ModelLabel model={model.label} /></td>
-              <td><Badge label={model.providerLabel} /></td>
-              <td><CostValue value={model.estimatedCostUsd} breakdown={model} /></td>
-              <td><TokenValue value={model.totalTokens} showUnit={false} /></td>
-              <td><TokenValue value={model.inputTokens} showUnit={false} /></td>
-              <td><TokenValue value={model.cachedInputTokens} showUnit={false} /></td>
-              <td><TokenValue value={model.outputTokens} showUnit={false} /></td>
-              <td><TokenValue value={model.reasoningTokens} showUnit={false} /></td>
-              <td><CountValue value={model.sessionCount} noun="session" showUnit={false} /></td>
-              <td><PercentValue value={model.cacheRate} /></td>
-              <td>
+              <td className="col-detail" data-label="Provider"><Badge label={model.providerLabel} /></td>
+              <td data-label="API-equivalent cost"><CostValue value={model.estimatedCostUsd} breakdown={model} /></td>
+              <td data-label="Total tokens"><TokenValue value={model.totalTokens} showUnit={false} /></td>
+              <td className="col-detail" data-label="Total input"><TokenValue value={model.inputTokens} showUnit={false} /></td>
+              <td className="col-detail" data-label="Cached input"><TokenValue value={model.cachedInputTokens} showUnit={false} /></td>
+              <td className="col-detail" data-label="Output"><TokenValue value={model.outputTokens} showUnit={false} /></td>
+              <td className="col-detail" data-label="Reasoning"><TokenValue value={model.reasoningTokens} showUnit={false} /></td>
+              <td data-label="Sessions"><CountValue value={model.sessionCount} noun="session" showUnit={false} /></td>
+              <td data-label="Cache hit"><PercentValue value={model.cacheRate} /></td>
+              <td data-label="Top repo / folder">
                 {model.topRepo ? (
                   <button className="row-link-button" type="button" onClick={() => onOpenRepo(model.topRepo!.id)}>
                     <RepoLabel name={model.topRepo.label} verified={model.topRepo.verified === true} />
                   </button>
                 ) : "None"}
               </td>
-              <td>
+              <td data-label="Latest activity">
                 {model.latestSession ? (
                   <button className="row-link-button" type="button" onClick={() => onOpenSession(model.latestSession!.id)}>
                     {relativeTimeLabel(model.latestSession.startedAt ?? model.latestSession.endedAt)}
                   </button>
                 ) : "Unknown"}
               </td>
-              <td>
-                <button className="button compact-button" type="button" onClick={() => onFilterModel(model.id)}>
+              <td data-label="Action">
+                <button className="button compact-button" type="button" aria-label={`Filter dashboard to ${model.label}`} onClick={() => onFilterModel(model.id)}>
                   Filter
                 </button>
               </td>
@@ -4691,12 +4908,16 @@ function AgentFrictionActionPanel({
   topRepo,
   topSession,
   reviewCost,
+  classifiedCount,
+  totalCount,
   onOpenRepo,
   onOpenSession,
 }: {
   topRepo: AgentFrictionRepo | undefined;
   topSession: Session | undefined;
   reviewCost: number | undefined;
+  classifiedCount: number;
+  totalCount: number;
   onOpenRepo: (repoId: string) => void;
   onOpenSession: (sessionId: string, initialTab?: SessionDetailTab) => void;
 }) {
@@ -4704,20 +4925,22 @@ function AgentFrictionActionPanel({
   const hasReview = Boolean(topRepo || topSession);
   const failureLabel = failureTypeLabel(topRepo?.topFailureType ?? topIssue?.category);
   return (
-    <div className={`friction-action-panel ${hasReview ? "friction-action-attention" : "friction-action-good"}`}>
+    <div className={`friction-action-panel ${hasReview ? "friction-action-attention" : classifiedCount ? "friction-action-good" : "friction-action-neutral"}`}>
       <div className="friction-action-copy">
-        <div className="friction-action-eyebrow">{hasReview ? "Start with this repo" : "Classification coverage"}</div>
+        <div className="friction-action-eyebrow">{hasReview ? "Start with this repo" : classifiedCount ? `Classified ${classifiedCount.toLocaleString()} of ${totalCount.toLocaleString()} sessions` : "Not classified"}</div>
         <h2>
           {topRepo
             ? `Possible ${failureLabel} failures in ${topRepo.repoName}`
             : topSession
               ? `Possible ${failureLabel} failure in ${topSession.repoName}`
-            : "No flagged shell commands"}
+            : classifiedCount ? "No failures detected in classified sessions" : "No sessions here support shell classification"}
         </h2>
         <p>
           {hasReview
             ? `${count(topRepo?.importantFailures ?? importantCommandFailures(topSession!), "flagged command")} across ${count(topRepo?.sessionsNeedingReview ?? 1, "session")}. Known API-equivalent cost in sessions to review: ${money(reviewCost)}.`
-            : "Only recognised Codex shell exits are classified here. Efficiency reports supported transcript errors separately."}
+            : classifiedCount < totalCount
+              ? `${count(totalCount - classifiedCount, "session")} from other clients ${totalCount - classifiedCount === 1 ? "is" : "are"} not checked here. Only recognised Codex shell exits are classified; Efficiency reports supported transcript errors and Data quality covers parsing.`
+              : "Some harmless non-zero exits may still exist. Efficiency reports supported transcript errors separately and Data quality covers parsing."}
         </p>
         {topIssue ? <p className="friction-action-command" title={commandIssueTitle(topIssue)}>{commandIssueDisplayText(topIssue)}</p> : null}
       </div>
@@ -4756,16 +4979,17 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
   const topReviewRepo = affectedRepos.find((repo) => repo.importantFailures > 0 || repo.repeatedFailureClusters > 0 || repo.sessionsNeedingReview > 0);
   const topReviewSession = topReviewRepo ? sortedReviewSessions.find((session) => session.repoRoot === topReviewRepo.repoRoot) ?? sortedReviewSessions[0] : sortedReviewSessions[0];
   const reviewCost = knownCostTotal(reviewSessions);
+  const classifiedCount = data.sessions.filter((session) => session.sourceClient === "codex").length;
   return (
     <section className="mt-4 space-y-4">
-      <p className="scope-note">Shell classification covers {count(data.sessions.filter(s=>s.sourceClient==="codex").length,"Codex session")} of {data.sessions.length.toLocaleString()} matched sessions. Other clients are unclassified here.</p>
-      <AgentFrictionActionPanel topRepo={topReviewRepo} topSession={topReviewSession} reviewCost={reviewCost} onOpenRepo={onOpenRepo} onOpenSession={onOpenSession} />
+      <p className="scope-note">Shell classification covers {count(classifiedCount,"Codex session")} of {data.sessions.length.toLocaleString()} matched sessions. Other clients are unclassified here.</p>
+      <AgentFrictionActionPanel topRepo={topReviewRepo} topSession={topReviewSession} reviewCost={reviewCost} classifiedCount={classifiedCount} totalCount={data.sessions.length} onOpenRepo={onOpenRepo} onOpenSession={onOpenSession} />
       <div className="page-summary-panel">
         <MiniStat label="Possible failed commands" value={<CountValue value={data.summary.importantCommandFailures} noun="command" />} />
         <MiniStat label="Repeated failure clusters" value={<CountValue value={data.summary.repeatedFailureClusters} noun="cluster" />} />
         <MiniStat label="Harmless non-zero exits" value={<CountValue value={data.summary.harmlessNonZeroEvents + data.summary.exploratoryMisses} noun="event" />} />
-        <MiniStat label="Sessions needing review" value={<CountValue value={reviewSessions.length} noun="session" />} />
-        <MiniStat label="Known cost under review" value={<CostValue value={reviewCost} />} />
+        <MiniStat label="Sessions with command issues" value={<CountValue value={reviewSessions.length} noun="session" />} />
+        <MiniStat label="Known cost under review" value={reviewSessions.length ? <CostValue value={reviewCost} /> : "—"} />
         <MiniStat label="Top affected repo / folder" value={topRepo ? topRepo.repoName : "None"} />
       </div>
       <p className="text-xs text-slate-500">Total non-zero command events: {count(data.summary.nonZeroCommandEvents, "event")}.</p>
@@ -4787,6 +5011,7 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
         </div>
       </details>
 
+      {affectedRepos.length > 0 && (
       <div className="panel overflow-hidden">
         <div className="panel-heading">
           <div>
@@ -4797,7 +5022,6 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
             <LimitSelect label="Rows" value={displaySettings.tablePageSize} options={pageSizeOptions} onChange={(value) => setDisplaySettings({ tablePageSize: value })} />
           </div>
         </div>
-        {affectedRepos.length ? (
           <div className="table-wrap">
             <table className="command-health-table">
               <thead>
@@ -4806,7 +5030,7 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
                   <th>Possible failed commands</th>
                   <th>Harmless non-zero exits</th>
                   <th>Repeated clusters</th>
-                  <th>Sessions needing review</th>
+                  <th>Sessions with command issues</th>
                   <th>Start here</th>
                   <th>Impact</th>
                   <th>API-equivalent cost</th>
@@ -4814,8 +5038,8 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
               </thead>
               <tbody>
                 {repoPager.items.map((repo) => (
-                  <tr className="clickable-row" key={repo.repoRoot} role="button" tabIndex={0} onClick={() => onOpenRepo(repo.repoRoot)} onKeyDown={(event) => activateClickableRow(event, () => onOpenRepo(repo.repoRoot))}>
-                    <td className="font-medium"><RepoLabel name={repo.repoName} verified={false} /></td>
+                  <tr className="clickable-row" key={repo.repoRoot} onClick={() => onOpenRepo(repo.repoRoot)}>
+                    <td className="font-medium"><button className="row-link-button" type="button"><RepoLabel name={repo.repoName} verified={false} /></button></td>
                     <td><CountValue value={repo.importantFailures} noun="issue" showUnit={false} /></td>
                     <td><CountValue value={repo.harmlessNonZeroEvents} noun="event" showUnit={false} /></td>
                     <td><CountValue value={repo.repeatedFailureClusters} noun="cluster" showUnit={false} /></td>
@@ -4834,12 +5058,8 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
             </table>
             <PaginationControls page={repoPager.page} pageCount={repoPager.pageCount} total={affectedRepos.length} pageSize={displaySettings.tablePageSize} onPageChange={repoPager.setPage} />
           </div>
-        ) : (
-          <div className="p-4">
-            <p className="text-sm text-slate-600">No flagged shell commands. Some harmless non-zero shell exits may still exist.</p>
-          </div>
-        )}
       </div>
+      )}
 
       {reviewSessions.length>0 && (
       <div className="panel overflow-hidden">
@@ -4849,7 +5069,6 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
             <p className="text-sm text-slate-600">Sessions with possible failed commands, repeated clusters, high non-zero rates, or command signals in high-token work.</p>
           </div>
         </div>
-        {reviewSessions.length ? (
           <div className="table-wrap">
             <table className="sessions-table">
               <thead>
@@ -4885,7 +5104,6 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
             </table>
             <PaginationControls page={reviewPager.page} pageCount={reviewPager.pageCount} total={reviewSessions.length} pageSize={displaySettings.tablePageSize} onPageChange={reviewPager.setPage} />
           </div>
-        ) : <p className="p-4 text-sm text-slate-600">No flagged shell commands. Some harmless non-zero shell exits may still exist.</p>}
       </div>
 
       )}
@@ -4923,8 +5141,47 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
   );
 }
 
-function WasteSignalsSection({ data, onOpenSessions }: { data: ApiData; onOpenSessions: () => void }) {
+function SessionEvidence({ ids, sessions, onOpen, onList }: {
+  ids: string[]; sessions: Session[]; onOpen: (id: string) => void; onList: () => void;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const matches = React.useMemo(() => {
+    if (!open) return [];
+    const wanted = new Set(ids);
+    const unique = new Map<string, Session | null>();
+    for (const session of sessions) {
+      if (wanted.has(session.id)) unique.set(session.id, unique.has(session.id) ? null : session);
+    }
+    return [...unique.values()].sort((a,b) => (b?.totalTokens ?? 0) - (a?.totalTokens ?? 0));
+  }, [open, ids, sessions]);
+  const pager = usePagination(matches, 10);
+  return <details className="mt-2 text-sm" onToggle={event=>setOpen(event.currentTarget.open)}>
+    <summary>Review affected sessions</summary>
+    {open && <>
+      <div className="review-evidence">
+        {pager.items.map((item,i) => item ?
+          <button className="text-button" key={item.id} onClick={()=>onOpen(item.id)}>{item.repoName} · {formatDateTime(item.startedAt)} · {tokens(item.totalTokens)}</button> :
+          <button className="text-button" key={i} onClick={onList}>Ambiguous session ID · review the session list</button>)}
+      </div>
+      {pager.pageCount > 1 && <div className="review-controls mt-2">
+        <button className="text-button" disabled={pager.page===1} onClick={()=>pager.setPage(pager.page-1)}>Previous</button>
+        <span>{pager.page} / {pager.pageCount}</span>
+        <button className="text-button" disabled={pager.page===pager.pageCount} onClick={()=>pager.setPage(pager.page+1)}>Next</button>
+      </div>}
+    </>}
+  </details>;
+}
+
+function WasteSignalsSection({ data, onOpenSessions, onOpenSession }: { onOpenSession: (id:string, tab: SessionDetailTab)=>void; data: ApiData; onOpenSessions: () => void }) {
   const signals = data.health.wasteSignals;
+  const steps: Record<string,string> = {
+    "high-token-no-edit": "Check whether the goal was research or review before assuming wasted work.",
+    "high-token-low-output": "Inspect input and cache reads before trimming context.",
+    "command-issue-sessions": "Check the first failure and whether the next attempt recovered.",
+    "unknown-repos": "Verify the working folder and Git root.",
+    "unknown-surfaces": "Check source metadata before comparing apps.",
+    "repeated-errors": "Open Files & Commands to inspect failures and retries.",
+  };
   return (
     <section className="panel overflow-hidden">
       <div className="panel-heading">
@@ -4939,7 +5196,10 @@ function WasteSignalsSection({ data, onOpenSessions }: { data: ApiData; onOpenSe
             <div className="waste-card" key={signal.title}>
             <div className="text-xs uppercase text-slate-500">{polishCostLanguage(signal.title)}</div>
             <div className="mt-1 text-lg font-semibold">{signal.value}</div>
-            <p className="mt-1 text-sm text-slate-600">{polishCostLanguage(signal.detail)}</p>
+            <p className="mt-1 text-sm text-slate-600">{polishCostLanguage(signal.detail)} {steps[signal.id]}</p>
+            <SessionEvidence ids={signal.affectedSessionIds} sessions={data.sessions}
+              onOpen={id=>onOpenSession(id, signal.id === "repeated-errors" || signal.id === "command-issue-sessions" ? "files" : "overview")}
+              onList={onOpenSessions} />
           </div>
         )) : (
           <div className="waste-card waste-good">
@@ -4953,13 +5213,18 @@ function WasteSignalsSection({ data, onOpenSessions }: { data: ApiData; onOpenSe
   );
 }
 
-function InsightsPage({ data, onNavigate, onReviewUnpricedSessions }: { data: ApiData; onNavigate: (view: ViewKey) => void; onReviewUnpricedSessions: () => void }) {
+function InsightsPage({ data, onNavigate, onReviewUnpricedSessions, onOpenSessionsWithSearch }: { data: ApiData; onNavigate: (view: ViewKey) => void; onReviewUnpricedSessions: () => void; onOpenSessionsWithSearch: (search: string) => void }) {
   const insights = data.health.signals;
   const good = insights.filter((item) => item.tone === "good");
   const attention = insights.filter((item) => item.tone === "attention").sort((a,b)=>Number(insightSeverity(b)==="Critical")-Number(insightSeverity(a)==="Critical"));
   const handleAction = (item: InsightItem) => {
     if (item.id === "unknown-cost") {
       onReviewUnpricedSessions();
+      return;
+    }
+    const search = item.id === "parse-failures" ? "parsed partially" : item.id === "unverified-repos" ? "repo unverified" : undefined;
+    if (search) {
+      onOpenSessionsWithSearch(search);
       return;
     }
     if (item.actionTarget) onNavigate(item.actionTarget);
@@ -4978,7 +5243,7 @@ function InsightsPage({ data, onNavigate, onReviewUnpricedSessions }: { data: Ap
             <h2>Usage Health</h2>
             <p className="text-sm text-slate-600">{demoNow ? "Sample snapshot" : "Last scan"} {formatDateTime(data.scan.lastScannedAt)} · {data.scan.parseFailureCount} parse failures across the scan.</p>
           </div>
-          <span className="text-xs text-slate-500">Based on the current dashboard filters</span>
+          <span className="hidden text-xs text-slate-500 sm:inline">Based on the current dashboard filters</span>
         </div>
         <div className="insights-grid p-4">
           <InsightColumn title="Needs attention" empty="No major issues detected in this filtered view." items={attention} onAction={handleAction} />
@@ -5044,7 +5309,7 @@ function ResultsSummary({ shown, total, itemLabel }: { shown: number; total: num
   return (
     <div className="results-summary" aria-live="polite">
       <strong>{compactNumber(shown)}</strong>
-      <span>{filtered ? `of ${compactNumber(total)} ${itemLabel}` : itemLabel}</span>
+      <span>{filtered ? `of ${compactNumber(total)} ${total === 1 ? itemLabel.replace(/s\b/g, "") : itemLabel}` : shown === 1 ? itemLabel.replace(/s\b/g, "") : itemLabel}</span>
     </div>
   );
 }
@@ -5448,18 +5713,29 @@ function ModelLabel({ model }: { model?: string | undefined }) {
 
 function sessionDisplayModel(session: Session): string | undefined {
   if (!session.model && session.warnings.includes("claude_synthetic_zero_usage")) return "Claude synthetic / no usage";
-  return session.model;
+  return sessionModelSummary(session).model;
+}
+
+/** Mixed sessions lead with the model that used the most tokens and say how many others joined. */
+function SessionModelLabel({ session }: { session: Session }) {
+  const summary = sessionModelSummary(session);
+  return (
+    <span className="inline-flex items-center gap-1" title={summary.mixed ? `Mixed models by token share: ${summary.mixed}` : undefined}>
+      <ModelLabel model={sessionDisplayModel(session)} />
+      {summary.others ? <small className="model-extra">+{summary.others} more</small> : null}
+    </span>
+  );
 }
 
 function sessionIsRepoVerified(session: Session): boolean {
   return !session.warnings.includes("repo_unverified_no_git_root");
 }
 
-function RepoLabel({ name, verified }: { name: string; verified: boolean }) {
+function RepoLabel({ name, verified, truncate = false }: { name: string; verified: boolean; truncate?: boolean }) {
   return (
-    <span className="inline-flex max-w-full items-center gap-1">
+    <span className="inline-flex max-w-full items-center gap-1" title={truncate ? name : undefined}>
       {verified ? <GitBranch className="h-3.5 w-3.5 shrink-0" aria-hidden /> : <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden />}
-      {name}
+      {truncate ? <span className="min-w-0 truncate">{name}</span> : name}
     </span>
   );
 }
@@ -5747,6 +6023,18 @@ function MetricHelpPopover({
         <span
           className="metric-popover-trigger-wrap"
           ref={triggerRef as React.RefObject<HTMLSpanElement>}
+          role="button"
+          tabIndex={0}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            // Keep Enter/Space from also activating a surrounding row.
+            event.stopPropagation();
+            if (pinned && open) close();
+            else show(true);
+          }}
           onMouseEnter={() => show(false)}
           onMouseLeave={scheduleClose}
           onClick={(event) => {
@@ -5942,6 +6230,7 @@ function repoWarningBadgeItem(warning: string): WarningBadgeItem {
   if (warning.toLowerCase() === "unknown_request_context") return { label: "Missing request lengths", title, tone: "warning" };
   if (warning.toLowerCase().startsWith("unknown_pricing_model:")) return { label: "Unpriced request model", title, tone: "warning" };
   if (warning.toLowerCase().startsWith("inherited_pricing:")) return { label: "Inherited rate", title, tone: "info" };
+  if (warning.toLowerCase().startsWith("free_model:")) return { label: "Free model", title, tone: "info" };
   if (normalized === "codex cumulative checkpoint without request detail") return { label: "Incomplete Codex coverage", title, tone: "warning" };
   if (warning.toLowerCase().startsWith("assumed_short_context_rates:")) return { label: "Short-context assumed", title, tone: "info" };
   if (warning.toLowerCase().startsWith("missing_long_context_pricing:")) return { label: "Long-context card missing", title, tone: "warning" };

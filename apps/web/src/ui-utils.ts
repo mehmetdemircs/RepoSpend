@@ -18,7 +18,18 @@ export function toggleFilterValue(values: string[], value: string): string[] {
   return values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
 }
 
-export function buildSourcePickerOptions(sources: Source[], sessions: Session[], selected: string[], sortMode: FilterSortMode): PickerOption[] {
+/** The API sends each session once; repo detail still reads its sessions from the rollup. */
+export function withRepoSessions<T extends { sessions: Session[]; repos: object[] }>(data: T): T {
+  const byRepo = new Map<string, Session[]>();
+  for (const session of data.sessions) {
+    const list = byRepo.get(session.repoRoot);
+    if (list) list.push(session);
+    else byRepo.set(session.repoRoot, [session]);
+  }
+  return { ...data, repos: data.repos.map((repo) => ({ ...repo, sessions: byRepo.get((repo as { id: string }).id) ?? [] })) };
+}
+
+export function buildSourcePickerOptions(sources: Source[], sessions: Pick<Session, "sourceClient" | "totalTokens">[], selected: string[], sortMode: FilterSortMode): PickerOption[] {
   const usage = new Map<string, number>();
   const sessionCounts = new Map<string, number>();
   for (const session of sessions) {
@@ -242,7 +253,7 @@ function startOfWeek(date: Date): Date {
   return start;
 }
 
-function metricValue(group: UsageGroup, metric: MetricKey): number {
+export function metricValue(group: UsageGroup, metric: MetricKey): number {
   return metric === "estimatedCostUsd" ? group.estimatedCostUsd ?? 0 : group[metric];
 }
 

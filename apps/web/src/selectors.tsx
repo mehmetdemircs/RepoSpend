@@ -1,6 +1,6 @@
 import React from "react";
 import { CircleDollarSign, FolderGit2, Info, Terminal, TriangleAlert } from "lucide-react";
-import { isCopilotAliasModel, isUsableModelPricing, normalizePricingModelId, resolvePricingForModel, versionedFallbackModel } from "@repospend/types";
+import { isCopilotAliasModel, isUsableModelPricing, normalizePricingModelId, OPENCODE_FREE_MODELS, resolvePricingForModel, versionedFallbackModel } from "@repospend/types";
 import type {
   AgentFrictionRepo,
   ApiData,
@@ -34,6 +34,8 @@ import type {
   UsageGroup,
   ViewKey,
 } from "./app-types";
+import type { SessionColumnKey } from "./app-types";
+import { defaultSessionColumns, sessionColumnOptions } from "./app-types";
 import { count, money, percent, tokens } from "./format";
 import { downloadText, outcomeLabel, sourceLabel, surfaceLabel } from "./ui-utils";
 
@@ -41,12 +43,62 @@ export function importantCommandFailures(session: Session): number {
   return session.importantCommandFailures ?? session.failedToolCallCount ?? 0;
 }
 
+// Agent context wrappers that prefix many first prompts but never describe the task.
+const contextBlock = /<(environment_context|user_instructions|instructions|system[-_]reminder|turn_aborted|user_action|ide_[a-z_]+)>[\s\S]*?<\/\1>/gi;
+
+/** The untouched title or first prompt, for the expandable original on Session detail. */
+export function sessionTitleSource(session: Session): string | undefined {
+  const explicit = session.title?.trim();
+  if (explicit) return explicit;
+  return session.promptTimeline?.find((item) => item.role === "user" && item.text.trim())?.text.trim();
+}
+
+/** Readable id without the source prefix: short ids whole, long ones by their most distinctive tail. */
+export function sessionShortId(id: string): string {
+  // Split Claude rows are `<id>#<day>[#<model>]`; shorten the base and keep the split readable.
+  const [base = id, day, model] = id.split("#");
+  const bare = base.slice(base.lastIndexOf(":") + 1) || base;
+  const short = bare.length <= 24 ? bare
+    // UUID-like ids share time-ordered prefixes, so their tail is what tells them apart.
+    : /^[0-9a-f-]+$/i.test(bare) ? bare.slice(-8)
+    : bare.length <= 40 ? bare : "…" + bare.slice(-16);
+  const dayLabel = day && /^\d{4}-\d{2}-\d{2}$/.test(day)
+    ? new Date(`${day}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
+    : day;
+  return [short, dayLabel, model].filter(Boolean).join(" · ");
+}
+
+/** Full cleaned title. Falls back to a distinct id-based label rather than a shared prefix. */
+export function sessionFullTitle(session: Session, fallback?: string): string {
+  const source = sessionTitleSource(session);
+  const cleaned = source ? cleanSessionTitleText(source) : "";
+  return cleaned || fallback || `Untitled session · ${sessionShortId(session.id)}`;
+}
+
+/** List preview: cleaned and capped so a pasted essay never becomes a 5,000-pixel row. */
 export function sessionDisplayTitle(session: Session, fallback?: string): string {
-  const explicitTitle = cleanSessionTitleText(session.title?.trim() ?? "");
-  if (explicitTitle) return explicitTitle;
-  const firstPrompt = session.promptTimeline?.find((item) => item.role === "user" && item.text.trim())?.text.trim();
-  if (firstPrompt) return truncateText(cleanSessionTitleText(firstPrompt).replace(/\s+/g, " "), 120);
-  return fallback ?? `Session ${session.id.slice(0, 8)}`;
+  return truncateText(sessionFullTitle(session, fallback), 160);
+}
+
+/** Surface next to the client badge: "Codex on Terminal" beside Codex only needs "Terminal"; nothing when it repeats the client. */
+export function sessionSurfaceLabel(session: Session): string {
+  const app = session.sourceApp || surfaceLabel(session.detectedSurface);
+  const client = sourceLabel(session.sourceClient);
+  if (app === "Unknown" || app === client) return "";
+  return app.startsWith(client + " on ") ? app.slice(client.length + 4) : app;
+}
+
+/** Dominant model by recorded tokens, with how many others the session used. */
+export function sessionModelSummary(session: Session): { model: string | undefined; others: number; mixed: string | undefined } {
+  const parts = (session.modelUsage ?? []).filter((part) => part.totalTokens > 0 || part.model);
+  if (parts.length <= 1) return { model: session.model ?? parts[0]?.model, others: 0, mixed: undefined };
+  const sorted = [...parts].sort((a, b) => b.totalTokens - a.totalTokens);
+  const total = sorted.reduce((sum, part) => sum + part.totalTokens, 0);
+  return {
+    model: sorted[0]?.model ?? session.model,
+    others: sorted.length - 1,
+    mixed: sorted.map((part) => `${part.model ?? "Unknown"} ${total ? percent(part.totalTokens / total) : ""}`.trim()).join(" · "),
+  };
 }
 
 export function polishCostLanguage(value: string): string {
@@ -63,8 +115,15 @@ export function truncateText(value: string, maxLength: number): string {
 }
 
 function cleanSessionTitleText(value: string): string {
-  return value
+  const withoutContext = value.replace(contextBlock, " ").trim() || value;
+  return withoutContext
+    .replace(/```[a-z]*/gi, " ")
+    // Only paired or attributed tags are markup; a lone `<button>` or `Promise<void>` is code the title is about.
+    .replace(/<([a-z][a-z0-9_-]*)(?:\s[^<>]*)?>([\s\S]*?)<\/\1>/gi, " $2 ")
+    .replace(/<[a-z][a-z0-9_-]*\s[^<>]*=[^<>]*>/gi, " ")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/(^|\n)[ \t]*(?:#{1,6}|>|[-*+]|\d+\.)[ \t]+/g, "$1")
+    .replace(/\*\*|`/g, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -343,18 +402,47 @@ export function repoModelBreakdown(sessions: Session[], repo: RepoRow): RepoMode
     .sort((a, b) => nullableNumber(b.estimatedCostUsd) - nullableNumber(a.estimatedCostUsd) || b.totalTokens - a.totalTokens);
 }
 
-export function repoDailyBreakdown(sessions: Session[], days?: UsageGroup[]): Array<{ id: string; label: string; estimatedCostUsd: number; totalTokens: number }> {
+export type DailyCostRow = { id: string; label: string; estimatedCostUsd: number | null; totalTokens: number; sessionCount: number; unknownCostSessions: number };
+
+// null cost = sessions ran but none were priced (charts draw a gap); 0 on a filled calendar day = no activity.
+export function repoDailyBreakdown(sessions: Session[], days?: UsageGroup[]): DailyCostRow[] {
   // Server-provided days are split by request time; the session-start fallback is for responses without them.
-  if (days) return days.map((day) => ({ id: day.id, label: day.label, estimatedCostUsd: day.estimatedCostUsd ?? 0, totalTokens: day.totalTokens })).sort((a, b) => a.id.localeCompare(b.id));
-  const rows = new Map<string, { id: string; label: string; estimatedCostUsd: number; totalTokens: number }>();
-  for (const session of sessions) {
-    const id = (session.startedAt ?? session.endedAt ?? "Unknown").slice(0, 10);
-    const row = rows.get(id) ?? { id, label: id, estimatedCostUsd: 0, totalTokens: 0 };
-    row.estimatedCostUsd += session.estimatedCostUsd ?? 0;
-    row.totalTokens += session.totalTokens;
-    rows.set(id, row);
+  const rows = days
+    ? days.map((day) => ({ id: day.id, label: day.label, estimatedCostUsd: day.knownCostSessions > 0 ? day.estimatedCostUsd ?? null : null, totalTokens: day.totalTokens, sessionCount: day.sessionCount, unknownCostSessions: day.unknownCostSessions }))
+    : [...sessions.reduce((map, session) => {
+      const id = (session.startedAt ?? session.endedAt ?? "Unknown").slice(0, 10);
+      const row = map.get(id) ?? { id, label: id, estimatedCostUsd: null, totalTokens: 0, sessionCount: 0, unknownCostSessions: 0 };
+      if (session.estimatedCostUsd === undefined) row.unknownCostSessions += 1;
+      else row.estimatedCostUsd = Number(((row.estimatedCostUsd ?? 0) + session.estimatedCostUsd).toFixed(6));
+      row.totalTokens += session.totalTokens;
+      row.sessionCount += 1;
+      return map.set(id, row);
+    }, new Map<string, DailyCostRow>()).values()];
+  return fillDayGaps(rows.sort((a, b) => a.id.localeCompare(b.id)), (id) => ({ id, label: id, estimatedCostUsd: 0, totalTokens: 0, sessionCount: 0, unknownCostSessions: 0 }));
+}
+
+const isoDay = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Inserts empty calendar days between sorted YYYY-MM-DD rows so charts space dates honestly. */
+export function fillDayGaps<T extends { id: string }>(rows: T[], empty: (id: string) => T): T[] {
+  const days = rows.filter((row) => isoDay.test(row.id));
+  // shortcut: spans over 800 days keep active-day spacing for the whole axis instead of thousands of points.
+  if (days.length > 1 && (Date.parse(days.at(-1)!.id) - Date.parse(days[0]!.id)) / 86_400_000 > 800) return rows;
+  const filled: T[] = [];
+  for (const row of rows) {
+    const previous = filled.at(-1);
+    if (previous && isoDay.test(previous.id) && isoDay.test(row.id)) {
+      for (let id = nextIsoDay(previous.id); id < row.id; id = nextIsoDay(id)) filled.push(empty(id));
+    }
+    filled.push(row);
   }
-  return [...rows.values()].sort((a, b) => a.id.localeCompare(b.id)).map((row) => ({ ...row, estimatedCostUsd: Number(row.estimatedCostUsd.toFixed(6)) }));
+  return filled;
+}
+
+function nextIsoDay(id: string): string {
+  const date = new Date(`${id}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
 }
 
 export function repoCommandTotals(sessions: Session[]): RepoCommandTotals {
@@ -480,6 +568,7 @@ export function readableWarning(warning: string): string {
   if (normalized === "output_heavy_sessions") return "Output tokens are unusually high compared with total token volume.";
   if (normalized === "high-token no-edit") return "A high-token session had no detected file edits.";
   if (normalized === "duplicate_or_stale_token_snapshots_skipped") return "Duplicate or stale token snapshots were skipped while counting tokens.";
+  if (normalized.startsWith("free_model:")) return `${warning.split(":").slice(2).join(":")} is a free OpenCode model, so its OpenCode requests cost $0.`;
   if (normalized.startsWith("inherited_pricing:")) {
     const [, model, rateModel] = warning.split(":");
     return `${model} uses the ${rateModel} rate card.`;
@@ -496,6 +585,17 @@ export function readableWarning(warning: string): string {
 
 export function unpricedModelsFromWarnings(warnings: string[]): string[] {
   return [...new Set(warnings.filter((warning) => warning.startsWith("unknown_pricing_model:")).map((warning) => warning.slice("unknown_pricing_model:".length)).filter(Boolean))];
+}
+
+/** Model ids whose draft rates differ from the saved table (added, removed or edited). */
+export function changedPricingModels(draft: Record<string, ModelPricing>, saved: Record<string, ModelPricing>): string[] {
+  const rates = (pricing: ModelPricing | undefined) => JSON.stringify(Object.entries(pricing ?? {}).filter(([, value]) => value !== undefined).sort(([a], [b]) => a.localeCompare(b)));
+  return [...new Set([...Object.keys(draft), ...Object.keys(saved)])].filter((model) => rates(draft[model]) !== rates(saved[model])).sort();
+}
+
+/** A draft that matches the saved table is dropped, so a later table (after a save or local data reset) can't be overwritten by it. Edits during a save are kept. */
+export function nextPricingDraft(next: Record<string, ModelPricing>, saved: Record<string, ModelPricing>, saving: boolean): Record<string, ModelPricing> | null {
+  return !saving && changedPricingModels(next, saved).length === 0 ? null : next;
 }
 
 export function pricingEditModel(model: string, draft: Record<string, ModelPricing>): string {
@@ -603,6 +703,16 @@ export function pricingProvider(model: string): Exclude<PricingProviderFilter, "
 
 export function pricingMissing(row: PricingRow): boolean {
   return !isUsableModelPricing(row.pricing);
+}
+
+/** Models with at least one OpenCode free-model request in the scan (`free_model:opencode:<model>`). */
+export function freeModelsFromWarnings(warnings: string[]): string[] {
+  return [...new Set(warnings.filter((warning) => warning.startsWith("free_model:opencode:")).map((warning) => warning.slice("free_model:opencode:".length)).filter(Boolean))];
+}
+
+/** A model with no rate that the scan priced as an OpenCode free model and never left unpriced. */
+export function pricingFree(row: PricingRow, warningModels: string[], freeModels: string[]): boolean {
+  return pricingMissing(row) && OPENCODE_FREE_MODELS.includes(row.model) && freeModels.includes(row.model) && !warningModels.includes(row.model);
 }
 
 export function compactModelLabel(model: string): string {
@@ -843,8 +953,9 @@ export function sortSessionRows(sessions: Session[], sort: { key: SessionSortKey
 export function compareSession(a: Session, b: Session, key: SessionSortKey): number {
   if (key === "repo") return a.repoName.localeCompare(b.repoName);
   if (key === "app") return `${sourceLabel(a.sourceClient)} ${a.sourceApp}`.localeCompare(`${sourceLabel(b.sourceClient)} ${b.sourceApp}`);
-  if (key === "session") return (a.title ?? a.id).localeCompare(b.title ?? b.id);
-  if (key === "model") return (a.model ?? "Unknown").localeCompare(b.model ?? "Unknown");
+  // Sort by what the row shows: the cleaned title and the main model.
+  if (key === "session") return sessionFullTitle(a).localeCompare(sessionFullTitle(b));
+  if (key === "model") return (sessionModelSummary(a).model ?? "Unknown").localeCompare(sessionModelSummary(b).model ?? "Unknown");
   if (key === "started") return (a.startedAt ?? "").localeCompare(b.startedAt ?? "");
   if (key === "cost") return nullableNumber(a.estimatedCostUsd) - nullableNumber(b.estimatedCostUsd);
   if (key === "tokens") return a.totalTokens - b.totalTokens;
@@ -861,19 +972,43 @@ export function compareSession(a: Session, b: Session, key: SessionSortKey): num
   return a.messageCount - b.messageCount;
 }
 
+const legacyDefaultColumns = ["input", "cached", "output", "reasoning", "messages", "prompts", "commands", "commandIssues", "edits"];
+
+/** Saved column choice: v2 wins; a customised v1 list carries over, the old default every visitor stored does not. */
+export function savedSessionColumns(v2: string | null, v1: string | null): SessionColumnKey[] {
+  const parse = (raw: string | null) => {
+    try {
+      const value: unknown = JSON.parse(raw ?? "null");
+      return Array.isArray(value) ? value.filter((key): key is string => typeof key === "string") : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const current = parse(v2);
+  const legacy = current ? undefined : parse(v1);
+  const legacyIsDefault = legacy?.length === legacyDefaultColumns.length && legacyDefaultColumns.every((key) => legacy.includes(key));
+  const keys = current ?? (legacy && !legacyIsDefault ? legacy : undefined);
+  return keys ? sessionColumnOptions.filter((option) => keys.includes(option.key)).map((option) => option.key) : defaultSessionColumns;
+}
+
 export function sessionMatchesSearch(session: Session, search: string): boolean {
   const query = search.trim().toLowerCase();
   if (!query) return true;
   const isUnpricedTokenSession = session.estimatedCostUsd === undefined && session.totalTokens > 0;
   const haystack = [
-    session.title,
+    sessionFullTitle(session),
+    sessionTitleSource(session),
     session.id,
     session.repoName,
     session.sourceApp,
     surfaceLabel(session.detectedSurface),
     session.model,
+    ...(session.modelUsage ?? []).map((part) => part.model),
     outcomeLabel(session.sessionOutcome),
     isUnpricedTokenSession ? "unpriced cannot be priced missing pricing missing price missing token split missing token breakdown api-equivalent cost unavailable" : undefined,
+    // Keywords used by Data quality "Open affected sessions" actions.
+    session.parseStatus === "failed" || (session.parseErrors?.length ?? 0) > 0 ? "parsed partially parse issue" : undefined,
+    session.warnings.includes("repo_unverified_no_git_root") ? "repo unverified" : undefined,
     ...session.warnings.map(readableWarning),
   ].filter(Boolean).join(" ").toLowerCase();
   return haystack.includes(query);
@@ -905,7 +1040,8 @@ export function sessionMatchesRepoQuickFilter(session: Session, filter: RepoSess
 
 export function sessionCostOutlierThreshold(sessions: Session[]): number | undefined {
   const costs = sessions.map((session) => session.estimatedCostUsd).filter((value): value is number => value !== undefined).sort((a, b) => a - b);
-  if (costs.length < 3) return costs.at(-1);
+  // With fewer than three priced sessions there is no meaningful "typical" cost to stand out from.
+  if (costs.length < 3) return undefined;
   const average = costs.reduce((sum, value) => sum + value, 0) / costs.length;
   return Math.max(average * 2, costs[Math.floor(costs.length * 0.75)] ?? average);
 }
@@ -973,7 +1109,7 @@ export function exportSessionsCsv(sessions: Session[]): void {
     repoRoot: session.repoRoot,
     source: sourceLabel(session.sourceClient),
     app: session.sourceApp ?? surfaceLabel(session.detectedSurface),
-    session: sessionDisplayTitle(session),
+    session: sessionFullTitle(session),
     sessionId: session.id,
     model: session.model ?? "Unknown",
     startedAt: session.startedAt ?? "",
@@ -1145,9 +1281,10 @@ export function rtkRecommendedActions({
 export function sessionPositiveSignals(session: Session): string[] {
   const items: string[] = [];
   if ((session.fileEditCount ?? 0) > 0) items.push(`${count(session.fileEditCount ?? 0, "file edit")} detected.`);
-  if (importantCommandFailures(session) === 0) items.push("No possible failed commands detected.");
+  if (session.sourceClient === "codex" && importantCommandFailures(session) === 0) items.push("No possible failed commands in classified shell exits.");
   if (session.parseStatus === "ok") items.push("Local session log parsed cleanly.");
-  if (session.tokenConfidence === "high") items.push("Token counting confidence is high.");
+  // Parser problems undermine token counts, so never pair them with a high-confidence claim.
+  if (session.tokenConfidence === "high" && (!session.parseStatus || session.parseStatus === "ok")) items.push("Token counting confidence is high.");
   if (session.inputTokens > 0 && session.cachedInputTokens / session.inputTokens >= 0.5) items.push("Cached input reuse was strong.");
   if (session.repoRoot && !session.repoRoot.includes("unverified")) items.push("Session resolved to a repo or folder.");
   return items;
@@ -1160,7 +1297,7 @@ export function sessionConcernSignals(session: Session): string[] {
   if (session.sessionOutcome === "partial" || session.sessionOutcome === "failed") items.push(`Outcome is ${outcomeLabel(session.sessionOutcome).toLowerCase()}; check whether the work completed.`);
   if ((session.fileEditCount ?? 0) === 0 && session.totalTokens > 1_000_000) items.push("High-token session with no detected file edits.");
   if (session.estimatedCostUsd === undefined && session.totalTokens > 0) items.push("API-equivalent cost unavailable because pricing or token split is missing.");
-  if (session.parseStatus && session.parseStatus !== "ok") items.push("Parser reported issues for this session.");
+  if (session.parseStatus && session.parseStatus !== "ok") items.push("Parser reported issues; token, cost and activity counts may be incomplete. Details are in Metadata.");
   if (session.detectedSurface === "unknown") items.push("Surface could not be detected from local logs.");
   if (session.repoName.toLowerCase().includes("unknown") || session.warnings.includes("repo_unverified_no_git_root")) items.push("Repo/folder grouping is unverified because no Git root was detected.");
   if ((session.tokenSnapshotCount ?? 0) === 0 && session.totalTokens === 0) items.push("No token checkpoints were available.");

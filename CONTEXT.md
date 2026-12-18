@@ -4,8 +4,8 @@ RepoSpend is a local-first AI coding usage dashboard. The product promise is rep
 
 ## Current Release
 
-- Version: `0.3.0`
-- Version 0.3.0 includes Agents, Capacity, Efficiency, searchable Cost lab comparisons and background scans.
+- Version: `0.4.0` (local candidate)
+- Version 0.4.0 adds weekly Markdown reports, session evidence, an offline Value Index in Cost lab and first-run recovery.
 - Gemini CLI, Antigravity, and OpenCode sources, what-if simulator, cache insights, task/commit spend, weekly change drivers, optional historical pricing, and GPT-6.3 Astra pricing released December 12, 2026
 - Scope: early debug release
 - Source clients (automatic): Codex (`codex`), Claude Code (`claude`), GitHub Copilot (`copilot`), Gemini CLI (`gemini-cli`), Antigravity (`antigravity`), OpenCode (`opencode`); Cursor (`cursor`) is opt-in and experimental
@@ -35,14 +35,14 @@ The local demo runs with `npx repospend demo`. A separate static build uses the 
 ## Domain Terms
 
 - **Codex Session**: A local Codex thread or session file imported read-only from `~/.codex`.
-- **Token Checkpoint**: A token-count record emitted by Codex logs. Some checkpoints are cumulative, so RepoSpend prefers the final valid checkpoint per session instead of summing repeated checkpoints.
+- **Token Checkpoint**: A token-count record emitted by Codex logs. Some checkpoints are cumulative, so RepoSpend sums per-turn last_token_usage deltas when present and uses cumulative checkpoints as a fallback.
 - **Token Aggregation**: The process that turns Codex token events into normalized input, cached input, output, reasoning, and total token counts, plus method and confidence.
 - **Repo Usage Rollup**: A Git-repository-level aggregate that combines normalized sessions, token totals, API-equivalent cost, warnings, command friction, and Token ROI.
 - **Dashboard Snapshot**: The filtered, zero-token-cleaned read model used by the local API and dashboard.
 - **Usage Health**: Derived signals that explain what looks healthy, what needs attention, and which sessions are affected.
 - **Agent Friction**: Command signals focused on important failures, repeated failure clusters, high-impact command issues, and harmless non-zero exits.
 - **Pricing Request**: One normalized request (model, input, cached input, cache writes by TTL, output, reasoning, timestamp). Kept in memory for repricing; never returned by the local API.
-- **Pricing Coverage**: How an estimate was priced: exact card, inherited card, user override, partial (some requests unpriced), or unknown.
+- **Pricing Coverage**: How an estimate was priced: exact card, inherited card, user override, partial (some requests unpriced), free (an exact provider-listed free model, such as OpenCode Zen free models), or unknown.
 - **What-if Simulation**: Actual recorded requests repriced with another model's card, request by request, keeping long-context tiers. A local estimate, not a forecast.
 - **Historical Pricing**: Optional repricing with the rates that were effective at each request's date. Current rates are the default.
 - **Change Driver**: The model, repo, or source contributing most to a week-over-week change in spend.
@@ -62,3 +62,6 @@ The local demo runs with `npx repospend demo`. A separate static build uses the 
 - Keep cost language careful: estimates are not actual bills, subscription usage, savings, or invoices.
 - Keep local-first trust visible: no login, no telemetry, no cloud sync.
 - Avoid project-level setup; first run should work without creating repo config files.
+- Unknown cost is never shown as $0: charts leave gaps for unpriced buckets, label partially priced ones, and average only priced buckets. Days with no activity are real zeros.
+- Scope every conclusion to the evidence it covers ("No failures detected in classified sessions", "in N requests with transcript evidence") instead of a blanket all-clear.
+- Unsaved settings edits survive dashboard refreshes, navigation and failed saves; a browser reload asks first. The public demo stays read-only.

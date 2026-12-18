@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { promisify } from "node:util";
+import { StringDecoder } from "node:string_decoder";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -9,6 +10,20 @@ import type { CapacityReport, CapacityWindow } from "@repospend/types";
 function percent(n: unknown): n is number {
   return typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100;
 }
+// Label windows by duration, never by primary/secondary position, so a weekly-only plan gets no short window.
+function codexWindow(used: unknown, mins: unknown, resetsAt: unknown, observed: number): CapacityWindow[] {
+  if (!percent(used) || !(typeof mins === "number" && mins > 0)) return [];
+  return [
+    {
+      provider: "Codex",
+      pool: "Account",
+      window: mins === 10080 ? "Weekly" : mins % 60 ? mins + " min" : mins / 60 + " hours",
+      remaining: 100 - used,
+      observed,
+      reset: typeof resetsAt === "number" && Number.isFinite(resetsAt) ? resetsAt * 1000 : null,
+    },
+  ];
+}
 export function codexWindows(line: string): CapacityWindow[] {
   if (!line.includes('"rate_limits"')) return [];
   try {
@@ -16,23 +31,95 @@ export function codexWindows(line: string): CapacityWindow[] {
     const observed = Date.parse(timestamp);
     const limits = payload?.rate_limits;
     if (!Number.isFinite(observed) || !limits || (limits.limit_id && limits.limit_id !== "codex")) return [];
-    return [limits.primary, limits.secondary].flatMap((w): CapacityWindow[] => {
-      if (!percent(w?.used_percent) || !(w.window_minutes > 0)) return [];
-      const minutes = Number(w.window_minutes);
-      return [
-        {
-          provider: "Codex",
-          pool: "Account",
-          window: minutes === 10080 ? "Weekly" : minutes % 60 ? minutes + " min" : minutes / 60 + " hours",
-          remaining: 100 - w.used_percent,
-          observed,
-          reset: Number.isFinite(w.resets_at) ? w.resets_at * 1000 : null,
-        },
-      ];
-    });
+    return [limits.primary, limits.secondary].flatMap((w) => codexWindow(w?.used_percent, w?.window_minutes, w?.resets_at, observed));
   } catch {
     return [];
   }
+}
+// Maps an app-server `account/rateLimits/read` result.
+export function codexLiveWindows(result: unknown, observed: number): CapacityWindow[] {
+  const r = result as { rateLimits?: any; rateLimitsByLimitId?: Record<string, any> } | null;
+  const limits = r?.rateLimitsByLimitId?.codex ?? r?.rateLimits;
+  if (!limits || (limits.limitId && limits.limitId !== "codex")) return [];
+  return [limits.primary, limits.secondary].flatMap((w) => codexWindow(w?.usedPercent, w?.windowDurationMins, w?.resetsAt, observed));
+}
+
+type CodexFailure = NonNullable<CapacityReport["codexFailure"]>;
+type CodexResult = { rows: CapacityWindow[]; failure?: CodexFailure };
+type Start = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+// Asks the signed-in Codex app server for account limits only: no thread, no model request, no credential reads.
+export function codexUsage(start: Start = spawn, timeout = 12000, grace = 1000): Promise<CodexResult> {
+  return new Promise((resolve) => {
+    let child: ChildProcess | undefined;
+    let buffer = "";
+    let bytes = 0;
+    const decoder = new StringDecoder("utf8");
+    let stage: "initialize" | "limits" | "done" = "initialize";
+    const finish = (result: CodexResult) => {
+      if (stage === "done") return;
+      stage = "done";
+      buffer = "";
+      clearTimeout(timer);
+      resolve(result);
+      const c = child;
+      if (!c) return;
+      // Stdin EOF first: on older Node or Windows the npm wrapper spawns the native binary, and killing only
+      // the wrapper could orphan it. Escalate only if the process ignores EOF.
+      c.stdin?.end();
+      if (c.exitCode !== null || c.signalCode !== null) return;
+      let kill: NodeJS.Timeout | undefined;
+      const term = setTimeout(() => {
+        c.kill("SIGTERM");
+        kill = setTimeout(() => c.kill("SIGKILL"), grace * 2).unref();
+      }, grace).unref();
+      c.once("exit", () => (clearTimeout(term), clearTimeout(kill)));
+    };
+    const fail = (failure: CodexFailure) => finish({ rows: [], failure });
+    const send = (message: object) => child?.stdin?.write(JSON.stringify(message) + "\n");
+    const timer = setTimeout(() => fail("timeout"), timeout);
+    try {
+      child = start("codex", ["app-server"], { cwd: os.homedir(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    } catch (error) {
+      return fail((error as { code?: string }).code === "ENOENT" ? "missing" : "command");
+    }
+    child.on("error", (error: NodeJS.ErrnoException) => fail(error.code === "ENOENT" ? "missing" : "command"));
+    child.on("exit", () => fail("command"));
+    child.stdin?.on("error", () => fail("command"));
+    child.stdout?.on("error", () => fail("command"));
+    // After finishing, output is still drained so the process never blocks on a full pipe, but nothing is kept.
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stage === "done") return;
+      // The cap counts every raw byte received, including lines already parsed.
+      bytes += chunk.length;
+      if (bytes > 256 * 1024) return fail("format");
+      buffer += decoder.write(chunk);
+      // Every path that finishes also returns, so the loop never runs past a result.
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        let message: { id?: unknown; result?: unknown; error?: { message?: unknown } } | null;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!message || typeof message !== "object") continue;
+        // Each response is used once and only in order; early or repeated ids are ignored.
+        if (message.id === 1 && stage === "initialize") {
+          if (message.error) return fail("command");
+          stage = "limits";
+          send({ method: "initialized" });
+          send({ method: "account/rateLimits/read", id: 2, params: null });
+        } else if (message.id === 2 && stage === "limits") {
+          // The error text can name the account, so only its category leaves this function.
+          if (message.error) return fail(/auth|log(ged)? ?in|sign/i.test(String(message.error.message)) ? "auth" : "command");
+          const rows = codexLiveWindows(message.result, Date.now());
+          return finish(rows.length ? { rows } : { rows, failure: "format" });
+        }
+      }
+    });
+    send({ method: "initialize", id: 1, params: { clientInfo: { name: "repospend", title: "RepoSpend", version: "1" } } });
+  });
 }
 
 // Examine bounded tails of recent rollouts. Never blend windows across observations.
@@ -177,12 +264,22 @@ export function mergeUsage(previous: CapacityWindow[], rows: CapacityWindow[][])
   const reports = [...previous.filter((w) => failed.includes(w.provider)), ...rows.flat()];
   return { failed, reports };
 }
+// Pick one whole Codex observation, keeping its own time; windows from different sources never mix.
+// A successful live reading wins while it is current (30 minutes, like the page): a newer log line can come from
+// another session or account. After a failed check or once it is old, the newer observation wins and is labeled.
+export function pickCodex(live: CapacityWindow[], log: CapacityWindow[], liveFailed = false, now = Date.now()) {
+  if (live.length && !liveFailed && now - live[0]!.observed <= 1800000) return { rows: live, source: "app-server" as const };
+  if (live.length && live[0]!.observed >= (log[0]?.observed ?? 0)) return { rows: live, source: "app-server" as const };
+  return log.length ? { rows: log, source: "log" as const } : { rows: [] };
+}
 let claudeFailure: CapacityReport["claudeFailure"];
+let codexFailure: CapacityReport["codexFailure"];
+let codexLive: CapacityWindow[] = [];
 let failed: string[] = [];
 let reports: CapacityWindow[] = [];
 let refresh: Promise<void> | undefined;
 let refreshAvailableAt = 0;
-export async function capacity(update: boolean): Promise<CapacityReport> {
+export async function capacity(update: boolean, readCodex: () => Promise<CodexResult> = codexUsage): Promise<CapacityReport> {
   if (update && !refresh && Date.now() >= refreshAvailableAt) {
     refreshAvailableAt = Date.now() + 30000;
     refresh = Promise.all([
@@ -190,10 +287,14 @@ export async function capacity(update: boolean): Promise<CapacityReport> {
       runUsageCommand("agy", ["usage", "--json"])
         .then((s) => agyWindows(s, Date.now()))
         .catch(() => []),
+      readCodex(),
     ])
-      .then(([claude, agy]) => {
+      .then(([claude, agy, codex]) => {
         claudeFailure = claude.failure;
         ({ reports, failed } = mergeUsage(reports, [claude.rows, agy]));
+        codexFailure = codex.failure;
+        // A failed check keeps the previous live reading with its original time.
+        if (codex.rows.length) codexLive = codex.rows;
       })
       .finally(() => {
         refresh = undefined;
@@ -201,18 +302,21 @@ export async function capacity(update: boolean): Promise<CapacityReport> {
   }
   // Navigation can start a read while an explicit refresh is still pending.
   if (refresh) await refresh;
-  let codex: CapacityWindow[] = [];
+  let log: CapacityWindow[] = [];
   try {
-    codex = latestCodex();
+    log = latestCodex();
   } catch {
     /* Missing or changing rollout. */
   }
-  const windows = [...codex, ...reports];
+  const codex = pickCodex(codexLive, log, codexFailure !== undefined);
+  const windows = [...codex.rows, ...reports];
   return {
     ...capacitySources(),
     refreshAvailableAt,
     failed,
     ...(claudeFailure ? { claudeFailure } : {}),
+    ...(codexFailure ? { codexFailure } : {}),
+    ...(codex.source ? { codexSource: codex.source } : {}),
     windows,
     unavailable: ["Codex", "Claude Code", "Antigravity"].filter((p) => !windows.some((w) => w.provider === p)),
   };

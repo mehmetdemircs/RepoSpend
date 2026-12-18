@@ -108,7 +108,7 @@ export function buildCostAnalysis(input: CostAnalysisInput): CostAnalysisRespons
       : [],
     whatIfModels,
     cache: cacheInsights(items, costs, pricing, mode),
-    weekly: weeklyChange(weeklyItems, weeklyCosts, input.weekEndMs ?? (input.now ?? new Date()).getTime()),
+    weekly: weeklyChange(input.weeklySessions ?? input.sessions, weeklyItems, weeklyCosts, input.weekEndMs ?? (input.now ?? new Date()).getTime()),
     tasks: taskCosts(input.sessions, items, costs),
     commits: attributeCommits(items, costs, input.commits),
   };
@@ -215,7 +215,7 @@ function modelKey(model: string | undefined): string {
 function pricingCoverage(items: AnalysisItem[], priced: PricedItems, pricing: PricingTable): PricingCoverageReport {
   const rows = new Map<string, PricingCoverageRow>();
   const rowStatuses = new Map<string, Set<PricingCoverageStatus>>();
-  const byStatus = Object.fromEntries((["exact", "inherited", "override", "partial", "unknown"] as const).map((status) => [status, { models: 0, requests: 0, totalTokens: 0 }])) as PricingCoverageReport["byStatus"];
+  const byStatus = Object.fromEntries((["exact", "inherited", "override", "partial", "unknown", "free"] as const).map((status) => [status, { models: 0, requests: 0, totalTokens: 0 }])) as PricingCoverageReport["byStatus"];
   items.forEach((item, index) => {
     const model = modelKey(item.request.model);
     const billing = item.request.sourceClient === "copilot" ? "copilot" : "direct";
@@ -261,7 +261,7 @@ function pricingCoverage(items: AnalysisItem[], priced: PricedItems, pricing: Pr
 function rowCoverageStatus(statuses: Set<PricingCoverageStatus>): PricingCoverageStatus {
   if (statuses.size <= 1) return [...statuses][0] ?? "unknown";
   if (statuses.has("unknown") || statuses.has("partial")) return "partial";
-  return statuses.has("override") ? "override" : statuses.has("inherited") ? "inherited" : "exact";
+  return statuses.has("override") ? "override" : statuses.has("inherited") ? "inherited" : statuses.has("exact") ? "exact" : "free";
 }
 
 function historicalComparison(items: AnalysisItem[], currentCosts: Array<number | undefined>, historicalCosts: Array<number | undefined>): HistoricalPricingComparison {
@@ -407,11 +407,15 @@ function cacheRow(rows: Map<string, CacheInsightRow>, id: string, label: string)
   return row;
 }
 
-function weeklyChange(items: AnalysisItem[], costs: Array<number | undefined>, weekEndMs: number): WeeklyChange {
+function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], costs: Array<number | undefined>, weekEndMs: number): WeeklyChange {
   const currentStart = weekEndMs - WEEK_MS;
   const previousStart = weekEndMs - 2 * WEEK_MS;
-  const current = emptyCost();
-  const previous = emptyCost();
+  const week = () => ({ ...emptyCost(), missingUsageSessions: 0, inputTokens: 0, cachedInputTokens: 0, sessions: new Set<NormalizedUsage>() });
+  const current = week();
+  const previous = week();
+  function totals({ sessions, ...cost }: ReturnType<typeof week>) {
+    return { ...cost, sessionCount: sessions.size, knownCostUsd: round(cost.knownCostUsd) };
+  }
   const dimensions = { byModel: new Map<string, WeeklyDriverRow>(), byRepo: new Map<string, WeeklyDriverRow>(), bySource: new Map<string, WeeklyDriverRow>() };
   let undatedRequests = 0;
   items.forEach((item, index) => {
@@ -423,7 +427,11 @@ function weeklyChange(items: AnalysisItem[], costs: Array<number | undefined>, w
     const inPrevious = item.timeMs > previousStart && item.timeMs <= currentStart;
     if (!inCurrent && !inPrevious) return;
     const cost = costs[index];
-    addCost(inCurrent ? current : previous, item, cost);
+    const period = inCurrent ? current : previous;
+    addCost(period, item, cost);
+    period.sessions.add(item.session);
+    period.inputTokens += item.request.inputTokens;
+    period.cachedInputTokens += item.request.cachedInputTokens;
     const model = modelKey(item.request.model);
     const keys: Array<[Map<string, WeeklyDriverRow>, string, string]> = [
       [dimensions.byModel, model, model],
@@ -442,6 +450,16 @@ function weeklyChange(items: AnalysisItem[], costs: Array<number | undefined>, w
       rows.set(id, row);
     }
   });
+  // A visible transcript can carry a start date but no token-bearing units.
+  // Count it once without inventing a priced request or billing it at zero.
+  for (const session of sessions) {
+    if (current.sessions.has(session) || previous.sessions.has(session) || session.totalTokens > 0) continue;
+    const start = timestamp(session.startedAt);
+    if (start === undefined || start <= previousStart || start > weekEndMs) continue;
+    const period = start > currentStart ? current : previous;
+    period.sessions.add(session);
+    period.missingUsageSessions++;
+  }
   const drivers = (rows: Map<string, WeeklyDriverRow>) => [...rows.values()]
     .map((row) => ({ ...row, currentCostUsd: round(row.currentCostUsd), previousCostUsd: round(row.previousCostUsd), deltaUsd: round(row.currentCostUsd - row.previousCostUsd) }))
     .sort((a, b) => Math.abs(b.deltaUsd) - Math.abs(a.deltaUsd) || Math.abs(b.currentTokens - b.previousTokens) - Math.abs(a.currentTokens - a.previousTokens))
@@ -449,8 +467,8 @@ function weeklyChange(items: AnalysisItem[], costs: Array<number | undefined>, w
   return {
     currentWeek: { from: new Date(currentStart).toISOString(), to: new Date(weekEndMs).toISOString() },
     previousWeek: { from: new Date(previousStart).toISOString(), to: new Date(currentStart).toISOString() },
-    current: { ...current, knownCostUsd: round(current.knownCostUsd) },
-    previous: { ...previous, knownCostUsd: round(previous.knownCostUsd) },
+    current: totals(current),
+    previous: totals(previous),
     deltaUsd: round(current.knownCostUsd - previous.knownCostUsd),
     undatedRequests,
     byModel: drivers(dimensions.byModel),

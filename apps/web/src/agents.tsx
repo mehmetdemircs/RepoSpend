@@ -119,6 +119,7 @@ export function AgentPanel({
       </p>
     );
   const series = data.agentActivity?.find((r) => r.client === row.client);
+  const effortKnown = series?.efforts.some((e) => e.effort !== "Unknown") ?? false;
   const axis = (series?.interval === "hour" ? data.hours : data.days)
     .map((g) => g.id)
     .filter((k) => !k.startsWith("unknown"))
@@ -140,7 +141,7 @@ export function AgentPanel({
           )}
         </div>
         <div className="agent-line agent-labels" aria-hidden="true">
-          <span>Agent</span>
+          <span>Agent · daily tokens</span>
           <span>{metric} · share</span>
           <span>{metric==="Sessions"?"Tokens":"Sessions"}</span>
           <span>Cache reads</span>
@@ -278,22 +279,24 @@ export function AgentPanel({
             <div>
               <h3>Largest sessions</h3>
               {row.list.slice(0, 5).map((s) => (
-                <button key={s.id} title={s.id} onClick={() => onSession(s.id)}>
-                  <span>
-                    {sessionDisplayTitle(s, s.id.length <= 32 ? s.id : s.repoName)} · {formatDateTime(s.startedAt)}
+                <button type="button" key={s.id} title={sessionDisplayTitle(s)} onClick={() => onSession(s.id)}>
+                  <span className="agent-session">
+                    <span>{sessionDisplayTitle(s)}</span>
+                    <small>{s.repoName} · {formatDateTime(s.startedAt)}</small>
                   </span>
                   <b>{compactNumber(s.totalTokens)}</b>
                 </button>
               ))}
             </div>
           </div>
-          <div className="agent-effort">
-            <h3>Model and effort · recorded requests</h3>
+          <div className={`agent-effort ${effortKnown ? "" : "agent-effort-no-effort"}`}>
+            <h3>{effortKnown ? "Model and effort" : "Models"} · recorded requests</h3>
+            {series?.efforts.length ? <div className="agent-effort-head" aria-hidden="true"><span>Model</span>{effortKnown ? <span>Effort</span> : null}<span>Requests</span><b>Tokens</b></div> : null}
             {series?.efforts.length ? (
               series.efforts.map((e) => (
                 <div key={JSON.stringify([e.model, e.effort])}>
                   <span>{e.model}</span>
-                  <span>{e.effort}</span>
+                  {effortKnown ? <span><small className="agent-effort-label">Effort · </small>{e.effort}</span> : null}
                   <span>{e.requests.toLocaleString()} {e.requests === 1 ? "request" : "requests"}</span>
                   <b>{compactNumber(e.tokens)} tokens</b>
                 </div>
@@ -304,8 +307,7 @@ export function AgentPanel({
           </div>
           <p className="agent-note">
             Top repositories and largest sessions are ranked by tokens. Estimates describe priced sessions. Cache
-            writes are included in input where reported. Unknown effort means
-            the source omitted it.
+            writes are included in input where reported. {effortKnown ? "Unknown effort means the source omitted it." : "Effort is hidden because this agent did not record it."}
           </p>
         </section>
       )}

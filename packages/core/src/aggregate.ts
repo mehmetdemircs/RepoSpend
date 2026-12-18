@@ -1,5 +1,5 @@
 import type { NormalizedUsage, PricingRequest, Summary, UsageGroup } from "@repospend/types";
-import { sessionWithRequests, timedRequests } from "./filters.js";
+import { sessionPricingNotes, sessionWithRequests, timedRequests } from "./filters.js";
 import { defaultPricing, type PricingTable } from "./pricing.js";
 
 export type { Summary, UsageGroup } from "@repospend/types";
@@ -187,7 +187,8 @@ function timeSlices(session: NormalizedUsage, keyOf: (date?: string) => string, 
     else buckets.set(key, [request]);
   }
   if (buckets.size === 1) return [[buckets.keys().next().value as string, session]];
-  return [...buckets].map(([key, requests]) => [key, sessionWithRequests(session, requests, pricing)]);
+  const stale = sessionPricingNotes(session, pricing);
+  return [...buckets].map(([key, requests]) => [key, sessionWithRequests(session, requests, pricing, stale)]);
 }
 
 function groupBy(sessions: NormalizedUsage[], keyFn: (session: NormalizedUsage) => string, labelFn: (session: NormalizedUsage) => string): UsageGroup[] {

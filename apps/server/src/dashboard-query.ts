@@ -1,4 +1,4 @@
-import type { AnalysisPricingMode, NormalizedUsage, UsageFilters } from "@repospend/types";
+import type { AnalysisPricingMode, DashboardFilterOptions, DashboardRepo, DashboardSnapshot, NormalizedUsage, SourceClient, UsageFilters } from "@repospend/types";
 
 export interface DashboardReadOptions {
   splitSourceApps?: boolean;
@@ -54,6 +54,25 @@ function listQuery(value: unknown): string[] | undefined {
   return parsed.length ? parsed : undefined;
 }
 
+/** Repo rollups repeat every top-level session. Responses send each session once; clients regroup by repoRoot. */
+export function responseRepos(repos: DashboardSnapshot["repos"]): DashboardRepo[] {
+  return repos.map(({ sessions, ...repo }) => (void sessions, repo));
+}
+
+/** Filter choices without per-session payloads, for pages that never list sessions. */
+export function dashboardFilterOptions(data: DashboardSnapshot): DashboardFilterOptions {
+  const totals = new Map<SourceClient, number>();
+  for (const session of data.sessions) totals.set(session.sourceClient, (totals.get(session.sourceClient) ?? 0) + session.totalTokens);
+  return {
+    sources: data.sources,
+    sourceTotals: Array.from(totals, ([sourceClient, totalTokens]) => ({ sourceClient, totalTokens })),
+    repos: data.repos.map(({ sessions, days, ...repo }) => (void sessions, void days, repo)),
+    models: data.models,
+    sourceApps: data.sourceApps,
+    scan: data.scan,
+  };
+}
+
 export function displaySessions(sessions: NormalizedUsage[], options: DashboardReadOptions): NormalizedUsage[] {
   if (!options.splitSourceApps) return sessions;
   return sessions.map((session) => {
@@ -66,8 +85,10 @@ function sourceScopedAppLabel(session: NormalizedUsage): string {
   const app = session.sourceApp || fallbackSurfaceLabel(session.detectedSurface);
   if (!app || app === "Unknown") return sourceClientLabel(session.sourceClient);
   if (session.sourceClient === "copilot" && app === "Copilot CLI") return "GitHub Copilot CLI";
-  if (!shouldScopeApp(app)) return app;
-  return `${sourceClientLabel(session.sourceClient)} on ${app}`;
+  const client = sourceClientLabel(session.sourceClient);
+  // "Gemini CLI" already names its client; avoid "Gemini CLI on Gemini CLI".
+  if (!shouldScopeApp(app) || app.toLowerCase().startsWith(client.toLowerCase())) return app;
+  return `${client} on ${app}`;
 }
 
 function shouldScopeApp(app: string): boolean {

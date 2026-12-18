@@ -105,13 +105,15 @@ function healthSignalContext(input: UsageHealthInput): HealthSignalContext {
 const healthSignalDetectors: HealthSignalDetector[] = [
   {
     id: "repo-grouping",
-    detect({ scan }) {
-      if (scan.repoCount <= 0) return undefined;
+    detect({ scan, repos }) {
+      const verified = repos.filter((repo) => repo.verified !== false).length;
+      if (scan.repoCount <= 0 || verified <= 0) return undefined;
+      const unresolved = repos.length - verified;
       return {
       id: "repo-grouping",
       tone: "good",
       title: "Repo grouping is working",
-      detail: `RepoSpend discovered ${count(scan.repoCount, "repo")} and merges nested working directories into repo roots.`,
+      detail: `RepoSpend verified ${count(verified, "Git repo")} and merges nested working directories into repo roots.${unresolved ? ` ${count(unresolved, "folder")} could not be matched to a Git root.` : ""}`,
       metric: count(scan.sessionCount, "session"),
       affectedSessionIds: [],
       };
@@ -208,16 +210,21 @@ const healthSignalDetectors: HealthSignalDetector[] = [
     id: "no-code-sessions",
     detect({ noCodeRate, noCodeSessions, summary }) {
       if (noCodeRate <= 0.5 || summary.sessionCount < 3) return undefined;
+      const averageTokens = summary.totalTokens / summary.sessionCount;
+      const highTokenNoCode = noCodeSessions.filter((session) => session.totalTokens > averageTokens);
+      // Small research-only sessions are normal; with no above-average one there is nothing to review.
+      if (!highTokenNoCode.length) return undefined;
       return {
       id: "no-code-sessions",
       tone: "attention",
       title: "Many sessions have no detected edits",
-      detail: `${count(summary.noCodeChangeSessions, "session")} used tokens without detected file edits.`,
+      detail: `${count(summary.noCodeChangeSessions, "session")} used tokens without detected file edits; ${count(highTokenNoCode.length, "above-average token session")} counted as affected.`,
       action: "Some may be research-only, but high-token no-edit sessions are worth reviewing.",
       actionTarget: "sessions",
       actionLabel: "Open affected sessions",
       metric: percent(noCodeRate),
-      affectedSessionIds: noCodeSessions.map((session) => session.id),
+      // Research-only sessions are normal; only above-average-token ones count toward "Sessions affected".
+      affectedSessionIds: highTokenNoCode.map((session) => session.id),
       };
     },
   },
@@ -247,10 +254,10 @@ const healthSignalDetectors: HealthSignalDetector[] = [
       tone: "attention",
       title: "Some session files parsed partially",
       detail: `${count(parseFailureSessions.length, "session")} had parse errors or unreadable local log data.`,
-      action: "Check Local Data Coverage and the Sessions parse column before trusting derived command/file metrics.",
-      actionTarget: "settings",
-      actionLabel: "View data sources",
-      metric: count(parseFailureSessions.length, "issue"),
+      action: "Open the affected sessions and check their parse warnings before trusting derived command/file metrics.",
+      actionTarget: "sessions",
+      actionLabel: "Open affected sessions",
+      metric: count(parseFailureSessions.length, "session"),
       critical: true,
       affectedSessionIds: parseFailureSessions.map((session) => session.id),
       };
@@ -328,9 +335,9 @@ const healthSignalDetectors: HealthSignalDetector[] = [
       tone: "attention",
       title: "Some repos are unverified",
       detail: `${count(unverifiedRepos.length, "session")} did not resolve to a Git root, so grouping may be less precise.`,
-      action: "Add repo aliases in repospend.config.json or run Codex from inside Git worktrees.",
-      actionTarget: "settings",
-      actionLabel: "View data sources",
+      action: "Start agent sessions from inside the Git repository so they group under it. Unverified sessions still count toward totals.",
+      actionTarget: "sessions",
+      actionLabel: "Open affected sessions",
       metric: count(unverifiedRepos.length, "session"),
       affectedSessionIds: unverifiedRepos.map((session) => session.id),
       };

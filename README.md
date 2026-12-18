@@ -27,6 +27,17 @@ Explore [agent usage](https://demo.repospend.com/agents), [simulated limits](htt
 
 ![Three fictional sessions in one-ring-infra with their share of the repository estimate](docs/screenshots/repo-detail.png)
 
+## Review your week
+
+1. In **Overview**, open **Weekly report**. Cost lab compares the seven days ending at the selected end time with the preceding seven days. It keeps source, app, repository and model filters and ignores the start date. A week including today can still be incomplete.
+2. Switch between **Repo**, **Model** and **Source**. Compare the largest changes in known cost with token volume and cached input share. A change in workload or missing rates can change the estimate. To inspect the sessions, apply the same dates in Overview and expand **Review affected sessions** under Needs Attention.
+3. Select **Preview weekly report** and check the figures before downloading Markdown. Only the report omits all group names, paths, session IDs, prompts and commands. Exact dates and totals may still be sensitive. The separate full JSON and CSV exports contain local details.
+4. Open **Cost lab → Value Index**. Explore the 13 December 2026 [benchmark snapshot](https://repospend.com/value-index#method), filter by effort and try a model with a matching rate card. This reuses the simulator's source selection, replacing its targets. A rate replay keeps recorded token counts. It cannot predict how another effort would change output, quality, latency or your bill.
+
+**Nothing showing?** Clear filters and show all dates. Run `node --version` and `npx repospend doctor` to check your setup. Keep diagnostics private. To explore without local history, run `npx repospend demo`.
+
+[Share feedback on your first week](https://github.com/mehmetdemircs/RepoSpend/issues/new?template=weekly_feedback.yml). Issues are public. Leave out logs, screenshots, identifiable numbers and private project details.
+
 ## What you can investigate
 
 | Question | Where to start |
@@ -87,9 +98,10 @@ Set `REPOSPEND_NO_OPEN=1` to print the dashboard address without opening a brows
 
 ## Privacy
 
-- RepoSpend runs on localhost without telemetry, prompt uploads or a hosted account. Scans read source logs and SQLite databases without modifying them. RepoSpend stores its own settings, pricing overrides and parse cache under `~/.repospend`.
-- Codex capacity comes from local logs. Only an explicit **Refresh provider usage** runs the Claude Code and Antigravity usage commands. Their CLIs may contact providers and update their own local state.
+- Your local history stays on your computer. RepoSpend runs on localhost with no telemetry, login or cloud sync, and never uploads prompts, code or usage. Scans read source logs and SQLite databases without changing them. RepoSpend keeps its own settings, pricing overrides and parse cache under `~/.repospend`.
+- Capacity checks only your limits, using your signed-in Codex, Claude Code and Antigravity tools: when you open it, every minute while it stays open and when you press **Refresh provider usage**. Those tools may contact their providers and update their own local data. RepoSpend sends no prompts or code and requests no AI generation. See the [exact commands and Codex fallback](docs/data-sources.md#capacity-efficiency-and-rtk).
 - The commit estimate reads local Git history, including commit subjects and times, without contacting remotes.
+- The demo uses fictional activity and simulated limits. It never checks your tools or accounts.
 
 ## Frequently asked questions
 

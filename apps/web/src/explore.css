@@ -175,6 +175,18 @@ button.agent-line[aria-pressed="true"] {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.agent-lists .agent-session {
+  display: grid;
+  min-width: 0;
+  padding: 6px 0;
+}
+.agent-lists .agent-session small {
+  font-size: 12px;
+  color: #94a3b8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .agent-lists b,
 .agent-effort b {
   font-weight: 550;
@@ -187,6 +199,35 @@ button.agent-line[aria-pressed="true"] {
 }
 .agent-effort b {
   text-align: right;
+}
+.agent-effort-no-effort > div {
+  grid-template-columns: 1.6fr 1fr 1fr;
+}
+.agent-stats {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.agent-effort > .agent-effort-head {
+  min-height: 0;
+  padding-bottom: 6px;
+  border-top: 0;
+  font-size: 12px;
+  color: #94a3b8;
+}
+.agent-effort-head b {
+  color: #94a3b8;
+  font-weight: 500;
+}
+.agent-effort-label {
+  display: none;
+}
+@container (max-width:620px) {
+  .agent-effort > .agent-effort-head {
+    display: none;
+  }
+  .agent-effort-label {
+    display: inline;
+    color: #94a3b8;
+  }
 }
 .view-tools {
   margin: auto;
@@ -353,11 +394,12 @@ button.agent-line[aria-pressed="true"] {
   .table-wrap
     :is(.repo-table, .model-table, .sessions-table)
     :is(th, td):first-child {
-    max-width: 38vw;
-    min-width: 110px;
+    max-width: 42vw;
+    min-width: 140px;
   }
   .table-wrap :is(.repo-table, .model-table, .sessions-table) td:first-child * {
     white-space: normal;
+    /* anywhere (not break-word) keeps unbroken identifiers inside the cell; the 140px minimum keeps short words whole. */
     overflow-wrap: anywhere;
   }
   .period-line small {

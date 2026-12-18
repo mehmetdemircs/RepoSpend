@@ -103,6 +103,30 @@ export interface PricingRequest {
   requestInputTokens?: number | undefined;
   timestamp?: string | undefined;
   sourceClient?: SourceClient | undefined;
+  /** Provider ID the source recorded for this request (OpenCode `providerID`), only when the model ID was not routed. */
+  provider?: string | undefined;
+}
+
+/**
+ * Exact model IDs that OpenCode's own provider (`opencode`, OpenCode Zen) lists at $0 for input, cache reads and output.
+ * Free only for OpenCode requests served by that provider; the same ID elsewhere keeps normal pricing. No prefix,
+ * suffix or family matching. docs/opencode-free-models.json is the reviewed, sourced copy.
+ */
+export const OPENCODE_FREE_MODELS: readonly string[] = [
+  "big-pickle",
+  "beam-free",
+  "deepseek-v4.1-flash-free",
+  "flint-40b-free",
+  "glm-5.3-flash-free",
+  "mimo-v2.6-flash-free",
+  "muse-ember-1.1-free",
+  "nemotron-3-ultra-free",
+  "nemotron-3.5-lightning-free",
+  "nemotron-3.5-super-vl-free",
+];
+
+export function isOpenCodeFreeRequest(request: Pick<PricingRequest, "sourceClient" | "provider" | "model">): boolean {
+  return request.sourceClient === "opencode" && request.provider === "opencode" && request.model !== undefined && OPENCODE_FREE_MODELS.includes(request.model);
 }
 
 export interface TokenAggregation {
@@ -466,7 +490,9 @@ export function normalizePricingModelId(model: string): string {
     .replace(/^copilot\//, "")
     // OpenCode, Gemini CLI and Antigravity can record provider-qualified ids (openai/gpt-6.2-sol, models/gemini-4-neon).
     .replace(/^(?:openai|anthropic|google|models)\//, "")
-    .replace(/claude-(fable|mythos|opus|sonnet|haiku)-(\d+)\.(\d+)(?=$|[-.])/, "claude-$1-$2-$3");
+    .replace(/claude-(fable|mythos|opus|sonnet|haiku)-(\d+)\.(\d+)(?=$|[-.])/, "claude-$1-$2-$3")
+    // Antigravity records Gemini Helium as gemini-4-helium; effort levels share the one Helium card.
+    .replace(/^gemini-(?:4-)?helium(?:-(?:low|medium|high|xhigh))?$/, "gemini-helium");
 }
 
 export function claudePricingFamilyModel(model: string, isUsable: (model: string) => boolean = () => true): string | undefined {
@@ -722,11 +748,25 @@ export interface RtkGain {
   error: string | undefined;
 }
 
+/** `/api/dashboard?optionsOnly=1`: filter choices for pages that never render individual sessions. */
+export interface DashboardFilterOptions {
+  sources: SourceStatus[];
+  sourceTotals: { sourceClient: SourceClient; totalTokens: number }[];
+  repos: UsageGroup[];
+  models: UsageGroup[];
+  sourceApps: UsageGroup[];
+  scan: ScanOverview;
+}
+
 export interface DashboardResponseSummary extends Summary {
   skippedZeroTokenSessions: number;
 }
 
-export interface DashboardResponse extends Omit<DashboardSnapshot, "summary"> {
+/** Repo rollups in API responses omit nested sessions; every one is already in the top-level `sessions` list (grouped by `repoRoot`). */
+export type DashboardRepo = Omit<RepoUsageRollup, "sessions">;
+
+export interface DashboardResponse extends Omit<DashboardSnapshot, "summary" | "repos"> {
+  repos: DashboardRepo[];
   appVersion: string;
   summary: DashboardResponseSummary;
   pricing: PricingResponse;
@@ -745,7 +785,8 @@ export type AnalysisPricingMode = "current" | "historical";
 /** Finest unit RepoSpend could price: a real request, a per-model slice of a session, or a whole session. */
 export type AnalysisGranularity = "request" | "model_slice" | "session";
 /** Matches core pricing coverage: override = user-changed or custom card; partial = priced with an assumption (e.g. short context assumed). */
-export type PricingCoverageStatus = "exact" | "inherited" | "override" | "partial" | "unknown";
+/** `free`: a request on a provider-listed free model (see OPENCODE_FREE_MODELS), priced at $0. */
+export type PricingCoverageStatus = "exact" | "inherited" | "override" | "partial" | "unknown" | "free";
 
 export interface AnalysisCost {
   /** Sum of priced requests only. */
@@ -843,11 +884,18 @@ export interface WeeklyDriverRow {
   previousTokens: number;
 }
 
+export interface WeeklyTotals extends AnalysisCost {
+  missingUsageSessions: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  sessionCount: number;
+}
+
 export interface WeeklyChange {
   currentWeek: { from: string; to: string };
   previousWeek: { from: string; to: string };
-  current: AnalysisCost;
-  previous: AnalysisCost;
+  current: WeeklyTotals;
+  previous: WeeklyTotals;
   deltaUsd: number;
   /** Requests with no recorded time; left out of both weeks. */
   undatedRequests: number;
@@ -947,6 +995,9 @@ export interface CapacityReport {
   refreshAvailableAt: number;
   failed: string[];
   claudeFailure?: "environment" | "timeout" | "auth" | "format" | "missing" | "command";
+  codexFailure?: "timeout" | "auth" | "format" | "missing" | "command";
+  /** Where the Codex windows came from: a live app-server read or the latest local session log. */
+  codexSource?: "app-server" | "log";
   windows: CapacityWindow[];
   unavailable: string[];
 }

@@ -285,11 +285,10 @@ input {
 .quick-link-label {
   min-width: 0;
   flex: 1 1 auto;
-  overflow: hidden;
   font-size: 13px;
   font-weight: 720;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
 }
 
 .quick-link-external {
@@ -412,6 +411,11 @@ input {
   gap: 8px;
 }
 
+/* Lets a long filter notice shrink instead of sliding under the header actions on phones. */
+.page-title-lockup > div {
+  min-width: 0;
+}
+
 .page-filter-notice {
   display: inline-flex;
   max-width: 100%;
@@ -501,6 +505,16 @@ input {
   align-items: center;
   gap: 8px;
   grid-template-columns: minmax(0, 1fr) 56px;
+  /* Share stays on the label row; the bar spans below both. */
+  grid-template-areas: "copy share" "track track";
+}
+
+.model-share-copy {
+  grid-area: copy;
+}
+
+.model-share-row > span {
+  grid-area: share;
 }
 
 .model-share-copy {
@@ -521,7 +535,7 @@ input {
 }
 
 .model-share-track {
-  grid-column: 1 / -1;
+  grid-area: track;
   height: 8px;
   overflow: hidden;
   border-radius: 999px;
@@ -558,6 +572,13 @@ input {
 
 .timeline-context-item {
   min-width: 0;
+}
+
+.timeline-coverage-note,
+.chart-coverage-note {
+  color: #fbbf24;
+  font-size: 12px;
+  margin: -4px 0 10px;
 }
 
 .timeline-context-item span {
@@ -1921,9 +1942,11 @@ input {
   color: #99f6e4;
 }
 
+/* Zero-match chips stay readable (dashed border signals "none") instead of fading below contrast. */
 .quick-filter:disabled {
   cursor: not-allowed;
-  opacity: 0.38;
+  border-style: dashed;
+  color: #94a3b8;
 }
 
 .price-input {
@@ -1999,7 +2022,8 @@ input {
 }
 
 .settings-panel {
-  overflow: hidden;
+  /* clip (not hidden) keeps rounded corners without breaking the sticky pricing save bar. */
+  overflow: clip;
 }
 
 .settings-tab-panel {
@@ -2161,9 +2185,180 @@ input {
 .pricing-model-cell {
   display: grid;
   gap: 4px;
-  min-width: 260px;
-  max-width: 280px;
+  min-width: 200px;
+  max-width: 260px;
   overflow-wrap: anywhere;
+}
+
+.pricing-table th small {
+  display: block;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: none;
+}
+
+.spacious-pricing-table .price-input {
+  width: 84px;
+}
+
+.pricing-units-note {
+  color: #94a3b8;
+  font-size: 13px;
+  margin: 0;
+}
+
+.pricing-row-edited td {
+  background: rgba(45, 212, 191, 0.06);
+}
+
+.pricing-more-cell {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.spacious-pricing-table .pricing-extra-row td {
+  background: rgba(2, 6, 23, 0.32);
+  padding-top: 10px;
+}
+
+.pricing-extra-grid {
+  display: grid;
+  gap: 10px 16px;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+}
+
+.price-field {
+  display: grid;
+  gap: 4px;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.price-field small {
+  color: #64748b;
+  font-size: 10px;
+}
+
+.price-field .price-input {
+  width: 100%;
+}
+
+/* Save and feedback stay in view while a long model list scrolls. */
+.pricing-save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin: 0 -20px -20px;
+  border-top: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(8, 15, 27, 0.96);
+  padding: 12px 20px;
+}
+
+.pricing-save-bar-dirty {
+  border-top-color: rgba(45, 212, 191, 0.5);
+}
+
+/* Outranks .button:hover and .active-button, so disabled actions stay muted with no hover change. */
+.pricing-save-bar .button:disabled {
+  border-color: #334155;
+  background: transparent;
+  color: #94a3b8;
+  font-weight: 500;
+  cursor: not-allowed;
+}
+
+.pricing-save-status {
+  min-width: 0;
+  flex: 1 1 260px;
+  margin: 0;
+  color: #cbd5e1;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pricing-save-success {
+  color: #5eead4;
+}
+
+.pricing-save-error {
+  color: #fca5a5;
+}
+
+/* Phones: each model becomes a card with labelled rate inputs instead of a wide scrolling table. */
+@media (max-width: 700px) {
+  .pricing-table.pricing-cards {
+    min-width: 0;
+  }
+
+  .pricing-cards thead {
+    display: none;
+  }
+
+  .pricing-cards tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    padding: 12px;
+  }
+
+  .spacious-pricing-table.pricing-cards td {
+    border: 0;
+    padding: 0;
+  }
+
+  .pricing-cards tbody tr:not(.pricing-extra-row) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .pricing-cards td:first-child,
+  .pricing-cards .pricing-more-cell {
+    grid-column: 1 / -1;
+  }
+
+  .pricing-cards .pricing-more-cell {
+    text-align: left;
+  }
+
+  .pricing-cards tbody tr.pricing-extra-row {
+    display: block;
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  /* Without this the cell shrink-wraps inside an anonymous table and the rates squeeze into half the card. */
+  .pricing-cards tbody tr.pricing-extra-row td {
+    display: block;
+    width: 100%;
+  }
+
+  .pricing-cards .pricing-extra-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pricing-cards .pricing-model-cell {
+    min-width: 0;
+    max-width: none;
+  }
+
+  .pricing-cards td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    white-space: normal;
+    margin-bottom: 4px;
+    color: #94a3b8;
+    font-size: 11px;
+  }
+
+  .pricing-cards .price-input {
+    width: 100%;
+  }
 }
 
 .pricing-model-meta {
@@ -2429,7 +2624,6 @@ input {
 
 table {
   width: 100%;
-  min-width: 1500px;
   border-collapse: collapse;
   font-size: 13px;
 }
@@ -2529,9 +2723,6 @@ thead th {
   z-index: 1;
 }
 
-.expensive-table {
-  min-width: 1500px;
-}
 
 .compact-table {
   min-width: 980px;
@@ -2988,7 +3179,7 @@ td {
   min-height: 24px;
 }
 
-.session-summary-meta > span:not(.status-badge)::before {
+.session-summary-meta > span:not(:first-child):not(.status-badge)::before {
   content: "";
   display: inline-block;
   width: 3px;
@@ -3611,6 +3802,20 @@ td {
   border-bottom-color: #2dd4bf;
   background: transparent;
   color: #f8fafc;
+}
+
+/* Phones: keep tabs on one line and let them scroll instead of orphaning the last tab. */
+@media (max-width: 700px) {
+  .repo-detail-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .repo-detail-tabs button {
+    flex: 0 0 auto;
+    padding: 7px 10px 9px;
+  }
 }
 
 .repo-basic-overview {
@@ -4357,6 +4562,17 @@ td {
   padding: 14px 16px;
 }
 
+/* Inline (not inline-flex) so the disclosure marker stays on the heading line on narrow screens. */
+.advanced-summary > span {
+  display: inline;
+}
+
+.advanced-summary > span > svg {
+  display: inline;
+  margin-right: 6px;
+  vertical-align: -3px;
+}
+
 .badge-row {
   display: flex;
   flex-wrap: wrap;
@@ -4395,6 +4611,14 @@ td {
 
 .friction-action-good {
   border-color: rgba(45, 212, 191, 0.24);
+}
+
+.friction-action-good .friction-action-eyebrow {
+  color: #5eead4;
+}
+
+.friction-action-neutral .friction-action-eyebrow {
+  color: #94a3b8;
 }
 
 .friction-action-copy {
@@ -4762,6 +4986,8 @@ tbody tr.selected {
   .app-shell,
   .app-shell.sidebar-collapsed {
     grid-template-columns: 1fr;
+    /* Short pages must not stretch the top bar row. */
+    grid-template-rows: auto 1fr;
   }
 
   .sidebar {
@@ -5117,10 +5343,14 @@ tbody tr.selected {
 }
 
 .cost-lab-task {
-  display: block;
+  display: -webkit-box;
   max-width: 320px;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: left;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 
 .cost-lab-muted {
@@ -5254,4 +5484,13 @@ tbody tr.selected {
       "bar detail";
     row-gap: 4px;
   }
+}
+
+/* Long pricing paths stay inside their card; the full path is in the title. */
+.pricing-meta-row .mini-stat-value span[title] {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }

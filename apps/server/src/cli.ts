@@ -77,6 +77,8 @@ function printGroups(groups: ReturnType<typeof groupByRepo>): void {
 }
 
 function printDoctor(data: ReturnType<typeof readDashboardData>): void {
+  console.log(`Node.js ${process.version} · SQLite available · RepoSpend requires Node.js 22.12+`);
+  if (!data.scan.sessionCount) console.log("No visible sessions in this scan. Check paths in Settings → Data Sources or run npx repospend demo for sample data.");
   const confidence = data.confidence;
   console.log(`Bundled pricing snapshot: ${pricingInfo.updatedAt}`);
   console.log(`RepoSpend data confidence: ${confidence.label} (${confidence.score}/100)`);

@@ -1,8 +1,16 @@
 import { preferenceKey } from "./demo";
 import React from "react";
 import { Search } from "lucide-react";
-import { sessionDisplayTitle } from "./selectors";
-import type { ApiData } from "./app-types";
+import { sessionDisplayTitle, sessionFullTitle, sessionTitleSource } from "./selectors";
+import { formatDateTime } from "./format";
+import type { ApiData, Session } from "./app-types";
+
+/** A search entry that shows the capped title but matches the full cleaned and original titles. */
+export function sessionSearchItem(s: Session) {
+  // Repo and start time keep retried prompts with the same wording apart.
+  const label = `${sessionDisplayTitle(s)} · ${s.repoName} · ${formatDateTime(s.startedAt)}`;
+  return { label, id: s.id, search: [label, sessionFullTitle(s), sessionTitleSource(s) ?? ""].join("\n") };
+}
 
 type Saved = { name: string; path: string };
 const key = preferenceKey("repospend.savedViews.v1");
@@ -32,8 +40,10 @@ export function ViewTools({
   onModel,
   canSave,
   onRestore,
+  sessionsStatus,
+  onNeedSessions,
 }: {
-  data: ApiData;
+  data: Pick<ApiData, "repos" | "models" | "sessions">;
   compact: boolean;
   toggle: () => void;
   onRepo: (id: string) => void;
@@ -41,6 +51,9 @@ export function ViewTools({
   onModel: (id: string) => void;
   canSave: boolean;
   onRestore: (path: string) => void;
+  /** Light pages load sessions only when search is used, so the first report is never delayed. */
+  sessionsStatus?: "loading" | "error" | undefined;
+  onNeedSessions?: (() => void) | undefined;
 }) {
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [query, setQuery] = React.useState("");
@@ -52,11 +65,11 @@ export function ViewTools({
     if (!term) return [];
     const group = (
       kind: string,
-      items: { label: string; id: string }[],
+      items: { label: string; id: string; search?: string }[],
       open: (id: string) => void,
     ) =>
       items
-        .filter((i) => i.label.toLowerCase().includes(term))
+        .filter((i) => (i.search ?? i.label).toLowerCase().includes(term))
         .slice(0, 5)
         .map((i) => ({ ...i, kind, open }));
     return [
@@ -64,10 +77,7 @@ export function ViewTools({
       ...group("Model", data.models, onModel),
       ...group(
         "Session",
-        data.sessions.map((s) => ({
-          label: s.repoName + " · " + sessionDisplayTitle(s),
-          id: s.id,
-        })),
+        data.sessions.map(sessionSearchItem),
         onSession,
       ),
     ];
@@ -137,12 +147,20 @@ export function ViewTools({
           aria-label="Search current results"
           placeholder="Find a repository, model or session"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            onNeedSessions?.();
+          }}
         />
+        {term && sessionsStatus ? (
+          <p className="text-xs text-slate-400" role="status">
+            {sessionsStatus === "loading" ? "Loading results for these filters…" : "Results for these filters could not be loaded. Edit the search to try again."}
+          </p>
+        ) : null}
         {term ? (
           <div className="found">
             {results.length === 0
-              ? "No matches within these filters."
+              ? sessionsStatus ? null : "No matches within these filters."
               : results.map((r) => (
                   <button
                     key={r.kind + r.id}

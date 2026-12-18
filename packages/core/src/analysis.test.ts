@@ -105,10 +105,25 @@ describe("cost analysis", () => {
 
     expect(analysis.weekly.previous.knownCostUsd).toBeCloseTo(0.8, 6);
     // The undated request falls back to the session start (previous week) and stays unpriced rather than guessed.
-    expect(analysis.weekly.previous).toMatchObject({ pricedRequests: 1, unpricedRequests: 1 });
+    expect(analysis.weekly.previous).toMatchObject({ pricedRequests: 1, unpricedRequests: 1, sessionCount: 1, inputTokens: 100001 });
+    expect(analysis.weekly.current).toMatchObject({ sessionCount: 1, inputTokens: 300000, cachedInputTokens: 0 });
+    expect(analysis.weekly.current).not.toHaveProperty("sessions");
     expect(analysis.weekly.current.knownCostUsd).toBeCloseTo(2.4, 6);
     expect(analysis.weekly.byModel[0]).toMatchObject({ id: "gpt-6.2-astra" });
     expect(analysis.weekly.byRepo[0]?.deltaUsd).toBeCloseTo(analysis.weekly.deltaUsd, 6);
+  });
+
+  it("counts dated transcripts without usage separately from unpriced requests", () => {
+    const missing = usage({ sourceClient: "claude", totalTokens: 0, inputTokens: 0, outputTokens: 0,
+      cachedInputTokens: 0, reasoningTokens: 0, estimatedCostUsd: undefined });
+    const current = usage({ pricingRequests: [request({ inputTokens: 125, cachedInputTokens: 10 })] });
+    const weekly = buildCostAnalysis({ sessions: [], weeklySessions: [
+      missing, current, { ...missing, startedAt: "2026-12-05T00:00:00.000Z" },
+      { ...missing, startedAt: undefined }, { ...missing, startedAt: "2026-11-28T00:00:00.000Z" },
+    ], pricing: defaultPricing, now }).weekly;
+    expect(weekly.current).toMatchObject({sessionCount: 2, missingUsageSessions: 1, pricedRequests: 1, totalTokens: 125, cachedInputTokens: 10});
+    expect(weekly.previous).toMatchObject({sessionCount: 1, missingUsageSessions: 1, pricedRequests: 0, unpricedRequests: 0});
+    expect(weekly.byRepo).toHaveLength(1);
   });
 
   it("attributes spend to the next commit within the window and keeps the rest unmatched", () => {

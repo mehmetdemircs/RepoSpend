@@ -2,9 +2,39 @@
 
 All notable changes to RepoSpend will be documented in this file.
 
-## Unreleased
+## 0.4.0
 
+### Review your week and compare model effort
+
+- Open **Weekly report** from Overview. See changes in token use, cache share and known API-equivalent cost over two seven-day windows. Preview and download a Markdown summary without project names, model IDs, paths, prompts or commands.
+- Open **Cost lab → Value Index** for a dated offline comparison of 77 configurations across 23 models. Filter by effort, compare Balanced, Budget and Performance rankings, and try a matching rate card in the simulator. Benchmark scores and price replays answer different questions.
+- Expand a signal under **Needs Attention** to open the sessions behind it. Check the timeline before treating a repeat or a session with no edits as wasted work.
+- Clear filters and dates when a scan looks empty. The CLI doctor reports Node and SQLite readiness. The demo explains how to investigate your first local repository.
+
+- Capacity checks provider usage when it opens and every minute while it stays open. **Refresh provider usage** and its 30-second cooldown remain. Other views and the demo never run provider commands.
 - Capacity skips Claude Code’s wait for terminal input and allows up to 30 seconds for usage readings. A failed refresh explains whether Claude timed out, needs subscription sign-in, or returned unreadable data.
+- Codex capacity no longer goes stale after idle time. Each Capacity check asks the signed-in Codex app server for account limits, without a model request or reading credentials. If that fails, Capacity says why and shows the latest Codex session log at its original time. Weekly-only plans show no short window.
+- Gemini Helium sessions are priced at Standard API rates, including Antigravity's `gemini-4-helium` alias and effort variants. No cache-write rate or January 2027 change is assumed, because Google lists none for Helium.
+- Codex Capacity keeps a successful live reading for 30 minutes even if a newer log line appears from another session.
+- Capacity, Settings and the README explain privacy in plain words: local history stays on your computer, and Capacity checks only limits through your signed-in tools without sending prompts or code. Settings no longer says Codex limits come only from local logs.
+- Ten OpenCode free models cost $0 when OpenCode's own provider served the exact model ID. Cost lab labels them **Free**, Settings no longer lists them as missing prices, and other providers, near-match IDs and cache writes stay unknown. Rates you set take precedence.
+
+### Faster reports and readable sessions
+
+- **Efficiency** no longer waits for the full dashboard. Filters load from a small options request, and the report is reused for the same filters and scan. A revisit shows the last result right away with an “Updated” time, refreshes it in the background after a minute and keeps it if a refresh fails, with **Retry**. Rescans, refresh, settings changes and clearing local data start fresh.
+- Efficiency leads with what needs attention, collapses quiet sections, shows shares when the totals allow it and explains how each signal is measured. A first visit explains the wait while local transcripts are read, and search loads the sessions in scope only when you type.
+- The dashboard response sends each session once instead of also nesting it under its repository, roughly halving its size.
+- **Sessions** shows a clean two-line title and seven core columns that fit a 1280px window. Long repo names are shortened with the full name on hover. Outcome, duration and technical columns are optional, and columns you chose before upgrading carry over. Untitled and duplicate titles get a distinct short ID, including the day of each split Claude row. Code such as `Promise<void>` stays in titles and search. Phones show each session as a card. Session detail shows the full original title on request and names the model that used the most tokens.
+- Tables size to their content and fade at the edge when they scroll. Settings price fields have labels and stack into cards on phones.
+- Data quality opens the sessions behind parse and unverified-repo warnings. Command failures, RTK, Models, Repo detail and Cost lab have clearer empty states, plurals, dates and mobile layouts. The simulator opens with a target model selected.
+
+### Honest gaps, safer settings and scoped diagnostics
+
+- Overview and repo cost timelines leave gaps for days without pricing instead of plotting $0, label partially priced days, and average only priced days. Empty calendar days appear as real zeros, so dates are evenly spaced. Small money axes show cents ($0.15, $0.45).
+- **Settings → Pricing** shows Input, Cached input and Output for each model, with **More rates** for reasoning and cache writes. Save and Reset stay in view with a status line beside them. Unsaved edits survive refreshes and navigation, a failed save keeps them and says why, and a browser reload asks first.
+- Command failures, Efficiency, Data quality and Session detail state what their results cover: classified sessions, requests with transcript evidence, verified repos versus unmatched folders. Parser warnings link to Metadata. Diagnostics tabs show their own counts.
+- Cost lab says its rate toggle applies only to Cost lab, and cache figures read as a discount versus plain input rates, not savings. Capacity leads with the tightest remaining allowance.
+- Repos and Models fit a 1440px window and become cards on phones. Sort headers announce their order. Sessions on phones collapse secondary metrics and quick filters, which now show match counts. Models drops its duplicate bar chart, compare chips scroll in one row on phones, and Value Index collapses unranked configurations.
 
 ## 0.3.0
 

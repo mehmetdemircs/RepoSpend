@@ -19,8 +19,14 @@
 .mix-grid article {background:#142135;border-radius:8px;padding:14px;line-height:1.8;margin-top:12px}
 .mix-grid .daily-trend {max-width:none;height:48px}
 .comparison-chips,.lab-tabs {display:flex;flex-wrap:wrap;gap:6px}
-.comparison-chips {max-height:138px;overflow:auto;padding:10px 2px}
-.comparison-chips button {padding:7px 10px;background:#192b40;border:1px solid #36485e;border-radius:7px}
+.comparison-chips {max-height:180px;overflow:auto;padding:10px 2px}
+.comparison-chips button {padding:7px 10px;background:#192b40;border:1px solid #36485e;border-radius:7px;white-space:nowrap}
+/* Phones: one swipeable row so no chip is clipped mid-row and names never break at hyphens. */
+@media(max-width:700px){
+  .comparison-chips {flex-wrap:nowrap;max-height:none;overflow-x:auto;overscroll-behavior-x:contain}
+  .comparison-chips button {flex:none}
+  .content-shell .session-key-metrics .session-model-stat {grid-column:1/-1}
+}
 .comparison-chips button[aria-pressed=true] {border-color:#46d8c1;color:#7cfeed}
 .comparison-chips button:disabled {opacity:.5}
 .model-picker {position:relative}
@@ -45,16 +51,14 @@
   .rank-panel {padding:12px}
   .lab-tabs button,.comparison-chips button {min-height:40px}
   .picker-field input,.rank-panel input {font-size:16px}
-  .cost-lab .lab-tabs {display:flex;flex-wrap:wrap;width:100%}
+  .cost-lab .lab-tabs {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
 }
 .balance progress {height:12px}
 .balance strong {font-size:18px}
 .input-mix {font-size:14px;color:#46d8c1;padding-bottom:12px}
 .input-mix span {color:#a7b5ff;margin-left:10px}
 .input-mix small {color:#abbdd3}
-.table-wrap .sessions-table td.session-title-first {white-space:normal;max-width:300px;overflow-wrap:anywhere}
 @media(max-width:700px){
- .table-wrap .sessions-table td.session-title-first {width:145px;max-width:160px}
  .table-wrap :is(.sessions-table,.model-table,.repo-table) :is(td,th):first-child {position:sticky;left:0;z-index:1;background:#0e1829;border-right:1px solid #27394e}
  .table-wrap :is(.sessions-table,.model-table,.repo-table) th:first-child {z-index:2}
  .agent-head .breakdown-tabs {display:flex;max-width:100%;flex-wrap:wrap}
@@ -66,3 +70,106 @@
 .sim-key span+span:before {background:#46d8c1}
 .drill-bar,.model-share-row[role=button] {cursor:pointer}
 .drill-bar:hover,.drill-bar:focus-visible,.model-share-row[role=button]:focus-visible {outline:2px solid #90f6eb;outline-offset:2px}
+
+.review-controls,.review-evidence {display:flex;align-items:center;gap:10px 20px;flex-wrap:wrap;overflow-wrap:anywhere}
+.review-controls label {display:grid;gap:4px;color:#a7b9cf;font-size:13px;max-width:100%}
+.review-controls select {background:#101e33;border:1px solid #394b65;border-radius:7px;padding:8px;color:#edf3fc;min-width:0}
+.review-evidence {display:grid;gap:10px;margin-top:10px}
+.review-evidence button {text-align:left;white-space:normal}
+.review-lead {color:#8af3df;background:#0e2b35;padding:12px 16px;border-radius:8px;margin:14px 0}
+.review-lead.is-warning {color:#fcd9a0;background:#2d2412}
+.review-table {overflow:auto;max-height:62vh;font-variant-numeric:tabular-nums}
+.review-table table {width:100%;min-width:0;white-space:nowrap;font-size:13px}
+.review-table th,.review-table td {padding:10px;text-align:right;border-bottom:1px solid #27384f}
+.review-table th:first-child {text-align:left}
+.review-table thead th {background:#16253a;position:sticky;top:0}
+.week-preview {font-size:14px}
+.week-preview pre {white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;padding:14px;background:#091322;margin:12px 0}
+.week-preview summary,.waste-card summary {cursor:pointer;color:#62ddcd;padding:6px 0}
+.review-table tbody th {color:#e2e8f0}
+.cost-lab details summary {cursor:pointer;color:#acc0d8}
+@media(max-width:760px) {
+  .review-table {max-height:none;overflow:visible}
+  .review-table thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .review-table table,.review-table tbody {display:block}
+  .review-table tr {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:#142135;border-radius:10px;padding:10px;margin-bottom:10px}
+  .review-table tbody th,.review-table tbody td {text-align:left;white-space:normal;border:0;padding:5px;overflow-wrap:anywhere}
+  .review-table tbody th,.review-table td:last-child {grid-column:1/-1}
+  .review-table td::before {content:attr(data-label);display:block;font-size:11px;color:#a7b9cf}
+  .review-table td:last-child .text-button {min-height:36px}
+}
+
+/* Tables size to their columns; a soft right edge appears only while more columns are off-screen. */
+@property --table-edge {syntax:"<length>";inherits:false;initial-value:0px}
+@keyframes table-edge {from {--table-edge:36px} to {--table-edge:0px}}
+@supports (animation-timeline: scroll()) {
+  .table-wrap {animation:table-edge linear both;animation-timeline:scroll(self inline);mask-image:linear-gradient(to right,#000 calc(100% - var(--table-edge)),#0004)}
+}
+
+/* Sessions: title-first, two-line previews, full text on detail. */
+.table-wrap .sessions-table td.session-title-first {width:260px;min-width:200px;max-width:320px;white-space:normal}
+/* Seven core columns fit a 1280px window (about 955px of table): long repos truncate, agent, model and start wrap. */
+.table-wrap .sessions-table :is(th,td) {padding-left:8px;padding-right:8px}
+.table-wrap .sessions-table td.session-repo-cell {max-width:170px}
+.table-wrap .sessions-table td.session-wrap-cell {white-space:normal;min-width:72px;max-width:170px}
+.agent-cell {display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 6px;max-width:100%;min-width:0}
+.agent-cell small {overflow-wrap:anywhere}
+.agent-cell small {font-size:12px;color:#a7b9cf}
+.session-title-link {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;text-align:left;font-weight:600;line-height:1.35;color:#f1f5f9;width:100%}
+button.session-title-link:focus-visible {outline:2px solid #5eead4;outline-offset:2px;border-radius:3px}
+.session-title-meta {display:block;margin-top:2px;font-size:12px;color:#94a3b8;font-variant-numeric:tabular-nums}
+.model-extra {font-size:12px;color:#a7b9cf;white-space:nowrap}
+.session-detail-heading h2 {white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;margin:4px 0 2px}
+.session-detail-heading .text-button {font-size:13px}
+.session-original-title {margin-top:8px;max-height:min(50vh,420px);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;color:#cbd5e1;background:#091322;border:1px solid #233447;border-radius:8px;padding:12px}
+.session-model-mix {padding:12px 18px;border-bottom:1px solid rgba(148,163,184,.12)}
+.session-model-mix h3 {font-size:13px;font-weight:650;color:#c0cee2}
+.session-model-mix h3 small {font-weight:400;color:#94a3b8;margin-left:6px}
+.session-model-mix ul {display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:6px;font-size:13px}
+.session-model-mix li {display:flex;gap:8px;align-items:center}
+.session-model-mix li > span:last-child {color:#a7b9cf;font-variant-numeric:tabular-nums}
+@media(max-width:700px){
+  .content-shell :is(.session-key-metrics,.session-mini-grid,.repo-record-stats,.repo-hero-metrics,.repo-concentration-stats) {grid-template-columns:repeat(2,minmax(0,1fr))}
+  /* Session rows become readable cards; sort buttons stay available as a chip row. */
+  .table-wrap .sessions-table.session-cards,.table-wrap .sessions-table.session-cards tbody {display:block;min-width:0}
+  .table-wrap .sessions-table.session-cards thead {display:block}
+  .table-wrap .sessions-table.session-cards thead tr {display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px}
+  .table-wrap .sessions-table.session-cards thead th:nth-child(n) {position:static;padding:0;border:0;background:none;min-width:0;max-width:none}
+  .table-wrap .sessions-table.session-cards thead th:not(:has(button)) {display:none}
+  .table-wrap .sessions-table.session-cards tbody tr {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;padding:12px;border-top:1px solid rgba(148,163,184,.14)}
+  .table-wrap .sessions-table.session-cards tbody td {display:block;padding:0;border:0;white-space:normal;min-width:0;overflow-wrap:anywhere}
+  .table-wrap .sessions-table.session-cards tbody td.session-title-first {grid-column:1/-1;position:static;width:auto;min-width:0;max-width:none;background:none;border:0}
+  /* Cost outliers mark the whole card, not the title cell. */
+  .table-wrap .sessions-table.session-cards tbody tr.cost-outlier-row {box-shadow:inset 3px 0 0 #f59e0b;background:rgba(245,158,11,.045)}
+  .table-wrap .sessions-table.session-cards tbody tr.cost-outlier-row td {box-shadow:none;background:none}
+  .table-wrap .sessions-table.session-cards tbody td[data-label]::before {content:attr(data-label);display:block;font-size:11px;color:#94a3b8;margin-bottom:2px}
+}
+.table-wrap .sessions-table thead th {white-space:normal;vertical-align:bottom}
+/* Repos and Models keep the token split for wide screens; repo detail and model cards carry it otherwise. */
+@media(max-width:1599px){
+  .table-wrap :is(.repo-table,.model-table) .col-detail {display:none}
+}
+/* Phones: Repos and Models rows become cards like Sessions; header sort buttons stay as chips. */
+@media(max-width:700px){
+  .table-wrap .table-cards,.table-wrap .table-cards tbody {display:block;min-width:0}
+  .table-wrap .table-cards thead {display:block}
+  .table-wrap .table-cards thead tr {display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px}
+  .table-wrap .table-cards thead th:nth-child(n) {position:static;padding:0;border:0;background:none;min-width:0;max-width:none}
+  .table-wrap .table-cards thead th:not(:has(button)) {display:none}
+  .table-wrap .table-cards tbody tr {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;padding:12px;border-top:1px solid rgba(148,163,184,.14)}
+  .table-wrap .table-cards tbody td {display:block;padding:0;border:0;white-space:normal;min-width:0;max-width:none;overflow-wrap:anywhere}
+  .table-wrap .table-cards tbody td:first-child {grid-column:1/-1;position:static;background:none;border:0;font-size:15px;min-width:0;max-width:none}
+  .table-wrap .table-cards tbody td[data-label]::before {content:attr(data-label);display:block;font-size:11px;color:#94a3b8;margin-bottom:2px}
+  .table-wrap .table-cards .repo-meter {max-width:100%}
+  /* Sort buttons read as distinct chips instead of a run-on line. */
+  .table-wrap :is(.table-cards,.sessions-table.session-cards) thead .sort-header {min-height:32px;border:1px solid rgba(148,163,184,.24);border-radius:999px;padding:4px 10px;background:rgba(15,23,42,.62)}
+  .table-wrap :is(.table-cards,.sessions-table.session-cards) thead .sort-header.active {border-color:rgba(45,212,191,.6);color:#5eead4}
+  .table-wrap:has(.table-cards) {mask-image:none}
+}
+
+.quick-filter-count {margin-left:4px;color:#94a3b8;font-weight:500;font-variant-numeric:tabular-nums}
+.quick-filter.active .quick-filter-count {color:inherit}
+.mobile-disclosure {justify-self:start;width:fit-content}
+/* Long warning names wrap inside their cell instead of widening the Repos table. */
+.table-wrap .repo-table .warning-badge-row {max-width:220px}
+.table-wrap .repo-table .warning-badge-row .status-badge {white-space:normal;text-align:left}
