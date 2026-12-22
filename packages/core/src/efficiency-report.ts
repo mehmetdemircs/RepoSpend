@@ -1,4 +1,4 @@
-import type { EfficiencyReport, NormalizedUsage, PricingRequest } from "@repospend/types";
+import { hasTokenSplit, requestTokens, type EfficiencyReport, type NormalizedUsage, type PricingRequest } from "@repospend/types";
 
 export function efficiency(
   sessions: NormalizedUsage[],
@@ -63,11 +63,14 @@ export function efficiency(
       const key = JSON.stringify([model, effort]);
       const group = groups.get(key) ?? { model, effort, requests: 0, tokens: 0 };
       group.requests++;
-      group.tokens += request.inputTokens + request.outputTokens + request.reasoningTokens;
+      group.tokens += requestTokens(request);
       groups.set(key, group);
       if (
         prev &&
         prev.model &&
+        // Without a split there is no input to compare; growth from 0 would be invented.
+        hasTokenSplit(prev) &&
+        hasTokenSplit(request) &&
         prev.model === request.model &&
         (prev.ordinal === undefined || request.ordinal === prev.ordinal + 1) &&
         request.timestamp &&
@@ -117,7 +120,7 @@ export function efficiency(
   items.forEach(({ request }, i) => {
     if (!request.retry) return;
     result.retries++;
-    result.retryTokens += request.inputTokens + request.outputTokens + request.reasoningTokens;
+    result.retryTokens += requestTokens(request);
     if (costs[i] === undefined) result.unpricedRetries++;
     else result.retryCost += costs[i];
   });

@@ -33,6 +33,42 @@ export function money(value?: number): string {
   return `${currency(value, 2, 2)} USD`;
 }
 
+/** What a cost figure may leave out; sessions, model slices and usage groups all fit. */
+export type CostCoverage = { unpricedTokens?: number | undefined; unknownCostSessions?: number | undefined };
+
+export function hasCostGap(unit: CostCoverage): boolean {
+  return (unit.unpricedTokens ?? 0) > 0 || (unit.unknownCostSessions ?? 0) > 0;
+}
+
+/** Money for one unit: "Known $X" when the figure is a subtotal, "Not priced" when nothing has a rate. */
+export function costLabel(unit: CostCoverage & { estimatedCostUsd: number | undefined }): string {
+  const label = money(unit.estimatedCostUsd);
+  return unit.estimatedCostUsd !== undefined && hasCostGap(unit) ? `Known ${label}` : label;
+}
+
+/** What a total leaves out; `emptySessions` are sessions with no recorded token usage. */
+export function costGapText(gapTokens: number, gapSessions: number, emptySessions: number): string {
+  return [
+    gapTokens ? `Leaves out ${tokens(gapTokens)} that can't be priced in ${count(gapSessions, "session")}` : "",
+    emptySessions ? noUsageText(emptySessions) : "",
+  ].filter(Boolean).join(" · ") || "Estimate for recorded usage";
+}
+
+/** Why a cost reads "Known $X"; empty when it is complete. */
+export function costGapNote(unit: CostCoverage): string {
+  if (unit.unpricedTokens) return `Known subtotal: ${tokens(unit.unpricedTokens)} can't be priced and are left out. `;
+  return unit.unknownCostSessions ? `Known subtotal: ${noUsageText(unit.unknownCostSessions)}. ` : "";
+}
+
+function noUsageText(sessions: number): string {
+  return `${count(sessions, "session")} ${sessions === 1 ? "has" : "have"} no token usage`;
+}
+
+/** Recorded tokens without an input/output split, so a breakdown still adds up to the total. */
+export function unsplitTokens(unit: { totalTokens?: number | undefined; inputTokens: number; outputTokens: number; reasoningTokens: number }): number {
+  return Math.max((unit.totalTokens ?? 0) - unit.inputTokens - unit.outputTokens - unit.reasoningTokens, 0);
+}
+
 export function moneyExact(value?: number): string {
   return value === undefined ? "Not priced" : `${currency(value, 2, 6)} USD`;
 }

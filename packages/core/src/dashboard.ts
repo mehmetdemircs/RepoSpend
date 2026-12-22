@@ -1,4 +1,4 @@
-import type { DashboardSnapshot, DashboardSourceStats, NormalizedUsage, SourceStatus, UsageFilters } from "@repospend/types";
+import { requestTokens, type DashboardSnapshot, type DashboardSourceStats, type NormalizedUsage, type SourceStatus, type UsageFilters } from "@repospend/types";
 import { type AgentBuckets, type ModelDays, groupByDay, groupByHour, groupByModel, groupBySourceApp, summarize } from "./aggregate.js";
 import { buildDataConfidence } from "./data-confidence.js";
 import { filterUsage } from "./filters.js";
@@ -55,7 +55,7 @@ export function buildDashboardSnapshot(input: DashboardSnapshotInput): Dashboard
         const key = JSON.stringify([model, effort]);
         const row = groups.get(key) ?? {model, effort, requests:0, tokens:0};
         row.requests++;
-        row.tokens += unit.inputTokens + unit.outputTokens + unit.reasoningTokens;
+        row.tokens += requestTokens(unit);
         groups.set(key,row);
       }
     }

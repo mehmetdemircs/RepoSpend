@@ -380,9 +380,9 @@ describe("pricing and grouping", () => {
 
   it("inherits the nearest older known version for unknown newer models", () => {
     const usageFor = (model: string) => ({ model, inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 100_000, reasoningTokens: 0 });
-    // Unknown Opus 4.9 falls back to Opus 4.8; unknown Opus 5.6 falls back to Opus 5.5.
+    // Unknown Opus 4.9 falls back to Opus 4.8; unknown Opus 5.7 falls back to Opus 5.6.
     expect(calculateCostUsd(usageFor("claude-opus-4-9"), defaultPricing)).toBe(7.5);
-    expect(calculateCostUsd(usageFor("claude-opus-5-6"), defaultPricing)).toBe(6);
+    expect(calculateCostUsd(usageFor("claude-opus-5-7"), defaultPricing)).toBe(6);
     // Unknown future GPT 5.7 falls back to the newest same-tier GPT 5.6 rate card.
     expect(calculateCostUsd(usageFor("gpt-5.7"), defaultPricing)).toBe(8);
   });
@@ -390,12 +390,12 @@ describe("pricing and grouping", () => {
   it("reports the inherited source model so the UI can label it", () => {
     expect(resolvePricingForModel("claude-opus-4-9", defaultPricing)).toMatchObject({ sourceModel: "claude-opus-4-8", inherited: true });
     expect(resolvePricingForModel("claude-opus-5", defaultPricing)).toMatchObject({ sourceModel: "claude-opus-5", inherited: false });
-    expect(resolvePricingForModel("claude-opus-5-6", defaultPricing)).toMatchObject({ sourceModel: "claude-opus-5-5", inherited: true });
+    expect(resolvePricingForModel("claude-opus-5-7", defaultPricing)).toMatchObject({ sourceModel: "claude-opus-5-6", inherited: true });
     expect(resolvePricingForModel("gpt-5.7", defaultPricing)).toMatchObject({ sourceModel: "gpt-5.6", inherited: true });
   });
 
   it("does not silently apply Standard rates to unlisted fast-mode model IDs", () => {
-    expect(findModelPricing("claude-opus-5-6-fast-mode", defaultPricing)).toBeUndefined();
+    expect(findModelPricing("claude-opus-5-7-fast-mode", defaultPricing)).toBeUndefined();
     expect(findModelPricing("claude-opus-4-7-fast-mode", defaultPricing)).toBeUndefined();
   });
 

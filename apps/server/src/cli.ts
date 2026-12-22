@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { groupByModel, groupByRepo, groupBySourceApp, toCsv } from "@repospend/core";
+import { groupByModel, groupByRepo, groupBySourceApp, toCsv, toJson } from "@repospend/core";
 import { pricingInfo } from "@repospend/core";
+import { overduePricingNotices } from "@repospend/types";
 import { readDashboardData } from "./data.js";
 import { parseCliDashboardOptions, parseCliDateFilters, parseCliFilters, valueAfter } from "./cli-options.js";
 import { startServer } from "./server.js";
@@ -39,7 +40,7 @@ try {
     const format = valueAfter(args, "--format") ?? "json";
     const filters = parseCliFilters(args);
     const sessions = readDashboardData(filters, parseCliDashboardOptions(args)).sessions;
-    console.log(format === "csv" ? toCsv(sessions) : JSON.stringify(sessions, null, 2));
+    console.log(format === "csv" ? toCsv(sessions) : toJson(sessions));
   } else {
     console.error(`Unknown command: ${command}`);
     printHelp();
@@ -69,7 +70,8 @@ function printGroups(groups: ReturnType<typeof groupByRepo>): void {
 
   const rows = groups.map((group) => ({
     name: group.label,
-    cost: group.estimatedCostUsd === undefined ? "unknown" : `$${group.estimatedCostUsd.toFixed(4)}`,
+    cost: group.estimatedCostUsd === undefined ? "unknown" : `$${group.estimatedCostUsd.toFixed(4)}${group.unpricedTokens ? " known" : ""}`,
+    unpriced: group.unpricedTokens ?? 0,
     tokens: group.totalTokens,
     sessions: group.sessionCount,
   }));
@@ -81,11 +83,12 @@ function printDoctor(data: ReturnType<typeof readDashboardData>): void {
   if (!data.scan.sessionCount) console.log("No visible sessions in this scan. Check paths in Settings → Data Sources or run npx repospend demo for sample data.");
   const confidence = data.confidence;
   console.log(`Bundled pricing snapshot: ${pricingInfo.updatedAt}`);
+  for (const notice of overduePricingNotices(pricingInfo, new Date())) console.log(`Pricing review overdue: ${notice}`);
   console.log(`RepoSpend data confidence: ${confidence.label} (${confidence.score}/100)`);
   console.table([
     { metric: "Sessions", value: confidence.sessionCount },
     { metric: "Token data coverage", value: `${Math.round(confidence.tokenDataPct * 100)}% (${confidence.tokenDataSessions}/${confidence.sessionCount})` },
-    { metric: "Pricing coverage", value: `${Math.round(confidence.pricingCoveragePct * 100)}% (${confidence.pricedTokenSessions}/${confidence.tokenDataSessions})` },
+    { metric: "Pricing coverage", value: `${Math.round(confidence.pricingCoveragePct * 100)}% (${confidence.pricedTokenSessions}/${confidence.tokenDataSessions}${confidence.partlyPricedSessions ? `; ${confidence.partlyPricedSessions} partly priced` : ""})` },
     { metric: "Repo grouping", value: `${Math.round(confidence.verifiedRepoPct * 100)}% verified (${confidence.verifiedRepoSessions}/${confidence.sessionCount})` },
     { metric: "Parse issues", value: confidence.parseIssueCount },
     { metric: "Source warnings", value: confidence.sourceWarningCount },

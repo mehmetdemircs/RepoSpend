@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyRequest } from "fastify";
 import { demoCapacity, demoNow } from "./demo/capacity.js";
-import { defaultPricing as demoPricing, pricingInfo, pricingContextRules, toCsv } from "@repospend/core";
+import { defaultPricing as demoPricing, pricingInfo, pricingContextRules, toCsv, toJson } from "@repospend/core";
 import type { CostAnalysisResponse, DashboardFilterOptions, DashboardResponse, ModelPricing, RepoSpendConfig, UsageFilters } from "@repospend/types";
 import { clearRepoSpendLocalData, clearRepoSpendParseCache, exportCsv, exportJson, parseAnalysisOptions, parseDashboardOptions, parseFilters, readConfigData, readCostAnalysis, readDashboardData, readPricingData, warmDashboardCache, writeConfigData, writePricingData } from "./data.js";
 import { dashboardFilterOptions, responseRepos } from "./dashboard-query.js";
@@ -126,7 +126,7 @@ export function createServer(options: ServerOptions = {}) {
     const query = request.query as Record<string, unknown>;
     reply.header("content-type", "application/json; charset=utf-8");
     const filters = parseFilters(query);
-    if (demoModeEnabled()) return JSON.stringify(readDemoDashboardData(filters, parseDashboardOptions(query)).sessions);
+    if (demoModeEnabled()) return toJson(readDemoDashboardData(filters, parseDashboardOptions(query)).sessions);
     return withLocalData(() => exportJson(filters, parseDashboardOptions(query)), filters);
   });
 

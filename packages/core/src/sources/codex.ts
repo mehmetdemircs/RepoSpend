@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withSqliteSnapshot } from "./sqlite-snapshot.js";
-import type { CommandCategory, CommandIssueClassification, CommandIssueImpact, CommandIssueSample, CommandIssueSeverity, CompactionStats, NormalizedUsage, PricingRequest, PromptTimelineItem, RepoSpendConfig, SourceStatus } from "@repospend/types";
+import { hasTokenSplit, type CommandCategory, type CommandIssueClassification, type CommandIssueImpact, type CommandIssueSample, type CommandIssueSeverity, type CompactionStats, type NormalizedUsage, type PricingRequest, type PromptTimelineItem, type RepoSpendConfig, type SourceStatus } from "@repospend/types";
 import { readJsonCache, writeJsonCache } from "../cache.js";
 import type { PricingTable } from "../pricing.js";
-import { priceRequests, type PricedRequests } from "./pricing-requests.js";
+import { priceRequests, pricingNotes, type PricedRequests } from "./pricing-requests.js";
 import { resolveRepoInfo } from "../repo.js";
 import { analyzeAgentFriction, type CommandIssue } from "./agent-friction.js";
 import { aggregateTokens, type CodexRequestUsage, type CodexTokenAggregation } from "./codex-token.js";
@@ -253,7 +253,7 @@ function threadToUsage(row: CodexThreadRow, index: number, sessionFiles: Map<str
   const outputTokens = sessionBreakdown.outputTokens;
   const reasoningTokens = sessionBreakdown.reasoningTokens;
   const totalTokens = sessionBreakdown.totalTokens || dbTokens || inputTokens + outputTokens + reasoningTokens;
-  const hasPricedBreakdown = inputTokens + cachedInputTokens + outputTokens + reasoningTokens > 0;
+  const missingSplit = inputTokens + cachedInputTokens + outputTokens + reasoningTokens === 0;
   const warnings = [...repo.warnings, ...sessionBreakdown.warnings, ...(inferredModel ? ["model_inferred_from_import_source"] : [])];
   const threadSource = stringValue(row.thread_source) ?? sessionBreakdown.threadSource;
   const sourceAppRaw = codexSourceRaw(stringValue(row.source), sessionBreakdown.source, sessionBreakdown.originator, threadSource);
@@ -321,15 +321,14 @@ function threadToUsage(row: CodexThreadRow, index: number, sessionFiles: Map<str
     sessionOutcome: inferOutcome(sessionBreakdown),
     compaction: sessionBreakdown.compaction,
   };
-  const estimate = hasPricedBreakdown ? sessionEstimate(sessionBreakdown.requestUsages, model, options.pricing) : undefined;
-  const cost = estimate?.result.costUsd;
-  const costWarnings = [...warnings, ...(estimate?.result.assumptions ?? [])];
+  const estimate = sessionBreakdown.requestUsages.length ? sessionEstimate(sessionBreakdown.requestUsages, model, options.pricing) : undefined;
   return {
     ...usage,
-    estimatedCostUsd: cost,
+    estimatedCostUsd: estimate?.result.costUsd,
+    unpricedTokens: estimate?.result.unpricedTokens,
     modelUsage: estimate?.result.modelUsage,
     pricingRequests: usage.tokenAggregationMethod === "final_snapshot" ? undefined : estimate?.pricingRequests,
-    warnings: cost === undefined ? [...new Set([...(hasPricedBreakdown ? costWarnings : [...costWarnings, "missing_token_breakdown"]), "unknown_pricing", ...(estimate?.result.warnings ?? [])])] : [...new Set(costWarnings)],
+    warnings: [...new Set([...warnings, ...(missingSplit ? ["missing_token_breakdown", "unknown_pricing"] : []), ...(estimate ? pricingNotes(estimate.result) : [])])],
   };
 }
 
@@ -403,15 +402,15 @@ function readStandaloneSessions(sessionFiles: Map<string, string>, options: Code
       sessionOutcome: inferOutcome(breakdown),
       compaction: breakdown.compaction,
     };
-    const hasPricedBreakdown = breakdown.inputTokens + breakdown.cachedInputTokens + breakdown.outputTokens + breakdown.reasoningTokens > 0;
-    const estimate = hasPricedBreakdown ? sessionEstimate(breakdown.requestUsages, model, options.pricing) : undefined;
-    const cost = estimate?.result.costUsd;
+    const missingSplit = breakdown.inputTokens + breakdown.cachedInputTokens + breakdown.outputTokens + breakdown.reasoningTokens === 0;
+    const estimate = breakdown.requestUsages.length ? sessionEstimate(breakdown.requestUsages, model, options.pricing) : undefined;
     return {
       ...usage,
-      estimatedCostUsd: cost,
+      estimatedCostUsd: estimate?.result.costUsd,
+      unpricedTokens: estimate?.result.unpricedTokens,
       modelUsage: estimate?.result.modelUsage,
       pricingRequests: usage.tokenAggregationMethod === "final_snapshot" ? undefined : estimate?.pricingRequests,
-      warnings: cost === undefined ? [...new Set([...usage.warnings, hasPricedBreakdown ? "unknown_pricing" : "missing_token_breakdown", ...(estimate?.result.warnings ?? []), ...(estimate?.result.assumptions ?? [])])] : [...new Set([...usage.warnings, ...(estimate?.result.assumptions ?? [])])],
+      warnings: [...new Set([...usage.warnings, ...(missingSplit ? ["missing_token_breakdown"] : []), ...(estimate ? pricingNotes(estimate.result) : [])])],
     };
   });
 }
@@ -427,7 +426,8 @@ function sessionEstimate(requestUsages: CodexRequestUsage[], fallbackModel: stri
     cacheCreationInputTokens12h: request.cacheCreationInputTokens12h,
     outputTokens: request.outputTokens,
     reasoningTokens: request.reasoningTokens,
-    requestInputTokens: request.requestInputTokens,
+    // Keep a turn that logged only a total, so date and model views add up to the session.
+    ...(hasTokenSplit(request) ? { requestInputTokens: request.requestInputTokens } : { totalTokens: request.totalTokens }),
     timestamp: request.timestamp,
     sourceClient: "codex",
   }));

@@ -1,4 +1,4 @@
-import type { NormalizedUsage, PricingRequest, Summary, UsageGroup } from "@repospend/types";
+import { addCostCoverage, isPartlyPriced, unpricedTokensOf, type NormalizedUsage, type PricingRequest, type Summary, type UsageGroup } from "@repospend/types";
 import { sessionPricingNotes, sessionWithRequests, timedRequests } from "./filters.js";
 import { defaultPricing, type PricingTable } from "./pricing.js";
 
@@ -17,6 +17,8 @@ export function summarize(sessions: NormalizedUsage[]): Summary {
   return {
     estimatedCostUsd: cost.knownCount > 0 ? cost.value : undefined,
     knownCostSessions: cost.knownCount,
+    unpricedTokens: sessions.reduce((total, session) => total + unpricedTokensOf(session), 0) || undefined,
+    partialCostSessions: sessions.filter(isPartlyPriced).length || undefined,
     totalTokens: sum(sessions, "totalTokens"),
     cachedInputTokens,
     cacheCreationInputTokens,
@@ -94,6 +96,7 @@ interface ModelUsageSlice {
   reasoningTokens: number;
   totalTokens: number;
   estimatedCostUsd: number | undefined;
+  unpricedTokens: number | undefined;
 }
 
 // Sessions with request-level model attribution contribute each model's own token/cost slice;
@@ -113,6 +116,7 @@ function sessionModelSlices(session: NormalizedUsage): ModelUsageSlice[] {
       reasoningTokens: entry.reasoningTokens,
       totalTokens: entry.totalTokens,
       estimatedCostUsd: entry.estimatedCostUsd,
+      unpricedTokens: entry.unpricedTokens,
     }));
   }
   return [{
@@ -128,6 +132,7 @@ function sessionModelSlices(session: NormalizedUsage): ModelUsageSlice[] {
     reasoningTokens: session.reasoningTokens,
     totalTokens: session.totalTokens,
     estimatedCostUsd: session.estimatedCostUsd,
+    unpricedTokens: session.unpricedTokens,
   }];
 }
 
@@ -225,7 +230,7 @@ function emptyGroup(id: string, label: string): UsageGroup {
   };
 }
 
-function accumulateGroup(group: UsageGroup, session: NormalizedUsage, slice: Pick<NormalizedUsage, "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningTokens" | "totalTokens" | "estimatedCostUsd"> & { cacheCreationInputTokens?: number | undefined; cacheCreationInputTokens5m?: number | undefined; cacheCreationInputTokens1h?: number | undefined; cacheCreationInputTokens30m?: number | undefined; cacheCreationInputTokens12h?: number | undefined }): void {
+function accumulateGroup(group: UsageGroup, session: NormalizedUsage, slice: Pick<NormalizedUsage, "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningTokens" | "totalTokens" | "estimatedCostUsd" | "unpricedTokens"> & { cacheCreationInputTokens?: number | undefined; cacheCreationInputTokens5m?: number | undefined; cacheCreationInputTokens1h?: number | undefined; cacheCreationInputTokens30m?: number | undefined; cacheCreationInputTokens12h?: number | undefined }): void {
   group.inputTokens += slice.inputTokens;
   group.cachedInputTokens += slice.cachedInputTokens;
   group.cacheCreationInputTokens = (group.cacheCreationInputTokens ?? 0) + (slice.cacheCreationInputTokens ?? 0);
@@ -239,12 +244,7 @@ function accumulateGroup(group: UsageGroup, session: NormalizedUsage, slice: Pic
   group.sessionCount += 1;
   group.messageCount += session.messageCount;
   group.warnings = unique([...group.warnings, ...session.warnings]);
-  if (slice.estimatedCostUsd !== undefined) {
-    group.estimatedCostUsd = roundCurrency((group.estimatedCostUsd ?? 0) + slice.estimatedCostUsd);
-    group.knownCostSessions += 1;
-  } else {
-    group.unknownCostSessions += 1;
-  }
+  addCostCoverage(group, slice);
 }
 
 function sortGroups(groups: UsageGroup[]): UsageGroup[] {
@@ -253,6 +253,11 @@ function sortGroups(groups: UsageGroup[]): UsageGroup[] {
 
 function isClaudeSyntheticZeroUsageSession(session: NormalizedUsage): boolean {
   return session.warnings.includes("claude_synthetic_zero_usage");
+}
+
+/** The gap is derived, so sessions with only a token total report it like every other view. Request data never leaves the machine. */
+export function toJson(sessions: NormalizedUsage[]): string {
+  return JSON.stringify(sessions.map((session) => ({ ...session, pricingRequests: undefined, unpricedTokens: unpricedTokensOf(session) || undefined })), null, 2);
 }
 
 export function toCsv(sessions: NormalizedUsage[]): string {
@@ -287,6 +292,7 @@ export function toCsv(sessions: NormalizedUsage[]): string {
     "tokenConfidence",
     "tokenSnapshotCount",
     "estimatedCostUsd",
+    "unpricedTokens",
     "messageCount",
     "rawTokenTotal",
     "warnings",
@@ -316,7 +322,7 @@ export function toCsv(sessions: NormalizedUsage[]): string {
     "sessionOutcome",
     "worktreeRoot",
   ];
-  const rows = sessions.map((session) => columns.map((column) => csvEscape(Array.isArray(session[column]) ? (session[column] as string[]).join(";") : session[column])));
+  const rows = sessions.map((session) => columns.map((column) => csvEscape(column === "unpricedTokens" ? unpricedTokensOf(session) : Array.isArray(session[column]) ? (session[column] as string[]).join(";") : session[column])));
   return [columns.join(","), ...rows.map((row) => row.join(","))].join("\n");
 }
 

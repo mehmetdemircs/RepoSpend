@@ -1,6 +1,6 @@
 import React from "react";
 import { CircleDollarSign, FolderGit2, Info, Terminal, TriangleAlert } from "lucide-react";
-import { isCopilotAliasModel, isUsableModelPricing, normalizePricingModelId, OPENCODE_FREE_MODELS, resolvePricingForModel, versionedFallbackModel } from "@repospend/types";
+import { addCostCoverage, isCopilotAliasModel, isPartlyPriced, isUsableModelPricing, normalizePricingModelId, OPENCODE_FREE_MODELS, resolvePricingForModel, unpricedTokensOf, versionedFallbackModel, type CostGap } from "@repospend/types";
 import type {
   AgentFrictionRepo,
   ApiData,
@@ -36,7 +36,7 @@ import type {
 } from "./app-types";
 import type { SessionColumnKey } from "./app-types";
 import { defaultSessionColumns, sessionColumnOptions } from "./app-types";
-import { count, money, percent, tokens } from "./format";
+import { costLabel, count, hasCostGap, percent, tokens } from "./format";
 import { downloadText, outcomeLabel, sourceLabel, surfaceLabel } from "./ui-utils";
 
 export function importantCommandFailures(session: Session): number {
@@ -238,7 +238,7 @@ export function modelUsageRows(data: ApiData): ModelUsageRow[] {
       ...model,
       providerLabel: modelProviderLabel(model.id),
       cacheRate: model.inputTokens > 0 ? model.cachedInputTokens / model.inputTokens : 0,
-      averageCostUsd: model.estimatedCostUsd !== undefined && model.sessionCount > 0 ? model.estimatedCostUsd / model.sessionCount : undefined,
+      averageCostUsd: model.estimatedCostUsd !== undefined && !hasCostGap(model) && model.sessionCount > 0 ? model.estimatedCostUsd / model.sessionCount : undefined,
       topRepo,
       latestSession,
     };
@@ -252,7 +252,7 @@ function modelSliceTotals(session: Session, modelId: string): { cost: number | u
   if (session.modelUsage?.length) {
     const slices = session.modelUsage.filter((entry) => (entry.model ?? "unknown-model") === modelId);
     return {
-      cost: slices.every((entry) => entry.estimatedCostUsd !== undefined) ? slices.reduce((sum, entry) => sum + (entry.estimatedCostUsd ?? 0), 0) : undefined,
+      cost: slices.some((entry) => entry.estimatedCostUsd !== undefined) ? slices.reduce((sum, entry) => sum + (entry.estimatedCostUsd ?? 0), 0) : undefined,
       tokens: slices.reduce((sum, entry) => sum + entry.totalTokens, 0),
     };
   }
@@ -275,7 +275,7 @@ export function topDashboardActions(data: ApiData): DashboardAction[] {
   const topIssueSession = [...data.sessions].sort((a, b) => importantCommandFailures(b) - importantCommandFailures(a) || b.totalTokens - a.totalTokens)[0];
   const byTokens = [...data.repos].sort((a,b) => b.totalTokens - a.totalTokens);
   const topRepo = byTokens[0];
-  const unpriced = data.sessions.filter((session) => session.estimatedCostUsd === undefined && session.totalTokens > 0).length;
+  const gaps = data.sessions.filter((session) => unpricedTokensOf(session) > 0);
   if (topIssueSession && importantCommandFailures(topIssueSession) > 0) {
     actions.push({
       label: "Review possible failed commands",
@@ -297,10 +297,10 @@ export function topDashboardActions(data: ApiData): DashboardAction[] {
       repoId: topRepo.id,
     });
   }
-  if (unpriced > 0) {
+  if (gaps.length > 0) {
     actions.push({
       label: "Check pricing coverage",
-      detail: `${count(unpriced, "token-bearing session")} cannot show API-equivalent cost`,
+      detail: `${count(gaps.length, "session")} ${gaps.length === 1 ? "has" : "have"} ${tokens(gaps.reduce((sum, session) => sum + unpricedTokensOf(session), 0))} that can't be priced`,
       icon: <CircleDollarSign />,
       tone: "attention",
       view: "settings",
@@ -320,7 +320,7 @@ export function topDashboardActions(data: ApiData): DashboardAction[] {
     actions.push({
       label: "Largest session",
       sessionId:largest.id,
-      detail: `${largest.repoName} · ${tokens(largest.totalTokens)} · ${money(largest.estimatedCostUsd)}`,
+      detail: `${largest.repoName} · ${tokens(largest.totalTokens)} · ${costLabel(largest)}`,
       icon: <Terminal />,
       tone: "good",
       view: "sessions",
@@ -388,12 +388,12 @@ export function repoModelBreakdown(sessions: Session[], repo: RepoRow): RepoMode
   for (const session of sessions) {
     // Sessions with request-level attribution contribute each model's own slice;
     // sessions without a breakdown fall back to the session-level model and totals.
-    for (const slice of session.modelUsage?.length ? session.modelUsage : [{ model: session.model, totalTokens: session.totalTokens, estimatedCostUsd: session.estimatedCostUsd }]) {
+    for (const slice of session.modelUsage?.length ? session.modelUsage : [session]) {
       const id = slice.model ?? "unknown-model";
-      const row = rows.get(id) ?? { id, label: slice.model ?? "Model not recorded", sessionCount: 0, totalTokens: 0, estimatedCostUsd: undefined, costShare: 0 };
+      const row = rows.get(id) ?? { id, label: slice.model ?? "Model not recorded", sessionCount: 0, totalTokens: 0, estimatedCostUsd: undefined, knownCostSessions: 0, unknownCostSessions: 0, costShare: 0 };
       row.sessionCount += 1;
       row.totalTokens += slice.totalTokens;
-      if (slice.estimatedCostUsd !== undefined) row.estimatedCostUsd = Number(((row.estimatedCostUsd ?? 0) + slice.estimatedCostUsd).toFixed(6));
+      addCostCoverage(row, slice);
       rows.set(id, row);
     }
   }
@@ -402,18 +402,19 @@ export function repoModelBreakdown(sessions: Session[], repo: RepoRow): RepoMode
     .sort((a, b) => nullableNumber(b.estimatedCostUsd) - nullableNumber(a.estimatedCostUsd) || b.totalTokens - a.totalTokens);
 }
 
-export type DailyCostRow = { id: string; label: string; estimatedCostUsd: number | null; totalTokens: number; sessionCount: number; unknownCostSessions: number };
+export type DailyCostRow = { id: string; label: string; estimatedCostUsd: number | null; totalTokens: number; sessionCount: number; unknownCostSessions: number; unpricedTokens?: number };
 
 // null cost = sessions ran but none were priced (charts draw a gap); 0 on a filled calendar day = no activity.
 export function repoDailyBreakdown(sessions: Session[], days?: UsageGroup[]): DailyCostRow[] {
   // Server-provided days are split by request time; the session-start fallback is for responses without them.
   const rows = days
-    ? days.map((day) => ({ id: day.id, label: day.label, estimatedCostUsd: day.knownCostSessions > 0 ? day.estimatedCostUsd ?? null : null, totalTokens: day.totalTokens, sessionCount: day.sessionCount, unknownCostSessions: day.unknownCostSessions }))
+    ? days.map((day) => ({ id: day.id, label: day.label, estimatedCostUsd: day.knownCostSessions > 0 ? day.estimatedCostUsd ?? null : null, totalTokens: day.totalTokens, sessionCount: day.sessionCount, unknownCostSessions: day.unknownCostSessions, ...(day.unpricedTokens ? { unpricedTokens: day.unpricedTokens } : {}) }))
     : [...sessions.reduce((map, session) => {
       const id = (session.startedAt ?? session.endedAt ?? "Unknown").slice(0, 10);
       const row = map.get(id) ?? { id, label: id, estimatedCostUsd: null, totalTokens: 0, sessionCount: 0, unknownCostSessions: 0 };
       if (session.estimatedCostUsd === undefined) row.unknownCostSessions += 1;
       else row.estimatedCostUsd = Number(((row.estimatedCostUsd ?? 0) + session.estimatedCostUsd).toFixed(6));
+      if (unpricedTokensOf(session)) row.unpricedTokens = (row.unpricedTokens ?? 0) + unpricedTokensOf(session);
       row.totalTokens += session.totalTokens;
       row.sessionCount += 1;
       return map.set(id, row);
@@ -481,8 +482,9 @@ export function tokenIntensityInterpretation(repo: RepoRow): string {
 
 export function repoCostDriverExplanation(repo: RepoRow, topModel: RepoModelSpend | undefined): string {
   if (repo.estimatedCostUsd === undefined) return "API-equivalent cost is unavailable because this repo or folder is missing pricing coverage or token splits.";
+  const gap = repo.unpricedTokens ? ` The cost is a known subtotal: ${tokens(repo.unpricedTokens)} can't be priced.` : "";
   if (topModel && topModel.costShare >= 0.5) {
-    return `${topModel.label} is the main cost driver at ${money(topModel.estimatedCostUsd)} across ${count(topModel.sessionCount, "session")}, representing ${percent(topModel.costShare)} of known repo cost.`;
+    return `${topModel.label} is the main cost driver at ${costLabel(topModel)} across ${count(topModel.sessionCount, "session")}, representing ${percent(topModel.costShare)} of known repo cost.${gap}`;
   }
   const dominantToken = [
     { label: "input", value: repo.inputTokens },
@@ -490,7 +492,7 @@ export function repoCostDriverExplanation(repo: RepoRow, topModel: RepoModelSpen
     { label: "output", value: repo.outputTokens },
     { label: "reasoning", value: repo.reasoningTokens },
   ].sort((a, b) => b.value - a.value)[0] ?? { label: "tokens", value: repo.totalTokens };
-  return `No single model dominates known cost. The largest token bucket is ${dominantToken.label} at ${tokens(dominantToken.value)}.`;
+  return `No single model dominates known cost. The largest token bucket is ${dominantToken.label} at ${tokens(dominantToken.value)}.${gap}`;
 }
 
 export function agentFrictionRepos(sessions: Session[]): AgentFrictionRepo[] {
@@ -511,6 +513,8 @@ export function agentFrictionRepos(sessions: Session[]): AgentFrictionRepo[] {
       impact: "none",
       totalTokens: 0,
       estimatedCostUsd: undefined,
+      knownCostSessions: 0,
+      unknownCostSessions: 0,
     };
     existing.importantFailures += importantFailures;
     existing.harmlessNonZeroEvents += harmlessNonZeroEvents;
@@ -519,9 +523,7 @@ export function agentFrictionRepos(sessions: Session[]): AgentFrictionRepo[] {
     existing.totalTokens += session.totalTokens;
     existing.topFailureType = dominantFailureType(existing.topFailureType, session.topFailureType);
     existing.impact = strongerImpact(existing.impact, session.commandIssueImpact);
-    if (session.estimatedCostUsd !== undefined) {
-      existing.estimatedCostUsd = Number(((existing.estimatedCostUsd ?? 0) + session.estimatedCostUsd).toFixed(6));
-    }
+    addCostCoverage(existing, session);
     groups.set(session.repoRoot, existing);
   }
   return [...groups.values()].sort((a, b) => b.importantFailures - a.importantFailures || b.repeatedFailureClusters - a.repeatedFailureClusters || b.totalTokens - a.totalTokens);
@@ -547,6 +549,7 @@ export function sessionBadges(session: Session): string[] {
   if ((session.fileEditCount ?? 0) > 0) badges.push("Files edited");
   badges.push(outcome);
   if (session.estimatedCostUsd === undefined && session.totalTokens > 0) badges.push("Unknown pricing");
+  if (isPartlyPriced(session)) badges.push("Partial pricing");
   if (session.warnings.includes("claude_synthetic_zero_usage")) badges.push("Synthetic usage marker");
   if (session.warnings.includes("missing_token_breakdown")) badges.push("Unknown tokens");
   return [...new Set(badges)].filter((badge) => badge && badge !== "Unknown");
@@ -562,8 +565,9 @@ export function readableWarning(warning: string): string {
   if (normalized === "copilot_missing_cwd") return "GitHub Copilot did not include a local workspace path, so the session is grouped under Unknown repo/folder.";
   if (normalized === "claude_synthetic_zero_usage") return "Claude only persisted a synthetic zero-usage marker for this session, so the real model and token counts are unavailable locally.";
   if (normalized === "claude_session_split_by_activity_day") return "Claude activity crossed day or model boundaries, so RepoSpend split it for more accurate daily totals.";
-  if (normalized === "unknown_pricing" || normalized === "unknown_cost") return "Some sessions cannot be priced because token splits or pricing coverage are missing.";
+  if (normalized === "unknown_pricing" || normalized === "unknown_cost") return "Some usage cannot be priced because token splits or pricing coverage are missing. Known costs leave it out.";
   if (normalized === "missing_token_breakdown") return "Some sessions are missing detailed token breakdowns.";
+  if (normalized === "partial_token_breakdown") return "Some turns recorded only a token total, without an input and output split, so they can't be priced.";
   if (normalized === "low_cache_rate") return "Cache reuse is low, so input tokens may be driving more estimated cost.";
   if (normalized === "output_heavy_sessions") return "Output tokens are unusually high compared with total token volume.";
   if (normalized === "high-token no-edit") return "A high-token session had no detected file edits.";
@@ -578,7 +582,7 @@ export function readableWarning(warning: string): string {
   if (normalized.startsWith("invalid_token_snapshots")) return "Invalid token snapshots were skipped while counting tokens.";
   if (normalized === "copilot_partial_token_breakdown") return "GitHub Copilot exposed a partial token breakdown for this session.";
   if (normalized === "copilot_duplicate_session_merged") return "Duplicate GitHub Copilot session fragments were merged.";
-  if (normalized === "unknown_fast_mode_pricing") return "This session's API-equivalent cost is unavailable because it includes fast-mode turns without a published rate.";
+  if (normalized === "unknown_fast_mode_pricing") return "This session includes fast-mode turns without a confirmed rate. Its API-equivalent cost leaves them out.";
   if (normalized === "model_inferred_from_import_source") return "Model name was inferred from local import metadata.";
   return warning.replaceAll("_", " ");
 }
@@ -673,7 +677,7 @@ export function usedPricingModels(draft: Record<string, ModelPricing>, modelIds:
 }
 
 export function pricingGapReason(session: Session, draft: Record<string, ModelPricing>): "missingPrice" | "missingTokenDetail" | "missingModel" | "other" {
-  if (session.warnings.some((warning) => ["unknown_request_context", "missing_token_breakdown", "unknown_cost", "cursor_cost_not_estimated_from_prompt_tokens", "copilot_partial_token_breakdown"].includes(warning))
+  if (session.warnings.some((warning) => ["unknown_request_context", "missing_token_breakdown", "partial_token_breakdown", "unknown_cost", "cursor_cost_not_estimated_from_prompt_tokens", "copilot_partial_token_breakdown"].includes(warning))
     || !(session.inputTokens > 0 || session.cachedInputTokens > 0 || (session.cacheCreationInputTokens ?? 0) > 0 || session.outputTokens > 0 || session.reasoningTokens > 0)) return "missingTokenDetail";
   const model = session.model?.trim();
   if (!model || model === "unknown-model") return "missingModel";
@@ -824,12 +828,7 @@ export function usageBySource(data: ApiData): BreakdownRow[] {
     row.sessionCount += 1;
     row.totalTokens += session.totalTokens;
     row.missingTokenSessions += session.totalTokens > 0 ? 0 : 1;
-    if (session.estimatedCostUsd !== undefined) {
-      row.estimatedCostUsd = Number(((row.estimatedCostUsd ?? 0) + session.estimatedCostUsd).toFixed(6));
-      row.knownCostSessions += 1;
-    } else {
-      row.unknownCostSessions += 1;
-    }
+    addCostCoverage(row, session);
     rows.set(session.sourceClient, row);
   }
   return [...rows.values()];
@@ -857,21 +856,17 @@ export function groupSessionsForBreakdown(sessions: Session[], keyFn: (session: 
     row.sessionCount += 1;
     row.totalTokens += session.totalTokens;
     row.missingTokenSessions += session.totalTokens > 0 ? 0 : 1;
-    if (session.estimatedCostUsd !== undefined) {
-      row.estimatedCostUsd = Number(((row.estimatedCostUsd ?? 0) + session.estimatedCostUsd).toFixed(6));
-      row.knownCostSessions += 1;
-    } else {
-      row.unknownCostSessions += 1;
-    }
+    addCostCoverage(row, session);
     rows.set(id, row);
   }
   return [...rows.values()].sort((a, b) => b.totalTokens - a.totalTokens || a.label.localeCompare(b.label));
 }
 
-export function breakdownCostLabel(row: BreakdownRow): string {
-  if (row.knownCostSessions === 0) return "Not priced";
-  const label = money(row.estimatedCostUsd);
-  return row.unknownCostSessions > 0 ? `Known ${label}` : label;
+/** Known subtotal over sessions plus what it leaves out. */
+export function sessionCostTotal(sessions: Session[]): CostGap & { estimatedCostUsd: number | undefined; knownCostSessions: number; unknownCostSessions: number } {
+  const total = { estimatedCostUsd: undefined, knownCostSessions: 0, unknownCostSessions: 0 };
+  for (const session of sessions) addCostCoverage(total, session);
+  return total;
 }
 
 export function topEntry(record: Record<string, number>): [string, number] | undefined {
@@ -1005,6 +1000,7 @@ export function sessionMatchesSearch(session: Session, search: string): boolean 
     session.model,
     ...(session.modelUsage ?? []).map((part) => part.model),
     outcomeLabel(session.sessionOutcome),
+    isPartlyPriced(session) ? "unpriced partly priced partial pricing cannot be priced missing pricing missing price" : undefined,
     isUnpricedTokenSession ? "unpriced cannot be priced missing pricing missing price missing token split missing token breakdown api-equivalent cost unavailable" : undefined,
     // Keywords used by Data quality "Open affected sessions" actions.
     session.parseStatus === "failed" || (session.parseErrors?.length ?? 0) > 0 ? "parsed partially parse issue" : undefined,
@@ -1039,8 +1035,9 @@ export function sessionMatchesRepoQuickFilter(session: Session, filter: RepoSess
 }
 
 export function sessionCostOutlierThreshold(sessions: Session[]): number | undefined {
-  const costs = sessions.map((session) => session.estimatedCostUsd).filter((value): value is number => value !== undefined).sort((a, b) => a - b);
-  // With fewer than three priced sessions there is no meaningful "typical" cost to stand out from.
+  // Known subtotals would pull "typical" down, so only fully priced sessions set it.
+  const costs = sessions.filter((session) => !isPartlyPriced(session)).map((session) => session.estimatedCostUsd).filter((value): value is number => value !== undefined).sort((a, b) => a - b);
+  // With fewer than three fully priced sessions there is no meaningful "typical" cost to stand out from.
   if (costs.length < 3) return undefined;
   const average = costs.reduce((sum, value) => sum + value, 0) / costs.length;
   return Math.max(average * 2, costs[Math.floor(costs.length * 0.75)] ?? average);
@@ -1115,6 +1112,7 @@ export function exportSessionsCsv(sessions: Session[]): void {
     startedAt: session.startedAt ?? "",
     durationMs: session.durationMs ?? "",
     estimatedCostUsd: session.estimatedCostUsd ?? "",
+    unpricedTokens: unpricedTokensOf(session),
     totalTokens: session.totalTokens,
     inputTokens: session.inputTokens,
     cachedInputTokens: session.cachedInputTokens,
@@ -1137,6 +1135,7 @@ export function exportReposCsv(repos: RepoRow[]): void {
     repo: repo.label,
     repoRoot: repo.id,
     estimatedCostUsd: repo.estimatedCostUsd ?? "",
+    unpricedTokens: repo.unpricedTokens ?? 0,
     totalTokens: repo.totalTokens,
     inputTokens: repo.inputTokens,
     cachedInputTokens: repo.cachedInputTokens,
@@ -1297,6 +1296,7 @@ export function sessionConcernSignals(session: Session): string[] {
   if (session.sessionOutcome === "partial" || session.sessionOutcome === "failed") items.push(`Outcome is ${outcomeLabel(session.sessionOutcome).toLowerCase()}; check whether the work completed.`);
   if ((session.fileEditCount ?? 0) === 0 && session.totalTokens > 1_000_000) items.push("High-token session with no detected file edits.");
   if (session.estimatedCostUsd === undefined && session.totalTokens > 0) items.push("API-equivalent cost unavailable because pricing or token split is missing.");
+  if (isPartlyPriced(session)) items.push(`API-equivalent cost is a known subtotal: ${tokens(unpricedTokensOf(session))} can't be priced and are left out.`);
   if (session.parseStatus && session.parseStatus !== "ok") items.push("Parser reported issues; token, cost and activity counts may be incomplete. Details are in Metadata.");
   if (session.detectedSurface === "unknown") items.push("Surface could not be detected from local logs.");
   if (session.repoName.toLowerCase().includes("unknown") || session.warnings.includes("repo_unverified_no_git_root")) items.push("Repo/folder grouping is unverified because no Git root was detected.");

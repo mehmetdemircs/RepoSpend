@@ -2,6 +2,16 @@
 
 All notable changes to RepoSpend will be documented in this file.
 
+## 0.4.1
+
+- Claude Opus 5.6 and Sonnet 5.6 are priced at their published Standard rates, the same as 5.5. The Opus 5.6 fast-mode rate applies only on Anthropic-managed Google Cloud, which local records cannot confirm, so fast turns stay unpriced unless you add that rate in **Settings → Pricing**.
+- Sessions that mix priced and unpriced requests keep their known cost. Overview, Sessions, Repos, Models, Agents, Cost lab, the CLI and exports show it as **Known $X** with the tokens or requests left out, never as $0 or as a complete total. Medians and averages use fully priced sessions only. JSON and CSV exports add `unpricedTokens`.
+- **Weekly changes** and its Markdown report show how each driver's requests were priced in both weeks, including inherited rates. A change with missing prices or usage reads **Not comparable** instead of a misleading difference. Sessions or Codex turns that record only a token total count as unpriced usage on the day they ran.
+- The What-if simulator shows how the recorded and target requests are priced and lists its assumptions. When the target has no rate for a recorded cache lifetime, it names the rate used instead.
+- Bundled rates follow published dated changes on their start date, starting with the January 12, 2027 Gemini 4 cache-write charge on the direct API. GitHub Copilot requests and rates you saved are unaffected. **Settings → Pricing** and `repospend doctor` say when the installed rates are overdue for review.
+- **Value Index** uses the December 22, 2026 benchmark snapshot (Intelligence Index v5.1): 76 configurations across 23 models, now with Claude Opus 5.6 and Sonnet 5.6. Scores are not directly comparable with the December 13 snapshot.
+- The pricing check runs daily and compares published rates with the reviewed ones for the same model ID.
+
 ## 0.4.0
 
 ### Review your week and compare model effort

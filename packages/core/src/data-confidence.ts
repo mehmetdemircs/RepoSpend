@@ -1,4 +1,4 @@
-import type { DataConfidenceIssue, DataConfidenceReport, DashboardSourceStats, NormalizedUsage, ScanOverview, SourceStatus } from "@repospend/types";
+import { isPartlyPriced, type DataConfidenceIssue, type DataConfidenceReport, type DashboardSourceStats, type NormalizedUsage, type ScanOverview, type SourceStatus } from "@repospend/types";
 
 export interface DataConfidenceInput {
   sources: SourceStatus[];
@@ -13,7 +13,8 @@ export function buildDataConfidence(input: DataConfidenceInput): DataConfidenceR
   const importedSessions = input.sourceStats.reduce((sum, source) => sum + (source.sessionsImported ?? 0), 0);
   const tokenDataSessions = sessions.filter((session) => session.totalTokens > 0);
   const missingTokenSessions = sessions.filter((session) => session.totalTokens === 0 || session.warnings.includes("missing_token_breakdown"));
-  const pricedTokenSessions = tokenDataSessions.filter((session) => session.estimatedCostUsd !== undefined);
+  const partlyPricedSessions = tokenDataSessions.filter(isPartlyPriced);
+  const pricedTokenSessions = tokenDataSessions.filter((session) => session.estimatedCostUsd !== undefined && !isPartlyPriced(session));
   const unpricedTokenSessions = tokenDataSessions.filter((session) => session.estimatedCostUsd === undefined);
   const highConfidenceTokenSessions = tokenDataSessions.filter((session) => session.tokenConfidence === "high");
   const unknownRepoSessions = sessions.filter((session) => session.warnings.includes("repo_unverified_no_git_root"));
@@ -44,6 +45,7 @@ export function buildDataConfidence(input: DataConfidenceInput): DataConfidenceR
     tokenDataSessions,
     missingTokenSessions,
     unpricedTokenSessions,
+    partlyPricedSessions,
     unknownRepoSessions,
     unknownSurfaceSessions,
     parseIssueCount,
@@ -58,6 +60,7 @@ export function buildDataConfidence(input: DataConfidenceInput): DataConfidenceR
     tokenDataSessions: tokenDataSessions.length,
     missingTokenSessions: missingTokenSessions.length,
     pricedTokenSessions: pricedTokenSessions.length,
+    partlyPricedSessions: partlyPricedSessions.length,
     unpricedTokenSessions: unpricedTokenSessions.length,
     highConfidenceTokenSessions: highConfidenceTokenSessions.length,
     verifiedRepoSessions: verifiedRepoSessions.length,
@@ -80,6 +83,7 @@ function dataConfidenceIssues({
   tokenDataSessions,
   missingTokenSessions,
   unpricedTokenSessions,
+  partlyPricedSessions,
   unknownRepoSessions,
   unknownSurfaceSessions,
   parseIssueCount,
@@ -91,6 +95,7 @@ function dataConfidenceIssues({
   tokenDataSessions: NormalizedUsage[];
   missingTokenSessions: NormalizedUsage[];
   unpricedTokenSessions: NormalizedUsage[];
+  partlyPricedSessions: NormalizedUsage[];
   unknownRepoSessions: NormalizedUsage[];
   unknownSurfaceSessions: NormalizedUsage[];
   parseIssueCount: number;
@@ -141,6 +146,16 @@ function dataConfidenceIssues({
       detail: `${unpricedTokenSessions.length} token-bearing session${unpricedTokenSessions.length === 1 ? "" : "s"} cannot show API-equivalent cost because pricing or token split coverage is missing.`,
       tone: "attention",
       affectedSessionIds: unpricedTokenSessions.map((session) => session.id),
+    });
+  }
+
+  if (partlyPricedSessions.length > 0) {
+    issues.push({
+      id: "partly-priced-sessions",
+      title: "Some sessions are only partly priced",
+      detail: `${partlyPricedSessions.length} session${partlyPricedSessions.length === 1 ? " mixes" : "s mix"} priced requests with requests that have no usable rate. Their cost is a known subtotal.`,
+      tone: "attention",
+      affectedSessionIds: partlyPricedSessions.map((session) => session.id),
     });
   }
 

@@ -1,4 +1,4 @@
-import type { HealthSignal, KeyInsight, NormalizedUsage, RepoUsageRollup, Summary, UsageGroup, UsageHealth, WasteSignal } from "@repospend/types";
+import { unpricedTokensOf, type HealthSignal, type KeyInsight, type NormalizedUsage, type RepoUsageRollup, type Summary, type UsageGroup, type UsageHealth, type WasteSignal } from "@repospend/types";
 
 export type { HealthSignal, HealthTone, KeyInsight, UsageHealth, WasteSignal } from "@repospend/types";
 
@@ -94,7 +94,7 @@ function healthSignalContext(input: UsageHealthInput): HealthSignalContext {
     unverifiedRepos: sessions.filter((session) => session.warnings.includes("repo_unverified_no_git_root")),
     commandIssueSessions: classified.filter((session) => importantCommandFailures(session) > 0),
     unknownSurfaceSessions: sessions.filter((session) => session.detectedSurface === "unknown"),
-    unknownCostSessions: sessions.filter((session) => session.totalTokens > 0 && session.estimatedCostUsd === undefined),
+    unknownCostSessions: sessions.filter((session) => unpricedTokensOf(session) > 0),
     parseFailureSessions: sessions.filter((session) => session.parseStatus === "failed" || (session.parseErrors?.length ?? 0) > 0),
     noCodeSessions: sessions.filter((session) => session.fileEditCount === 0),
     commandIssueRate: shellCount > 0 ? classified.reduce((n,s)=>n+(s.importantCommandFailures??0),0) / shellCount : 0,
@@ -136,7 +136,7 @@ const healthSignalDetectors: HealthSignalDetector[] = [
   {
     id: "priced-sessions",
     detect({ summary }) {
-      if (summary.unknownCostSessions !== 0 || summary.sessionCount <= 0) return undefined;
+      if (summary.unknownCostSessions !== 0 || summary.unpricedTokens || summary.sessionCount <= 0) return undefined;
       return {
       id: "priced-sessions",
       tone: "good",
@@ -270,8 +270,8 @@ const healthSignalDetectors: HealthSignalDetector[] = [
       return {
       id: "unknown-cost",
       tone: "attention",
-      title: "Some token-bearing sessions cannot be priced",
-      detail: `${count(unknownCostSessions.length, "session")} with recorded tokens lack a usable rate or token split.`,
+      title: "Some recorded tokens cannot be priced",
+      detail: `${count(unknownCostSessions.length, "session")} ${unknownCostSessions.length === 1 ? "has" : "have"} tokens without a usable rate or token split. Known costs exclude them.`,
       action: "Review the affected sessions first. Add a model rate only when the session has token details but no usable price.",
       actionTarget: "sessions",
       actionLabel: "Review unpriced sessions",

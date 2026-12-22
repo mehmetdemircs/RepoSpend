@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildEfficiency, buildCostAnalysis, buildDashboardSnapshot, clearRepoSpendCache, commitScanTargets, configPath, defaultPricing, filterUsage, isDashboardVisibleSession, loadConfig, loadConfigWithWarnings, loadPricingTable, lowerBound, pricingContextRules, pricingOverrides, repospendHome, resolvePricingPath, saveConfig, savePricingTable, scanUsageSources, toCsv, upperBound, type CommitInput, type PricingTable } from "@repospend/core";
+import { buildEfficiency, buildCostAnalysis, buildDashboardSnapshot, clearRepoSpendCache, commitScanTargets, configPath, currentPricing, defaultPricing, filterUsage, isDashboardVisibleSession, loadConfig, loadConfigWithWarnings, loadPricingTable, lowerBound, pricingContextRules, pricingOverrides, repospendHome, resolvePricingPath, saveConfig, savePricingTable, scanUsageSources, toCsv, toJson, upperBound, type CommitInput, type PricingTable } from "@repospend/core";
 import type { CostAnalysisResponse, DashboardSnapshot, NormalizedUsage, UsageFilters } from "@repospend/types";
 import { readCommitInput } from "./git-commits.js";
 
@@ -236,8 +236,9 @@ export function readPricingData(): { path: string; models: PricingTable; default
   const pricingPath = resolvePricingPath(config);
   return {
     path: pricingPath,
-    models: loadPricingTable(pricingPath),
-    defaults: defaultPricing,
+    // Settings shows the rates in effect today, including scheduled bundled changes that have started.
+    models: currentPricing(loadPricingTable(pricingPath)),
+    defaults: currentPricing(defaultPricing),
     contextRules: pricingContextRules(),
   };
 }
@@ -263,12 +264,7 @@ export function writePricingData(models: PricingTable): { path: string; models: 
   const pricingPath = resolvePricingPath(config);
   savePricingTable(pricingPath, pricingOverrides(models));
   clearScanCache();
-  return {
-    path: pricingPath,
-    models: loadPricingTable(pricingPath),
-    defaults: defaultPricing,
-    contextRules: pricingContextRules(),
-  };
+  return readPricingData();
 }
 
 export function clearRepoSpendLocalData(): { path: string; removed: boolean } {
@@ -286,7 +282,7 @@ export function clearRepoSpendParseCache(): { path: string; removed: boolean } {
 }
 
 export function exportJson(filters: UsageFilters = {}, options: DashboardReadOptions = {}): string {
-  return JSON.stringify(readDashboardData(filters, options).sessions, null, 2);
+  return toJson(readDashboardData(filters, options).sessions);
 }
 
 export function exportCsv(filters: UsageFilters = {}, options: DashboardReadOptions = {}): string {

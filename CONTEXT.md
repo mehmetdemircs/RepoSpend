@@ -4,7 +4,8 @@ RepoSpend is a local-first AI coding usage dashboard. The product promise is rep
 
 ## Current Release
 
-- Version: `0.4.0` (local candidate)
+- Version: `0.4.1` (local candidate)
+- Version 0.4.1 adds Claude Opus 5.6 and Sonnet 5.6 rates, known subtotals with their gaps, pricing coverage in weekly reports and What-if, a daily rate check, and the December 22, 2026 Value Index.
 - Version 0.4.0 adds weekly Markdown reports, session evidence, an offline Value Index in Cost lab and first-run recovery.
 - Gemini CLI, Antigravity, and OpenCode sources, what-if simulator, cache insights, task/commit spend, weekly change drivers, optional historical pricing, and GPT-6.3 Astra pricing released December 12, 2026
 - Scope: early debug release
@@ -42,9 +43,10 @@ The local demo runs with `npx repospend demo`. A separate static build uses the 
 - **Usage Health**: Derived signals that explain what looks healthy, what needs attention, and which sessions are affected.
 - **Agent Friction**: Command signals focused on important failures, repeated failure clusters, high-impact command issues, and harmless non-zero exits.
 - **Pricing Request**: One normalized request (model, input, cached input, cache writes by TTL, output, reasoning, timestamp). Kept in memory for repricing; never returned by the local API.
-- **Pricing Coverage**: How an estimate was priced: exact card, inherited card, user override, partial (some requests unpriced), free (an exact provider-listed free model, such as OpenCode Zen free models), or unknown.
+- **Pricing Coverage**: How an estimate was priced: exact card, inherited card, user override, partial (priced with an assumption, such as short-context rates for an unknown request size), free (an exact provider-listed free model, such as OpenCode Zen free models), or unknown.
 - **What-if Simulation**: Actual recorded requests repriced with another model's card, request by request, keeping long-context tiers. A local estimate, not a forecast.
-- **Historical Pricing**: Optional repricing with the rates that were effective at each request's date. Current rates are the default.
+- **Known Subtotal**: The API-equivalent cost of the priced requests in a session, group or view that also has unpriced ones. Shown as "Known $X" with the missing tokens or requests beside it; `unpricedTokens` carries the gap.
+- **Historical Pricing**: Optional repricing with the rates that were effective at each request's date. Current rates are the default and follow published dated changes from their start date.
 - **Change Driver**: The model, repo, or source contributing most to a week-over-week change in spend.
 - **Commit Attribution**: Estimated spend per commit. Spend that cannot be matched to a commit stays in an unmatched bucket.
 - **API-equivalent Cost**: A local estimate based on token counts and public API-style pricing assumptions. It is not the user's actual ChatGPT, Codex, Claude, Claude Code, GitHub Copilot, Gemini, Antigravity, or OpenCode bill.
@@ -62,6 +64,6 @@ The local demo runs with `npx repospend demo`. A separate static build uses the 
 - Keep cost language careful: estimates are not actual bills, subscription usage, savings, or invoices.
 - Keep local-first trust visible: no login, no telemetry, no cloud sync.
 - Avoid project-level setup; first run should work without creating repo config files.
-- Unknown cost is never shown as $0: charts leave gaps for unpriced buckets, label partially priced ones, and average only priced buckets. Days with no activity are real zeros.
+- Unknown cost is never shown as $0: charts leave gaps for unpriced buckets, label partially priced ones, and average only priced buckets. Known subtotals keep what they leave out visible, and changes between incomplete weeks read "Not comparable". Days with no activity are real zeros.
 - Scope every conclusion to the evidence it covers ("No failures detected in classified sessions", "in N requests with transcript evidence") instead of a blanket all-clear.
 - Unsaved settings edits survive dashboard refreshes, navigation and failed saves; a browser reload asks first. The public demo stays read-only.

@@ -60,6 +60,18 @@ describe("filterUsage model matching", () => {
     expect(projected.messageCount).toBe(7);
   });
 
+  it("keeps the known subtotal of selected slices and the tokens it leaves out", () => {
+    const slice = { requestCount: 1, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0, reasoningTokens: 0 };
+    const session = usage({ id: "partial", estimatedCostUsd: 1, unpricedTokens: 50, modelUsage: [
+      { ...slice, model: "gpt-6-sol", inputTokens: 100, totalTokens: 100, estimatedCostUsd: 1, unpricedTokens: 20 },
+      { ...slice, model: "mystery", inputTokens: 30, totalTokens: 30, estimatedCostUsd: undefined },
+    ] });
+    expect(filterUsage([session], { model: ["gpt-6-sol", "mystery"] })[0]).toMatchObject({ estimatedCostUsd: 1, unpricedTokens: 50 });
+    expect(filterUsage([session], { model: "gpt-6-sol" })[0]).toMatchObject({ estimatedCostUsd: 1, unpricedTokens: 20 });
+    const unknown = filterUsage([session], { model: "mystery" })[0]!;
+    expect([unknown.estimatedCostUsd, unknown.unpricedTokens]).toEqual([undefined, 30]);
+  });
+
   it("sums each matching slice once when several selected models appear in one session", () => {
     const sessions = [
       usage({
@@ -173,6 +185,20 @@ describe("filterUsage pricing notes", () => {
     const notes = sessionPricingNotes(session, defaultPricing);
     expect(sessionWithRequests(session, [session.pricingRequests![0]!], defaultPricing, notes).warnings.sort()).toEqual(dayOne!.warnings);
     expect(sessionPricingNotes({ ...session, warnings: [] }, defaultPricing).size).toBe(0);
+  });
+
+  it("drops the pricing notes of models a model filter excludes", () => {
+    const request = (model: string) => ({ model, inputTokens: 100, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, requestInputTokens: 100, timestamp: "2026-12-10T12:00:00.000Z", sourceClient: "codex" as const });
+    const requests = [request("gpt-6.2-astra"), request("mystery-model-x")];
+    const session = sessionWithRequests(usage({ id: "mixed", model: "gpt-6.2-astra", warnings: ["repo_unverified_no_git_root"] }), requests, defaultPricing);
+    const gap = ["repo_unverified_no_git_root", "unknown_pricing", "unknown_pricing_model:mystery-model-x"];
+    expect(session.warnings).toEqual(gap);
+
+    const [priced] = filterUsage([session], { model: "gpt-6.2-astra" }, defaultPricing);
+    expect(priced?.unpricedTokens).toBeUndefined();
+    expect(priced?.warnings).toEqual(["repo_unverified_no_git_root"]);
+    expect(filterUsage([session], { model: "mystery-model-x" }, defaultPricing)[0]?.warnings).toEqual(gap);
+    expect(filterUsage([session], { model: ["gpt-6.2-astra", "mystery-model-x"] }, defaultPricing)[0]?.warnings).toEqual(gap);
   });
 });
 

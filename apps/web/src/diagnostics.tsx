@@ -2,7 +2,7 @@ import { demoNow, apiFetch } from "./demo";
 import React from "react";
 import { ExternalLink } from "lucide-react";
 import type { CapacityReport, CapacityWindow, EfficiencyResponse, Reduction, ReductionReport } from "@repospend/types";
-import { compactNumber, count, money } from "./format";
+import { compactNumber, costLabel, count, money } from "./format";
 import { createReportCache } from "./report-cache";
 
 function useReport<T>(url?: string) {
@@ -619,7 +619,7 @@ export function Efficiency({ query, generation, onOpenSession }: { query: string
             ["Read tokens", compactNumber(c.cachedInputTokens)],
             ["Write tokens", compactNumber(c.cacheWriteTokens)],
             ["Read share", c.inputTokens ? (c.hitRate * 100).toFixed(1) + "%" : "—"],
-            ["Net cache-read discount (API-equivalent)", data.totals.pricedRequests ? money(c.netSavingsUsd) : "—"],
+            ["Net cache-read discount (API-equivalent)", data.totals.pricedRequests ? costLabel({ estimatedCostUsd: c.netSavingsUsd, unpricedTokens: data.totals.unpricedRequests }) : data.totals.unpricedRequests ? "Not priced" : "—"],
           ]}
         />
         <p className="report-note">
@@ -684,7 +684,7 @@ export function Efficiency({ query, generation, onOpenSession }: { query: string
           ]}
         />
         <p className="mt-3 text-sm">
-          Known API-equivalent retry cost · {e.retries > e.unpricedRetries ? money(e.retryCost) : e.retries ? "Unavailable" : "—"}
+          Known API-equivalent retry cost · {e.retries > e.unpricedRetries ? money(e.retryCost) : e.retries ? "Not priced" : "—"}
           {e.unpricedRetries ? ` · ${e.unpricedRetries} unpriced` : ""}
         </p>
       </Section>

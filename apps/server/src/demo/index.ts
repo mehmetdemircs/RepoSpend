@@ -10,7 +10,7 @@ export function readDemoReductions(filters: UsageFilters) { return demoReduction
 
 export function readDemoEfficiency(filters: UsageFilters, options: DashboardReadOptions) {
   const sessions = filterUsage(displaySessions(demoSessions, options), filters, demoPricing).filter(isDashboardVisibleSession);
-  return buildEfficiency(sessions, demoPricing);
+  return buildEfficiency(sessions, demoPricing, demoDate);
 }
 
 export function demoModeEnabled(): boolean {
@@ -27,6 +27,8 @@ export function readDemoDashboardData(filters: UsageFilters = {}, options: Dashb
   });
 }
 
+// Rates stay on the fictional snapshot date, whatever the visitor's clock says.
+const demoDate = new Date(`${baseDate}T23:59:59.999Z`);
 const dayMs = 24 * 60 * 60 * 1000;
 const demoSessions = demoInputs.map(toSession);
 
@@ -126,7 +128,7 @@ function toSession(input: DemoSessionInput): NormalizedUsage {
   const failedToolCalls = importantFailures + repeatedClusters;
   const nonZeroCommandEvents = importantFailures + harmlessNonZero + exploratoryMisses;
   const pricingRequests = demoRequests(input, start);
-  const cost = calculateRequestCostsUsd(pricingRequests, demoPricing);
+  const cost = calculateRequestCostsUsd(pricingRequests, demoPricing, { now: demoDate });
 
   return {
     id: input.id,

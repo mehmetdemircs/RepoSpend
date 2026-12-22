@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { isCopilotAliasModel, normalizePricingModelId, type NormalizedUsage, type PricingRequest, type PromptTimelineItem, type RepoSpendConfig, type SourceStatus } from "@repospend/types";
 import type { PricingTable } from "../pricing.js";
-import { priceRequests } from "./pricing-requests.js";
+import { priceRequests, pricingNotes } from "./pricing-requests.js";
 import { resolveRepoInfo } from "../repo.js";
 import type { SourceScanWindow } from "./index.js";
 
@@ -684,8 +684,7 @@ function breakdownToUsage(breakdown: CopilotSessionBreakdown, index: number, opt
     }))
     : undefined;
   const estimate = pricingRequests ? priceRequests(pricingRequests, options.pricing) : undefined;
-  const cost = estimate?.costUsd;
-  return { ...usage, estimatedCostUsd: cost, modelUsage: estimate?.modelUsage, pricingRequests, warnings: hasPricedBreakdown && cost === undefined ? [...new Set([...usage.warnings, "unknown_pricing", ...(estimate?.warnings ?? []), ...(estimate?.assumptions ?? [])])] : [...new Set([...usage.warnings, ...(estimate?.assumptions ?? [])])] };
+  return { ...usage, estimatedCostUsd: estimate?.costUsd, unpricedTokens: estimate?.unpricedTokens, modelUsage: estimate?.modelUsage, pricingRequests, warnings: [...new Set([...usage.warnings, ...(estimate ? pricingNotes(estimate) : [])])] };
 }
 
 function unknownCopilotRepoInfo() {

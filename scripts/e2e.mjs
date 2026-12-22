@@ -714,7 +714,7 @@ async function browserChecks(url) {
         try {
           await open("/?range=all&metric=estimatedCostUsd");
           const note = await page.locator(".timeline-coverage-note").innerText();
-          check(`${viewportName} overview labels unpriced gaps and partial buckets`, /shown as gaps/.test(note) && /(includes|include) unpriced sessions/.test(note) && !/\b1 (day|hour) include\b/.test(note) && /not \$0/.test(note), note);
+          check(`${viewportName} overview labels unpriced gaps and partial buckets`, /shown as gaps/.test(note) && /(includes|include) unpriced usage/.test(note) && !/\b1 (day|hour) include\b/.test(note) && /not \$0/.test(note), note);
           check(`${viewportName} overview average uses priced buckets only`, (await page.locator(".timeline-context-row").innerText()).includes("AVERAGE PER PRICED") || (await page.locator(".timeline-context-row").innerText()).toLowerCase().includes("average per priced"));
           // Hover across the chart: unpriced buckets must say "Not priced" and partial ones must say so.
           const hoverTexts = async (surface) => {
@@ -1115,9 +1115,9 @@ async function browserChecks(url) {
         for (const probe of [/what-if|simulat/i, /cache/i, /week/i, /commit/i, /cost per session/i, /historical/i, /API-equivalent/i]) check(`${viewportName} cost lab shows ${probe.source}`, probe.test(body));
         await page.locator(".lab-tabs").getByText("Value Index").click();
         await page.getByLabel("Benchmark effort").selectOption("Low");
-        check(`${viewportName} unranked Low configurations collapse behind a count`,await page.locator(".review-table tbody tr").count()===2);
+        check(`${viewportName} unranked Low configurations collapse behind a count`,await page.locator(".review-table tbody tr").count()===4);
         await page.getByRole("button",{name:"Show 11 unranked configurations"}).click();
-        check(`${viewportName} all Low configurations`,await page.locator(".review-table tbody tr").count()===13);
+        check(`${viewportName} all Low configurations`,await page.locator(".review-table tbody tr").count()===15);
         await noOverflow("value-index");
         await shot("value-index");
         await page.getByRole("button",{name:"Try rate card for GPT-6.2 Sol · Low"}).click();

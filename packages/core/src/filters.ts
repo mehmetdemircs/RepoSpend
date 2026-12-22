@@ -1,6 +1,6 @@
-import type { NormalizedUsage, PricingRequest, SessionModelUsage, UsageFilters } from "@repospend/types";
+import { requestTokens, unpricedTokensOf, type NormalizedUsage, type PricingRequest, type SessionModelUsage, type UsageFilters } from "@repospend/types";
 import { defaultPricing, type PricingTable } from "./pricing.js";
-import { priceRequests, type PricedRequests } from "./sources/pricing-requests.js";
+import { priceRequests, pricingNotes, type PricedRequests } from "./sources/pricing-requests.js";
 
 /**
  * `pricing` reprices sessions that a date filter cuts partway through; pass the same table the scan used
@@ -16,7 +16,7 @@ export function filterUsage(sessions: NormalizedUsage[], filters: UsageFilters, 
     if (!matchesRepo(session, filters.repo)) return [];
     const dated = hasDateFilter ? sliceSessionByTime(session, from, to, pricing) : session;
     // Match models after the date slice, so a session whose selected model only ran outside the window drops out.
-    return dated && matchesModel(dated, filters.model) ? [projectModelFilter(dated, filters.model)] : [];
+    return dated && matchesModel(dated, filters.model) ? [projectModelFilter(dated, filters.model, pricing)] : [];
   });
 }
 
@@ -49,7 +49,7 @@ export function timedRequests(session: NormalizedUsage): Array<{ request: Pricin
     const ms = timestamp(request.timestamp);
     if (ms === undefined) return undefined;
     timed.push({ request, ms });
-    tokens += request.inputTokens + request.outputTokens + request.reasoningTokens;
+    tokens += requestTokens(request);
   }
   return tokens === session.totalTokens ? timed : undefined;
 }
@@ -83,11 +83,16 @@ export function sessionWithRequests(session: NormalizedUsage, requests: PricingR
     outputTokens,
     reasoningTokens,
     reasoningOutputTokens: reasoningTokens,
-    totalTokens: inputTokens + outputTokens + reasoningTokens,
+    totalTokens: requests.reduce((total, request) => total + requestTokens(request), 0),
     estimatedCostUsd: priced.costUsd,
-    // Pricing warnings and assumptions describe the retained requests only; source warnings are kept.
-    warnings: [...new Set([...session.warnings.filter((warning) => !stale.has(warning)), ...pricingNotes(priced)])],
+    unpricedTokens: priced.unpricedTokens,
+    warnings: retainedWarnings(session, priced, stale),
   };
+}
+
+/** Pricing warnings and assumptions describe the retained requests only; source warnings are kept. */
+function retainedWarnings(session: NormalizedUsage, priced: PricedRequests, stale: Set<string>): string[] {
+  return [...new Set([...session.warnings.filter((warning) => !stale.has(warning)), ...pricingNotes(priced)])];
 }
 
 /** Pricing notes the whole session's requests produce. Compute once when splitting a session into many slices. */
@@ -95,17 +100,11 @@ export function sessionPricingNotes(session: NormalizedUsage, pricing: PricingTa
   return new Set(session.warnings.length ? pricingNotes(priceRequests(session.pricingRequests ?? [], pricing)) : []);
 }
 
-/** The warnings and assumptions sources attach from request pricing (see request-session.ts, claude.ts, codex.ts). */
-function pricingNotes(priced: PricedRequests): string[] {
-  const fastMode = priced.warnings.some((warning) => warning.startsWith("unknown_pricing_model:") && warning.includes("fast-mode"));
-  return [...(priced.costUsd === undefined ? ["unknown_pricing", ...priced.warnings, ...(fastMode ? ["unknown_fast_mode_pricing"] : [])] : []), ...priced.assumptions];
-}
-
 // When a model filter is active, a session with per-model usage only contributes the
 // slices the user selected. The session keeps its identity (one row, one count) while
 // token and cost totals reflect the chosen models, so filtered summaries, rollups, and
 // exports never include the unselected models' usage.
-function projectModelFilter(session: NormalizedUsage, filter: UsageFilters["model"]): NormalizedUsage {
+function projectModelFilter(session: NormalizedUsage, filter: UsageFilters["model"], pricing: PricingTable): NormalizedUsage {
   const values = filterValues(filter);
   if (!values.length) return session;
   if (!session.modelUsage?.length) {
@@ -113,6 +112,7 @@ function projectModelFilter(session: NormalizedUsage, filter: UsageFilters["mode
     return session.pricingRequests?.length ? { ...session, pricingRequests: session.pricingRequests.filter((request) => modelValueMatches(request.model, values)) } : session;
   }
   const slices = session.modelUsage.filter((entry) => modelValueMatches(entry.model, values));
+  const pricingRequests = session.pricingRequests?.filter((request) => modelValueMatches(request.model, values));
   const reasoningTokens = sumSlices(slices, "reasoningTokens");
   return {
     ...session,
@@ -120,7 +120,9 @@ function projectModelFilter(session: NormalizedUsage, filter: UsageFilters["mode
     // model when it is selected, otherwise use the first matching slice's model.
     model: session.model !== undefined && slices.some((entry) => sameBaseModel(entry.model, session.model)) ? session.model : slices[0]?.model,
     modelUsage: slices,
-    pricingRequests: session.pricingRequests?.filter((request) => modelValueMatches(request.model, values)),
+    pricingRequests,
+    // Dropped models take their pricing notes with them.
+    warnings: pricingRequests && slices.length < session.modelUsage.length ? retainedWarnings(session, priceRequests(pricingRequests, pricing), sessionPricingNotes(session, pricing)) : session.warnings,
     inputTokens: sumSlices(slices, "inputTokens"),
     cachedInputTokens: sumSlices(slices, "cachedInputTokens"),
     cacheCreationInputTokens: sumSlices(slices, "cacheCreationInputTokens"),
@@ -132,9 +134,8 @@ function projectModelFilter(session: NormalizedUsage, filter: UsageFilters["mode
     reasoningTokens,
     reasoningOutputTokens: reasoningTokens,
     totalTokens: sumSlices(slices, "totalTokens"),
-    estimatedCostUsd: slices.every((entry) => entry.estimatedCostUsd !== undefined)
-      ? slices.reduce((total, entry) => total + (entry.estimatedCostUsd ?? 0), 0)
-      : undefined,
+    estimatedCostUsd: slices.some((entry) => entry.estimatedCostUsd !== undefined) ? sumSlices(slices, "estimatedCostUsd") : undefined,
+    unpricedTokens: slices.reduce((total, entry) => total + unpricedTokensOf(entry), 0) || undefined,
   };
 }
 
@@ -151,7 +152,7 @@ function baseModel(model: string): string {
   return model.endsWith("-fast-mode") ? model.slice(0, -"-fast-mode".length) : model;
 }
 
-function sumSlices(slices: SessionModelUsage[], key: "inputTokens" | "cachedInputTokens" | "cacheCreationInputTokens" | "cacheCreationInputTokens5m" | "cacheCreationInputTokens1h" | "cacheCreationInputTokens30m" | "cacheCreationInputTokens12h" | "outputTokens" | "reasoningTokens" | "totalTokens"): number {
+function sumSlices(slices: SessionModelUsage[], key: "inputTokens" | "cachedInputTokens" | "cacheCreationInputTokens" | "cacheCreationInputTokens5m" | "cacheCreationInputTokens1h" | "cacheCreationInputTokens30m" | "cacheCreationInputTokens12h" | "outputTokens" | "reasoningTokens" | "totalTokens" | "estimatedCostUsd"): number {
   return slices.reduce((total, entry) => total + (entry[key] ?? 0), 0);
 }
 

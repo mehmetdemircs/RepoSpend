@@ -5,7 +5,7 @@ import { Capacity, CapacityStrip, SubscriptionPolicy, Efficiency, Reductions } f
 import { BatteryMedium, Gauge } from "lucide-react";
 import ReactDOM from "react-dom/client";
 import { AppWindow, ArrowDownUp, Blocks, Bot, BrainCircuit, Calculator, ChartNoAxesCombined, CircleDollarSign, Code2, Columns3, Command, Copy, Cpu, Database, Download, ExternalLink, Filter, FlaskConical, FolderGit2, FolderOpen, Github, GitBranch, Info, LayoutDashboard, LayoutPanelTop, MonitorCog, PanelLeftClose, PanelLeftOpen, RefreshCw, Rocket, Search, Settings, Sparkles, SquareTerminal, Terminal, TriangleAlert, X } from "lucide-react";
-import { resolvePricingForModel, type DashboardFilterOptions } from "@repospend/types";
+import { isPartlyPriced, overduePricingNotices, resolvePricingForModel, unpricedTokensOf, type DashboardFilterOptions } from "@repospend/types";
 import {
   Bar,
   BarChart,
@@ -76,7 +76,7 @@ import {
 } from "./app-types";
 import type { TooltipProps } from "recharts";
 import type { NameType, ValueType } from "recharts/types/component/DefaultTooltipContent";
-import { compactNumber, count, countExact, currencyCompact, formatDateTime, formatDuration, formatShortDateTime, money, moneyExact, percent, percentExact, shortPath, tokens, tokensExact } from "./format";
+import { compactNumber, count, countExact, currencyCompact, formatDateTime, formatDuration, formatShortDateTime, costGapNote, costGapText, costLabel, hasCostGap, money, moneyExact, percent, percentExact, shortPath, tokens, tokensExact, unsplitTokens, type CostCoverage } from "./format";
 import { newestSnapshot, REPORT_FRESH_MS } from "./report-cache";
 import { buildUrlPath, buildUrlSearch, parseUrlState } from "./url-state";
 import { CostLabPage } from "./cost-lab";
@@ -105,7 +105,6 @@ import {
 import {
   agentFrictionRepos,
   aggregationMethodLabel,
-  breakdownCostLabel,
   compactModelLabel,
   confidenceLabel,
   cursorSourceEnabled,
@@ -151,6 +150,7 @@ import {
   rtkRecommendedActions,
   sessionBadges,
   sessionConcernSignals,
+  sessionCostTotal,
   sessionCostOutlierThreshold,
   sessionDisplayTitle,
   sessionFullTitle,
@@ -206,7 +206,7 @@ const viewMeta: Record<ViewKey, { title: string; subtitle: string }> = {
   repos: { title: "Repos / folders", subtitle: "Compare local AI coding usage, API-equivalent cost, productivity, and warnings by Git repo or inferred folder" },
   repoDetail: { title: "Repo / folder detail", subtitle: "Focused repo or folder usage, sessions, warnings, and command signals" },
   models: { title: "Models", subtitle: "Compare model token shape, API-equivalent cost, cache reuse, and repo concentration" },
-  costLab: { title: "Cost lab", subtitle: "What-if model replays, cache savings, weekly drivers, and API equivalents per session and commit" },
+  costLab: { title: "Cost lab", subtitle: "Compare model prices and see what changed your API-equivalent cost" },
   commands: { title: "Agent Friction", subtitle: "Possible failed commands separated from harmless shell exits" },
   insights: { title: "Usage Health", subtitle: "What looks good, what needs attention, and why" },
   capacity: { title:"Capacity", subtitle:"Subscription windows and reset times" },
@@ -1115,7 +1115,7 @@ function MetricTimelinePanel({ data, metric }: { data: ApiData; metric: MetricKe
       </div>
       {timeline.partialRows || timeline.unpricedRows ? (
         <p className="timeline-coverage-note" role="note">
-          Partial cost coverage: {[timeline.unpricedRows ? `${count(timeline.unpricedRows, `unpriced ${timeline.granularity}`)} shown as gaps` : "", timeline.partialRows ? `${count(timeline.partialRows, timeline.granularity)} ${timeline.partialRows === 1 ? "includes" : "include"} unpriced sessions` : ""].filter(Boolean).join(" · ")}. Gaps are unknown cost, not $0.
+          Partial cost coverage: {[timeline.unpricedRows ? `${count(timeline.unpricedRows, `unpriced ${timeline.granularity}`)} shown as gaps` : "", timeline.partialRows ? `${count(timeline.partialRows, timeline.granularity)} ${timeline.partialRows === 1 ? "includes" : "include"} unpriced usage` : ""].filter(Boolean).join(" · ")}. Gaps are unknown cost, not $0.
         </p>
       ) : null}
 
@@ -1186,7 +1186,7 @@ function buildMetricTimeline(data: ApiData, metric: MetricKey): MetricTimeline {
   // Averages use only buckets with a value: unpriced days are unknown, not free.
   const averageValue = valued.length ? valued.reduce((sum, row) => sum + (row.chartValue ?? 0), 0) / valued.length : undefined;
   const isCost = metric === "estimatedCostUsd";
-  const partialRows = isCost ? active.filter((row) => row.chartValue !== null && row.unknownCostSessions > 0).length : 0;
+  const partialRows = isCost ? active.filter((row) => row.chartValue !== null && hasCostGap(row)).length : 0;
   const unpricedRows = isCost ? active.length - valued.length : 0;
   const title = useHours ? `${metricLabel(metric)} by active hour` : rows.length <= 3 ? `${metricLabel(metric)} by day` : `${metricLabel(metric)} over time`;
   return { title, granularity, rows, activeCount: active.length, sparse: useHours || rows.length <= 3, peak, averageValue, partialRows, unpricedRows };
@@ -1214,7 +1214,7 @@ function timelineMetricValue(group: UsageGroup, metric: MetricKey): number | nul
   return group.knownCostSessions > 0 ? group.estimatedCostUsd ?? null : null;
 }
 
-type TimelineTooltipRow = { id?: string; fullLabel?: string; unknownCostSessions?: number };
+type TimelineTooltipRow = { id?: string; fullLabel?: string; unknownCostSessions?: number; unpricedTokens?: number };
 
 // Recharts drops null values before calling a formatter, so unpriced buckets need their own content renderer.
 function timelineTooltipContent(metric: MetricKey, label: (row: TimelineTooltipRow) => string) {
@@ -1235,8 +1235,8 @@ function timelineTooltipContent(metric: MetricKey, label: (row: TimelineTooltipR
 function timelineTooltip(metric: MetricKey, value: unknown, row: TimelineTooltipRow | undefined): [string, string] {
   if (metric !== "estimatedCostUsd") return tooltipMetric(metric, Number(value)) as [string, string];
   if (value === null || value === undefined) return ["Not priced", metricLabel(metric)];
-  const unpriced = row?.unknownCostSessions ?? 0;
-  return [`${moneyExact(Number(value))}${unpriced ? ` · partial, ${count(unpriced, "unpriced session")}` : ""}`, metricLabel(metric)];
+  const unpriced = row?.unknownCostSessions ? count(row.unknownCostSessions, "unpriced session") : row?.unpricedTokens ? `${tokens(row.unpricedTokens)} unpriced` : "";
+  return [`${moneyExact(Number(value))}${unpriced ? ` · partial, ${unpriced}` : ""}`, metricLabel(metric)];
 }
 
 function formatTimelineMetric(metric: MetricKey, value: number | null | undefined): string {
@@ -1260,7 +1260,9 @@ function OverviewKpis({ data, onOpenRepo }: { data: ApiData; onOpenRepo: (repoId
   const summary = data.summary;
   const hasKnownCost = summary.knownCostSessions > 0;
   const topRepo = [...data.repos].sort((a,b)=>b.totalTokens-a.totalTokens)[0];
-  const unpriced = data.sessions.filter(session=>session.totalTokens>0 && session.estimatedCostUsd===undefined).length;
+  const gaps = data.sessions.filter((session) => unpricedTokensOf(session) > 0);
+  const gapTokens = gaps.reduce((sum, session) => sum + unpricedTokensOf(session), 0);
+  const emptySessions = data.sessions.filter((session) => session.estimatedCostUsd === undefined && !session.totalTokens).length;
   const costTierBadge = overviewServiceTierBadge(data);
   const items: Array<{ label: string; value: React.ReactNode; detail?: React.ReactNode; icon: React.ReactElement; strong?: boolean; help?: React.ReactNode }> = [
     {
@@ -1282,16 +1284,17 @@ function OverviewKpis({ data, onOpenRepo }: { data: ApiData; onOpenRepo: (repoId
             { label: "Cached input", value: tokens(summary.cachedInputTokens) },
             { label: "Output", value: tokens(summary.outputTokens) },
             { label: "Reasoning", value: tokens(summary.reasoningTokens) },
+            ...(unsplitTokens(summary) ? [{ label: "No input/output split", value: tokens(unsplitTokens(summary)) }] : []),
           ]}
         />
       ),
     },
     {
       label: "API-equivalent Cost",
-      value: <CostValue value={summary.estimatedCostUsd} label={hasKnownCost ? money(summary.estimatedCostUsd) : "Needs token split"} />,
+      value: <CostValue value={summary.estimatedCostUsd} breakdown={summary} {...(hasKnownCost ? {} : { label: "Needs token split" })} />,
       detail: (
         <span className="kpi-detail-stack">
-          <span>{unpriced ? count(unpriced,"unpriced session")+" with tokens" : "Estimate for recorded usage"}</span>
+          <span>{costGapText(gapTokens, gaps.length, emptySessions)}</span>
           {costTierBadge}
         </span>
       ),
@@ -1302,7 +1305,7 @@ function OverviewKpis({ data, onOpenRepo }: { data: ApiData; onOpenRepo: (repoId
     {
       label: topRepo?.verified ? "Top repo by tokens" : "Top folder by tokens",
       value: topRepo ? <button className="kpi-link" type="button" onClick={() => onOpenRepo(topRepo.id)}>{topRepo.label}</button> : "No repo or folder",
-      detail: topRepo ? <span><TokenValue value={topRepo.totalTokens} /> · <CostValue value={topRepo.estimatedCostUsd} /></span> : "No repo or folder usage in this view",
+      detail: topRepo ? <span><TokenValue value={topRepo.totalTokens} /> · <CostValue value={topRepo.estimatedCostUsd} breakdown={topRepo} /></span> : "No repo or folder usage in this view",
       icon: <FolderGit2 />,
       strong: true,
     },
@@ -1430,11 +1433,11 @@ function SecondaryMetrics({ summary }: { summary: Summary }) {
       <MiniStat label="Reasoning tokens" value={<TokenValue value={summary.reasoningTokens} />} />
       <MiniStat
         label="Cached input %"
-        value={<PercentValue value={summary.cachedInputPct} />}
+        value={summary.inputTokens ? <PercentValue value={summary.cachedInputPct} /> : "Unknown"}
         help={(
           <MetricHelpPopover
             title="Cached input percentage"
-            mainValue={percent(summary.cachedInputPct)}
+            mainValue={summary.inputTokens ? percent(summary.cachedInputPct) : "Unknown"}
             body="How much of the input token volume Codex reported as cached input in the current filter."
             note="Cached input can reduce API-equivalent cost depending on the local pricing table."
             breakdown={[
@@ -1478,7 +1481,7 @@ function SourceBreakdownPanel({ data }: { data: ApiData }) {
             {row.source ? <SourceBadge source={row.source} label={row.label} /> : <AppLabel app={row.iconLabel ?? row.label} surface={row.id as Session["detectedSurface"]} />}
             <MiniStat label="Sessions" value={<CountValue value={row.sessionCount} noun="session" />} />
             <MiniStat label="Tokens" value={<TokenValue value={row.totalTokens} />} />
-            <MiniStat label="API-equivalent cost" value={<CostValue value={row.estimatedCostUsd} label={breakdownCostLabel(row)} />} />
+            <MiniStat label="API-equivalent cost" value={<CostValue value={row.estimatedCostUsd} breakdown={row} />} />
             <MiniStat label="Missing token data" value={<CountValue value={row.missingTokenSessions} noun="session" />} />
           </div>
         ))}
@@ -2485,7 +2488,7 @@ function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: S
   const modelRows = repoModelBreakdown(sessions, repo);
   const dayRows = repoDailyBreakdown(sessions, repo.days);
   const unpricedDays = dayRows.filter((row) => row.sessionCount > 0 && row.estimatedCostUsd === null).length;
-  const partialDays = dayRows.filter((row) => row.estimatedCostUsd !== null && row.unknownCostSessions > 0).length;
+  const partialDays = dayRows.filter((row) => row.estimatedCostUsd !== null && hasCostGap(row)).length;
   const topModel = modelRows[0];
   return (
     <section className="repo-overview-usage-section">
@@ -2511,7 +2514,7 @@ function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: S
         <ChartPanel title="Estimated API-equivalent cost over time">
           {unpricedDays || partialDays ? (
             <p className="chart-coverage-note" role="note">
-              Partial cost coverage: {[unpricedDays ? `${count(unpricedDays, "unpriced day")} shown as gaps` : "", partialDays ? `${count(partialDays, "day")} ${partialDays === 1 ? "includes" : "include"} unpriced sessions` : ""].filter(Boolean).join(" · ")}. Gaps are unknown cost, not $0.
+              Partial cost coverage: {[unpricedDays ? `${count(unpricedDays, "unpriced day")} shown as gaps` : "", partialDays ? `${count(partialDays, "day")} ${partialDays === 1 ? "includes" : "include"} unpriced usage` : ""].filter(Boolean).join(" · ")}. Gaps are unknown cost, not $0.
             </p>
           ) : null}
           <ResponsiveContainer width="100%" height={260}>
@@ -2530,7 +2533,7 @@ function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: S
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(148, 163, 184, 0.14)" />
               <XAxis type="number" tickFormatter={(value) => currencyCompact(Number(value))} tick={{ fill: "#94a3b8" }} />
               <YAxis dataKey="label" type="category" width={130} tick={{ fontSize: 12, fill: "#94a3b8" }} />
-              <Tooltip contentStyle={chartTooltipStyle} labelStyle={chartTooltipLabelStyle} itemStyle={chartTooltipItemStyle} formatter={(value) => money(Number(value))} />
+              <Tooltip contentStyle={chartTooltipStyle} labelStyle={chartTooltipLabelStyle} itemStyle={chartTooltipItemStyle} formatter={(_, name, item) => [costLabel(item.payload as RepoModelSpend), name]} />
               <Bar isAnimationActive={false} dataKey="estimatedCostUsd" name="Estimated cost" fill="#2dd4bf" minPointSize={positiveBarMinPointSize} />
             </BarChart>
           </ResponsiveContainer>
@@ -2543,7 +2546,7 @@ function RepoCostTokensOverview({ repo, sessions }: { repo: RepoRow; sessions: S
             {modelRows.map((model) => (
               <div className="repo-model-row" key={model.id}>
                 <strong>{model.label}</strong>
-                <span>{money(model.estimatedCostUsd)} · {percent(model.costShare)} of repo cost · {count(model.sessionCount, "session")}</span>
+                <span>{costLabel(model)} · {model.estimatedCostUsd === undefined ? "share unknown" : `${percent(model.costShare)} of known repo cost`} · {count(model.sessionCount, "session")}</span>
               </div>
             ))}
             {!modelRows.length ? <p className="text-sm text-slate-600">No model breakdown is available.</p> : null}
@@ -3094,7 +3097,7 @@ function SessionDetailPanel({ session, initialTab = "overview" }: { session: Ses
             <span>{sourceLabel(session.sourceClient)}</span>
             {sessionSurfaceLabel(session) ? <span>{sessionSurfaceLabel(session)}</span> : null}
             <span>{formatDuration(session.durationMs)}</span>
-            <span>{money(session.estimatedCostUsd)} estimated</span>
+            <span>{costLabel(session)}{session.estimatedCostUsd === undefined ? "" : " estimated"}</span>
           </div>
           <p>{sessionSummarySentence(session)}</p>
         </div>
@@ -3112,12 +3115,12 @@ function SessionDetailPanel({ session, initialTab = "overview" }: { session: Ses
 
       {session.modelUsage && session.modelUsage.length > 1 ? (
         <div className="session-model-mix">
-          <h3>Models in this session <small>share of recorded tokens</small></h3>
+          <h3>Models in this session <small>share of recorded tokens, API-equivalent cost</small></h3>
           <ul>
             {[...session.modelUsage].sort((a, b) => b.totalTokens - a.totalTokens).map((part, index) => (
               <li key={index}>
                 <ModelLabel model={part.model} />
-                <span>{tokens(part.totalTokens)} · {session.totalTokens ? percent(part.totalTokens / session.totalTokens) : "—"}</span>
+                <span>{tokens(part.totalTokens)} · {session.totalTokens ? percent(part.totalTokens / session.totalTokens) : "—"} · {costLabel(part)}</span>
               </li>
             ))}
           </ul>
@@ -3386,7 +3389,7 @@ function costDriverExplanation(session: Session): string {
     { label: "reasoning", value: session.reasoningTokens },
   ].sort((a, b) => b.value - a.value);
   const top = rows[0] ?? { label: "input", value: session.inputTokens };
-  return `The largest token bucket was ${top.label} at ${tokens(top.value)}. Cost is estimated from local token counts and the local pricing table, so it is an API-equivalent estimate rather than an invoice.`;
+  return `The largest token bucket was ${top.label} at ${tokens(top.value)}. Cost is estimated from local token counts and the local pricing table, so it is an API-equivalent estimate rather than an invoice.${isPartlyPriced(session) ? ` It is a known subtotal: ${tokens(unpricedTokensOf(session))} can't be priced and are left out.` : ""}`;
 }
 
 function SessionDetailPage({ session, initialTab, onBack }: { session: Session | undefined; initialTab: SessionDetailTab; onBack: () => void }) {
@@ -3634,7 +3637,7 @@ function PricingGapPanel({ gap, onReviewUnpricedSessions }: { gap: PricingGapSum
     <div className={`pricing-gap-panel ${hasGaps ? "pricing-gap-attention" : "pricing-gap-good"}`}>
       <div>
         <div className="pricing-gap-eyebrow">{hasGaps ? "Pricing gap triage" : "Pricing coverage"}</div>
-        <h3>{hasGaps ? `${count(gap.total, "token-bearing session")} cannot show API-equivalent cost` : "All token-bearing sessions can be priced"}</h3>
+        <h3>{hasGaps ? `${count(gap.total, "session")} ${gap.total === 1 ? "has" : "have"} usage without a usable rate` : "All token-bearing sessions can be priced"}</h3>
         <p>
           {gap.missingPrice > 0
             ? `${count(gap.missingPrice, "session")} need usable model rates${modelText}.`
@@ -3644,7 +3647,7 @@ function PricingGapPanel({ gap, onReviewUnpricedSessions }: { gap: PricingGapSum
             ? `${count(gap.missingTokenDetail, "session")} are missing token splits or per-request input lengths; adding rates or rescanning the same records will not recover missing detail.`
             : "No token-split gaps were detected."}
           {" "}
-          {gap.other > 0 ? `${count(gap.other, "session")} need session review after the next scan because the model rate looks usable but no cost was produced.` : null}
+          {gap.other > 0 ? `${count(gap.other, "session")} need session review after the next scan because the model rate looks usable but some usage was not priced.` : null}
         </p>
       </div>
       <div className="pricing-gap-stats" aria-label="Unpriced session causes">
@@ -3682,7 +3685,7 @@ function pricingGapSummary(sessions: Session[], draft: Record<string, ModelPrici
   };
   const modelIds = new Set<string>();
   for (const session of sessions) {
-    if (session.estimatedCostUsd !== undefined || session.totalTokens <= 0) continue;
+    if (!unpricedTokensOf(session)) continue;
     summary.total += 1;
     const reason = pricingGapReason(session, draft);
     if (reason === "missingPrice") {
@@ -3786,6 +3789,7 @@ function SettingsPricingTab({
   });
   const hiddenUnused = rows.filter((row) => !usedModels.has(row.model)).length;
   const visibleUnused = visibleRows.filter((row) => !usedModels.has(row.model)).length;
+  const overdue = overduePricingNotices(data.pricing.info, demoNow ? new Date(demoNow) : new Date());
   const pricingPath = data.pricing.path ?? "~/.repospend/pricing.json";
 
   return (
@@ -3798,6 +3802,13 @@ function SettingsPricingTab({
       </div>
 
       <PricingGapPanel gap={pricingGap} onReviewUnpricedSessions={onReviewUnpricedSessions} />
+      {overdue.length ? (
+        <div className="pricing-overdue" role="note">
+          <strong>Pricing review overdue</strong>
+          {overdue.map((notice) => <p key={notice}>{notice}</p>)}
+          <p>Estimates keep using the installed rates. Update RepoSpend or save your own rates below.</p>
+        </div>
+      ) : null}
 
       <div className="pricing-toolbar">
         <label className="search-field pricing-search">
@@ -3909,7 +3920,12 @@ function SettingsPricingTab({
       ) : null}
       <div className="settings-supporting-copy">
         <p>Haiku 5.5 uses the base card for prompts up to 100K tokens and the separate <code>claude-haiku-5-5-long-context</code> rate card above 100K, selected per request. GPT-6/6.1 and tiered GPT-5.x models use their own <code>-long-context</code> cards for requests above 272K input tokens. Customizing a GPT base card makes it a flat card at every request size; its bundled long-context card no longer applies unless you also edit that card. Long-context cards are pricing assumptions, not provider model IDs. Aggregate-only Haiku usage stays unpriced when request lengths are unknown; aggregate-only GPT usage stays at short-context rates and is flagged.</p>
-        <p>Gemini 4 Argon rates are introductory through November 30, 2026. Published December 1 rates are $4 input, $0.20 cached input, and $20 output per million tokens. Bundled rates are a dated snapshot; they do not switch automatically.</p>
+        <p>Bundled rates were reviewed on {data.pricing.info.updatedAt}. Published dated changes take effect on their start date without an update; rates you saved never change.</p>
+        {[...new Set(data.pricing.info.scheduledChanges?.map((change) => change.note))].map((note) => {
+          const changes = data.pricing.info.scheduledChanges!.filter((change) => change.note === note);
+          return <p key={note}>{changes.map((change, index) => <React.Fragment key={change.model}>{index ? ", " : ""}<code>{change.model}</code></React.Fragment>)}: {note}{changes[0]!.apiOnly ? " GitHub Copilot is not affected." : ""}</p>;
+        })}
+        <p>Opus 5.6 fast mode has a published rate only on Anthropic-managed Google Cloud. RepoSpend cannot see where a request ran, so those turns stay unpriced. If yours ran there, add <code>claude-opus-5-6-fast-mode</code> with the rates on the <code>claude-opus-5-6-fast-mode-google-cloud</code> card.</p>
         <p>Rates are USD per 1M tokens. Cache writes are priced by the TTL recorded in local usage: Claude 5-minute and 1-hour writes use the 5m and 1h rates, OpenAI 30-minute and 12-hour writes use the 30m and 12h rates, and unsplit cache writes fall back to the generic cache-write rate when present. Saving writes local RepoSpend settings under <code>~/.repospend/</code> unless <code>repospend.config.json</code> sets <code>pricingPath</code>.</p>
         {(data.pricing.info.sourceUrls ?? [{ label: data.pricing.info.sourceName, url: data.pricing.info.sourceUrl }]).map((source) => (
           <a className="text-button" href={source.url} key={source.url}>{source.label}</a>
@@ -4072,6 +4088,7 @@ function SettingsDataDoctorTab({ data }: { data: ApiData }) {
         <MiniStat label="Pricing coverage" value={<span>{percent(confidence.pricingCoveragePct)} · {confidence.pricedTokenSessions}/{confidence.tokenDataSessions}</span>} />
         <MiniStat label="High-confidence tokens" value={<span>{percent(confidence.highConfidenceTokenPct)} · {confidence.highConfidenceTokenSessions}/{confidence.tokenDataSessions}</span>} />
         <MiniStat label="Verified repo grouping" value={<span>{percent(confidence.verifiedRepoPct)} · {confidence.verifiedRepoSessions}/{confidence.sessionCount}</span>} />
+        <MiniStat label="Partly priced sessions" value={<CountValue value={confidence.partlyPricedSessions} noun="session" />} />
         <MiniStat label="Unpriced token sessions" value={<CountValue value={confidence.unpricedTokenSessions} noun="session" />} />
         <MiniStat label="Missing token sessions" value={<CountValue value={confidence.missingTokenSessions} noun="session" />} />
         <MiniStat label="Unknown surfaces" value={<CountValue value={confidence.unknownSurfaceSessions} noun="session" />} />
@@ -4444,10 +4461,7 @@ function SessionsPage({ data, displaySettings, setDisplaySettings, onOpenSession
     [data.sessions, quickFilter, search],
   );
   const filteredTokens = filteredSessions.reduce((sum, session) => sum + session.totalTokens, 0);
-  const filteredKnownCost = filteredSessions.reduce<number | undefined>((sum, session) => {
-    if (session.estimatedCostUsd === undefined) return sum;
-    return Number(((sum ?? 0) + session.estimatedCostUsd).toFixed(6));
-  }, undefined);
+  const filteredCost = sessionCostTotal(filteredSessions);
   const filteredCommands = filteredSessions.reduce((sum, session) => sum + (session.shellCommandCount ?? 0), 0);
   const filteredEdits = filteredSessions.reduce((sum, session) => sum + (session.fileEditCount ?? 0), 0);
   const filteredReviewSessions = filteredSessions.filter(sessionNeedsCommandReview).length;
@@ -4475,7 +4489,7 @@ function SessionsPage({ data, displaySettings, setDisplaySettings, onOpenSession
       <div className="page-summary-panel" id="session-summary-stats">
         <MiniStat label="Loaded sessions" value={<CountValue value={filteredSessions.length} noun="session" />} />
         <MiniStat label="Total tokens" value={<TokenValue value={filteredTokens} />} />
-        <MiniStat label="API-equivalent cost" value={<CostValue value={filteredKnownCost} />} />
+        <MiniStat label="API-equivalent cost" value={<CostValue value={filteredCost.estimatedCostUsd} breakdown={filteredCost} />} />
         {!phone || moreStats ? (
           <>
             <MiniStat label="Sessions with command issues" value={<CountValue value={filteredReviewSessions} noun="session" />} />
@@ -4566,7 +4580,7 @@ function ReposPage({ data, onSelectRepo, selectedRepo, displaySettings, setDispl
   const [rankMetric,rankBy]=React.useState<MetricKey>("totalTokens");
   const topRepo = rows[0];
   const reposWithIssues = rows.filter((repo) => repo.failedCommandCount > 0).length;
-  const missingPricingSessions = data.sessions.filter((session) => session.estimatedCostUsd === undefined && session.totalTokens > 0).length;
+  const missingPricingSessions = data.sessions.filter((session) => unpricedTokensOf(session) > 0).length;
   const topRepoShare = topRepo && data.summary.estimatedCostUsd ? (topRepo.estimatedCostUsd ?? 0) / data.summary.estimatedCostUsd : 0;
   return (
     <section className="mt-4 space-y-4">
@@ -4575,7 +4589,7 @@ function ReposPage({ data, onSelectRepo, selectedRepo, displaySettings, setDispl
         <MiniStat label="Top estimated cost repo / folder" value={topRepo?.estimatedCostUsd!==undefined ? topRepo.label : "None"} />
         <MiniStat label="Share of known estimate" value={topRepo?.estimatedCostUsd!==undefined && data.summary.estimatedCostUsd?<PercentValue value={topRepoShare} />:"—"} />
         <MiniStat label="Repos / folders with possible failed commands" value={<CountValue value={reposWithIssues} noun="item" />} />
-        <MiniStat label="Unpriced token sessions" value={<CountValue value={missingPricingSessions} noun="session" />} />
+        <MiniStat label="Sessions with unpriced tokens" value={<CountValue value={missingPricingSessions} noun="session" />} />
       </div>
       <div className="flex flex-wrap items-center gap-4">
         <Select icon={<Calculator />} label="Rank by" value={rankMetric} onChange={v=>rankBy(v as MetricKey)} options={metricOptions}/>
@@ -4627,7 +4641,7 @@ function ModelsPage({
   const [modelMetric, setModelMetric] = React.useState<MetricKey>("totalTokens");
   const rows = React.useMemo(()=>modelUsageRows(data),[data]);
   const topModel = rows[0];
-  const modelsWithUnknownCost = rows.filter((model) => model.estimatedCostUsd === undefined && model.totalTokens > 0).length;
+  const modelsWithUnknownCost = rows.filter((model) => unpricedTokensOf(model) > 0).length;
   const bestCache = [...rows].sort((a, b) => b.cacheRate - a.cacheRate)[0];
   const topInputModel = [...rows].sort((a, b) => b.inputTokens - a.inputTokens)[0];
   const topCachedModel = [...rows].sort((a, b) => b.cachedInputTokens - a.cachedInputTokens)[0];
@@ -4649,7 +4663,7 @@ function ModelsPage({
         <MiniStat label="Top estimated cost model" value={topModel?.estimatedCostUsd!==undefined ? <ModelLabel model={topModel.label} /> : "None"} />
         <MiniStat label="Share of known estimate" value={topModel?.estimatedCostUsd!==undefined && data.summary.estimatedCostUsd ? <PercentValue value={topModel.estimatedCostUsd / data.summary.estimatedCostUsd} /> : "—"} />
         <MiniStat label="Best cache reuse" value={bestCache ? <span>{bestCache.label} · <PercentValue value={bestCache.cacheRate} /></span> : "None"} />
-        <MiniStat label="Unpriced token models" value={<CountValue value={modelsWithUnknownCost} noun="model" />} />
+        <MiniStat label="Models with unpriced tokens" value={<CountValue value={modelsWithUnknownCost} noun="model" />} />
       </div>
 
       <div className="grid gap-4">
@@ -4849,12 +4863,6 @@ function sortCommandReviewSessions(sessions: Session[]): Session[] {
   });
 }
 
-function knownCostTotal(sessions: Session[]): number | undefined {
-  const known = sessions.filter((session) => session.estimatedCostUsd !== undefined);
-  if (!known.length) return undefined;
-  return Number(known.reduce((sum, session) => sum + (session.estimatedCostUsd ?? 0), 0).toFixed(6));
-}
-
 function commandIssueDisplayText(issue: CommandIssueSampleView): string {
   const command = issue.command.trim();
   if (!command || command.startsWith("{") || command.startsWith("[") || command.includes('"timestamp"')) {
@@ -4915,7 +4923,7 @@ function AgentFrictionActionPanel({
 }: {
   topRepo: AgentFrictionRepo | undefined;
   topSession: Session | undefined;
-  reviewCost: number | undefined;
+  reviewCost: ReturnType<typeof sessionCostTotal>;
   classifiedCount: number;
   totalCount: number;
   onOpenRepo: (repoId: string) => void;
@@ -4937,7 +4945,7 @@ function AgentFrictionActionPanel({
         </h2>
         <p>
           {hasReview
-            ? `${count(topRepo?.importantFailures ?? importantCommandFailures(topSession!), "flagged command")} across ${count(topRepo?.sessionsNeedingReview ?? 1, "session")}. Known API-equivalent cost in sessions to review: ${money(reviewCost)}.`
+            ? `${count(topRepo?.importantFailures ?? importantCommandFailures(topSession!), "flagged command")} across ${count(topRepo?.sessionsNeedingReview ?? 1, "session")}. API-equivalent cost in sessions to review: ${costLabel(reviewCost)}.`
             : classifiedCount < totalCount
               ? `${count(totalCount - classifiedCount, "session")} from other clients ${totalCount - classifiedCount === 1 ? "is" : "are"} not checked here. Only recognised Codex shell exits are classified; Efficiency reports supported transcript errors and Data quality covers parsing.`
               : "Some harmless non-zero exits may still exist. Efficiency reports supported transcript errors separately and Data quality covers parsing."}
@@ -4978,7 +4986,7 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
   const topRepo = affectedRepos[0];
   const topReviewRepo = affectedRepos.find((repo) => repo.importantFailures > 0 || repo.repeatedFailureClusters > 0 || repo.sessionsNeedingReview > 0);
   const topReviewSession = topReviewRepo ? sortedReviewSessions.find((session) => session.repoRoot === topReviewRepo.repoRoot) ?? sortedReviewSessions[0] : sortedReviewSessions[0];
-  const reviewCost = knownCostTotal(reviewSessions);
+  const reviewCost = sessionCostTotal(reviewSessions);
   const classifiedCount = data.sessions.filter((session) => session.sourceClient === "codex").length;
   return (
     <section className="mt-4 space-y-4">
@@ -4989,7 +4997,7 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
         <MiniStat label="Repeated failure clusters" value={<CountValue value={data.summary.repeatedFailureClusters} noun="cluster" />} />
         <MiniStat label="Harmless non-zero exits" value={<CountValue value={data.summary.harmlessNonZeroEvents + data.summary.exploratoryMisses} noun="event" />} />
         <MiniStat label="Sessions with command issues" value={<CountValue value={reviewSessions.length} noun="session" />} />
-        <MiniStat label="Known cost under review" value={reviewSessions.length ? <CostValue value={reviewCost} /> : "—"} />
+        <MiniStat label="Cost under review" value={reviewSessions.length ? <CostValue value={reviewCost.estimatedCostUsd} breakdown={reviewCost} /> : "—"} />
         <MiniStat label="Top affected repo / folder" value={topRepo ? topRepo.repoName : "None"} />
       </div>
       <p className="text-xs text-slate-500">Total non-zero command events: {count(data.summary.nonZeroCommandEvents, "event")}.</p>
@@ -5051,7 +5059,7 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
                       </div>
                     </td>
                     <td><Badge label={issueImpactLabel(repo.impact)} /></td>
-                    <td><CostValue value={repo.estimatedCostUsd} /></td>
+                    <td><CostValue value={repo.estimatedCostUsd} breakdown={repo} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -6083,24 +6091,26 @@ function CostBreakdownPopover({
 }: {
   value: number | undefined;
   session?: Session | undefined;
-  breakdown?: Pick<Summary, "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningTokens"> | undefined;
+  breakdown?: CostBreakdown | undefined;
   trigger?: React.ReactNode;
 }) {
   const tokenBreakdown = session ?? breakdown;
-  const rows = tokenBreakdown
+  const gapNote = value === undefined ? "" : costGapNote(session ? { unpricedTokens: unpricedTokensOf(session) } : breakdown ?? {});
+  const rows = hasTokenSplit(tokenBreakdown)
     ? [
       { label: "Total input", value: tokens(tokenBreakdown.inputTokens), detail: tokensExact(tokenBreakdown.inputTokens) },
       { label: "Cached input", value: tokens(tokenBreakdown.cachedInputTokens), detail: tokensExact(tokenBreakdown.cachedInputTokens) },
       { label: "Output", value: tokens(tokenBreakdown.outputTokens), detail: tokensExact(tokenBreakdown.outputTokens) },
       { label: "Reasoning", value: tokens(tokenBreakdown.reasoningTokens), detail: tokensExact(tokenBreakdown.reasoningTokens) },
+      ...(unsplitTokens(tokenBreakdown) ? [{ label: "No input/output split", value: tokens(unsplitTokens(tokenBreakdown)), detail: tokensExact(unsplitTokens(tokenBreakdown)) }] : []),
     ]
     : undefined;
   return (
     <MetricHelpPopover
       title="API-equivalent cost"
-      mainValue={value === undefined ? "Unavailable" : money(value)}
+      mainValue={value === undefined ? "Unavailable" : costLabel({ ...tokenBreakdown, estimatedCostUsd: value })}
       body="Estimated from local token counts using RepoSpend's local pricing table."
-      note="This is not your actual subscription bill. Subscription users may not pay this amount directly."
+      note={`${gapNote}This is not your actual subscription bill. Subscription users may not pay this amount directly.`}
       breakdown={rows}
       footer={<a className="text-button" href="/settings">View pricing assumptions</a>}
       trigger={trigger}
@@ -6108,9 +6118,16 @@ function CostBreakdownPopover({
   );
 }
 
-function CostValue({ value, label, session, breakdown }: { value: number | undefined; label?: string; session?: Session; breakdown?: Pick<Summary, "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningTokens"> }) {
+type TokenSplit = Pick<Summary, "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningTokens">;
+type CostBreakdown = Partial<TokenSplit> & CostCoverage & { totalTokens?: number | undefined };
+
+function hasTokenSplit(value: CostBreakdown | undefined): value is TokenSplit & CostBreakdown {
+  return value?.inputTokens !== undefined;
+}
+
+function CostValue({ value, label, session, breakdown }: { value: number | undefined; label?: string; session?: Session; breakdown?: CostBreakdown }) {
   return (
-    <CostBreakdownPopover value={value} session={session} breakdown={breakdown} trigger={<span className="value-with-detail cost-value">{label ?? money(value)}</span>} />
+    <CostBreakdownPopover value={value} session={session} breakdown={breakdown} trigger={<span className="value-with-detail cost-value">{label ?? costLabel({ ...(session ?? breakdown), estimatedCostUsd: value })}</span>} />
   );
 }
 
@@ -6329,7 +6346,7 @@ function buildWarnings(repo: UsageGroup, sessions: Session[]): string[] {
   if (totalCost > 0 && maxCost / totalCost > 0.5) warnings.add("expensive_session_concentration");
   if (repo.inputTokens > 0 && repo.cachedInputTokens / repo.inputTokens < 0.1) warnings.add("low_cache_rate");
   if (repo.totalTokens > 0 && repo.outputTokens / repo.totalTokens > 0.5) warnings.add("output_heavy_sessions");
-  if (sessions.some((session) => session.estimatedCostUsd === undefined)) warnings.add("unknown_pricing");
+  if (sessions.some((session) => session.estimatedCostUsd === undefined || unpricedTokensOf(session) > 0)) warnings.add("unknown_pricing");
   return [...warnings].sort();
 }
 

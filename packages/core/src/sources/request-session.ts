@@ -1,7 +1,7 @@
 import type { NormalizedUsage, PricingRequest, RepoSpendConfig, SourceClient } from "@repospend/types";
 import type { PricingTable } from "../pricing.js";
 import { resolveRepoInfo } from "../repo.js";
-import { priceRequests } from "./pricing-requests.js";
+import { priceRequests, pricingNotes } from "./pricing-requests.js";
 
 /** Shared input for adapters whose local data is a list of individually attributable model requests. */
 export interface RequestSessionInput {
@@ -45,8 +45,7 @@ export function buildRequestSession(input: RequestSessionInput, options: { confi
     ...repo.warnings,
     ...input.warnings,
     ...(hasTokens ? [] : ["missing_token_breakdown"]),
-    ...(estimate && estimate.costUsd === undefined ? ["unknown_pricing", ...estimate.warnings] : []),
-    ...(estimate?.assumptions ?? []),
+    ...(estimate ? pricingNotes(estimate) : []),
     // Undated requests keep no invented time; historical repricing treats them as undated.
     ...(input.requests.some((request) => !request.timestamp) ? ["request_timestamp_missing"] : []),
   ])];
@@ -82,6 +81,7 @@ export function buildRequestSession(input: RequestSessionInput, options: { confi
     tokenConfidence: hasTokens ? "high" : "low",
     tokenSnapshotCount: input.requests.length,
     estimatedCostUsd: estimate?.costUsd,
+    unpricedTokens: estimate?.unpricedTokens,
     messageCount: userPromptCount + assistantMessageCount,
     rawTokenTotal: hasTokens ? totalTokens : undefined,
     warnings,

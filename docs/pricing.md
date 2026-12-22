@@ -4,6 +4,25 @@ RepoSpend estimates API-equivalent cost from a local pricing table. The bundled 
 
 The bundled table is seeded from public OpenAI, Anthropic, Google, and GitHub Copilot model references and is expressed as USD per 1M tokens. Pricing changes over time, so treat RepoSpend costs as API-equivalent estimates rather than invoice-grade accounting.
 
+### December 22, 2026 snapshot (0.4.1)
+
+Claude Opus 5.6 (`claude-opus-5-6`) and Sonnet 5.6 (`claude-sonnet-5-6`) use the same Standard rates as 5.5, in USD per 1M tokens:
+
+| Model | Input | Cache reads | 5-minute writes | 1-hour writes | Output |
+|---|---|---|---|---|---|
+| Claude Opus 5.6 | $4 | $0.20 | $5 | $8 | $20 |
+| Claude Sonnet 5.6 | $2 | $0.10 | $2.50 | $4 | $10 |
+
+Dated snapshots and provider-prefixed IDs resolve to these cards. Source: [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked December 22, 2026.
+
+**Opus 5.6 fast mode.** The published $8 input / $40 output rate applies only on Anthropic-managed Google Cloud. Local transcripts do not show where a request ran, so RepoSpend never assigns it: fast turns stay unpriced and the session shows a known subtotal. The rates are bundled as the reference card `claude-opus-5-6-fast-mode-google-cloud`. If your fast turns ran there, add `claude-opus-5-6-fast-mode` in Settings with those rates.
+
+**Dated changes.** Current rates pick up published dated changes to bundled rows on their start date (UTC), without an update. The next one is the January 12, 2027 Gemini 4 cache-write charge on the direct API; GitHub Copilot requests are excluded. Historical pricing goes by each request's date instead, so usage before January 12 stays free of that charge. Rows you saved never switch. A clock set before the review date uses the reviewed rates.
+
+**Overdue reviews.** Settings and `repospend doctor` show a notice when the installed rates were reviewed more than 45 days ago or a promotion recheck is due. The notice is worked out offline.
+
+**What-if cache lifetimes.** A replay keeps the recorded cache writes. When the target card has no rate for the recorded lifetime, RepoSpend uses the shortest published lifetime that lasts at least as long, else the longest one, else the general write rate, else plain input. The simulator lists each substitution and how the baseline and target requests are priced.
+
 ### Gemini Helium
 
 `gemini-helium` uses the Gemini API Standard card: $1.50 input, $0.075 cached input and $7.50 output (including thinking) per 1M tokens, with a unified 1,048,576-token window (65,536 output tokens by default, up to the full window). Antigravity records it as `gemini-4-helium`, often with `-low`, `-medium`, `-high` or `-xhigh` effort suffixes; those IDs price exactly on the same card, and Settings edits go to `gemini-helium`. Near matches such as `gemini-helium-lite` stay unknown. The caching guide lists a 4,096-token minimum but no explicit caching, and the January 12, 2027 paid cache-write change names Gemini 4 models only, so RepoSpend assumes no cache-write rate and no dated change for Helium. Recheck both pages if Google clarifies. The pricing drift check now also reads unnumbered Google IDs; Decision, Embedding, Omni, Robotics ER, Nano Banana and Live models are treated as non-coding.
@@ -14,7 +33,7 @@ Ten models that OpenCode lists at $0 for input, cache reads and output are price
 
 ### December 12, 2026 snapshot (0.2.0)
 
-Rates were rechecked against provider documentation on December 12, 2026. The default table is this reviewed snapshot ("current"); it never switches prices from the machine clock.
+Rates were rechecked against provider documentation on December 12, 2026. In 0.2.0 the default table was this reviewed snapshot ("current") and did not switch prices from the machine clock; since 0.4.1 published dated changes apply from their start date.
 
 | Change | Rates (USD per 1M: input / cache read / 30m or 5m write / 12h write / output) |
 | --- | --- |
@@ -34,9 +53,9 @@ Rates were rechecked against provider documentation on December 12, 2026. The de
 
 GitHub Copilot Gemini 3.6, 3.7 and 3.8 Flash promotional rates run through December 31, 2026; the follow-up rates were not published, so RepoSpend keeps the promotional card and the freshness check asks for a recheck on January 1, 2027.
 
-**Coverage.** Each priced request is labeled `exact` (bundled card for that model), `inherited` (nearest older version or family card), `override` (a row you edited or added), `partial` (priced with an assumption such as short-context rates for an unknown request size) or `unknown` (no usable rate).
+**Coverage.** Each priced request is labeled `exact` (bundled card for that model), `inherited` (nearest older version or family card), `override` (a row you edited or added), `partial` (priced with an assumption such as short-context rates for an unknown request size) or `unknown` (no usable rate). Cost lab shows the last three as Custom rate, Assumed rate and Unpriced. A model with both priced and unpriced requests reads **Partly priced**, and its cost is the known subtotal. Sessions that record only a token total keep their tokens and count as unpriced.
 
-**Reviewed dataset and checks.** [`pricing-data.json`](pricing-data.json) is the reviewed public copy of the rates shared with the RepoSpend website calculator: source URLs, review date, effective periods, cache-write lifetimes, long-context thresholds and golden workloads with expected totals. Tests in both projects price the same workloads and must match. `node scripts/check-pricing-data.mjs` validates the file in CI; a weekly workflow adds `--freshness --drift` to flag a stale review, a dated change that has taken effect, a due promotion recheck, or a provider pricing page (OpenAI, Claude, Gemini API) listing a coding model without a bundled card. Verified non-coding specialist editions (OpenAI Cyber, Rosalind, Legal and Healthcare configurations; Gemini Live, translation, speech and image models) are excluded by name in the script. A page that cannot be read, or that lists no current model ids, fails the check instead of reporting no drift.
+**Reviewed dataset and checks.** [`pricing-data.json`](pricing-data.json) is the reviewed public copy of the rates shared with the RepoSpend website calculator: source URLs, review date, effective periods, cache-write lifetimes, long-context thresholds and golden workloads with expected totals. Tests in both projects price the same workloads and must match. `node scripts/check-pricing-data.mjs` validates the file in CI; a daily workflow adds `--freshness --drift` to flag a stale review, a due promotion recheck, a published rate that differs from the reviewed one for the same model ID (OpenAI, Claude, Gemini API and GitHub Copilot tables), or a provider pricing page (OpenAI, Claude, Gemini API) listing a coding model without a bundled card. Verified non-coding specialist editions (OpenAI Cyber, Rosalind, Legal and Healthcare configurations; Gemini Live, translation, speech and image models) are excluded by name in the script. A page that cannot be read, or that lists no current model ids, fails the check instead of reporting no drift.
 
 The October 27, 2026 update adds the GPT-6.1 Terra card and OpenAI's 30-minute and 12-hour cache-write rates, and checks Claude Haiku 5.5, Sonnet 5.5, Fable 5.1, Mythos 5.1, and Gemini 4 Argon against provider documentation. The GPT-6.1 Sol card was checked on September 29; the other bundled defaults retain the September 28 snapshot. Defaults use published Standard API prices. Sonnet 5.5 cache reads fell from $0.20 to $0.10 per 1M tokens on October 7; its $2 input, $10 output, $2.50 5-minute writes, and $4 1-hour writes are unchanged. Sonnet 5 retains its $0.20 cache-read rate.
 
@@ -72,7 +91,7 @@ By default these are current API-equivalent rates applied to the selected usage 
 
 ### Gemini 4 Argon and Carbon
 
-`gemini-4-argon` and `gemini-4-carbon`, including Copilot-prefixed/suffixed aliases, use $4 input, $0.20 cached input, and $20 output (including thinking) per 1M tokens from December 1, 2026. The introductory $2 / $0.10 / $10 rates through November 30 are kept for optional historical pricing. There is no cache-write charge in the current snapshot; direct API writes become paid from January 12, 2027 (see above). Bundled rates are a verified snapshot: the application does not silently switch prices based on the machine clock. Sources: [Gemini API pricing](https://aistudio.google.com/docs/pricing), [Gemini API caching](https://aistudio.google.com/docs/caching).
+`gemini-4-argon` and `gemini-4-carbon`, including Copilot-prefixed/suffixed aliases, use $4 input, $0.20 cached input, and $20 output (including thinking) per 1M tokens from December 1, 2026. The introductory $2 / $0.10 / $10 rates through November 30 are kept for optional historical pricing. There is no cache-write charge in the current snapshot; direct API writes become paid from January 12, 2027 (see above). Bundled rows follow published dated changes from their start date (see the December 22 snapshot); rows you saved do not. Sources: [Gemini API pricing](https://aistudio.google.com/docs/pricing), [Gemini API caching](https://aistudio.google.com/docs/caching).
 
 GPT-6 Astra, Sol, and Luna use OpenAI's Standard short-context rates. Their long-context requests above 272,000 input tokens use different rates, applied per request when local records carry request sizes (Codex per-turn and Copilot per-request usage); aggregate-only usage stays at short-context rates and is flagged with an `assumed_short_context_rates` warning instead of guessing a tier. Fast, batch, and regional processing can also differ from these defaults. RepoSpend keeps the result labeled as an API-equivalent estimate.
 
@@ -96,7 +115,7 @@ GPT-5.6 Sol and its `gpt-5.6` alias use $5 input, $0.50 cached input, $6.25 30-m
 
 Gemini 3.6, 3.7, and 3.8 Flash use GitHub Copilot promotional rates through December 31, 2026. MAI-Code-1.1-Flash, Grok 4.5–4.7, and Kimi K3 have explicit Copilot reference cards. Grok requests above 200K input tokens reprice the whole request on the editable `grok-4.x-long-context` cards.
 
-Claude transcript `usage.speed: "fast"` selects a fast-mode card per model and speed bucket, preserving accurate estimates for mixed-speed sessions. Opus 5.5 uses $8 input / $40 output, and Opus 5 uses $10 / $50; caching multipliers apply. Unknown fast cards remain unpriced with a visible warning. [Anthropic's current pricing documentation](https://platform.claude.com/docs/en/about-claude/pricing) states that Opus 4.6 ignores fast speed and uses Standard pricing. Regional and account modifiers are not applied.
+Claude transcript `usage.speed: "fast"` selects a fast-mode card per model and speed bucket, preserving accurate estimates for mixed-speed sessions. Opus 5.6 fast turns stay unpriced unless you add a rate (see the December 22 snapshot). Opus 5.5 uses $8 input / $40 output, and Opus 5 uses $10 / $50; caching multipliers apply. Unknown fast cards remain unpriced with a visible warning. [Anthropic's current pricing documentation](https://platform.claude.com/docs/en/about-claude/pricing) states that Opus 4.6 ignores fast speed and uses Standard pricing. Regional and account modifiers are not applied.
 
 The Settings page persists only custom or intentionally edited model rows. This lets future bundled rate updates flow through automatically. Older full pricing files are migrated for the GPT-5.6 Terra and Luna reductions when they still contain the previous bundled rates.
 
@@ -159,7 +178,7 @@ one column.
 
 When an exact model id is not present in the pricing table, RepoSpend first tries the closest older version in the same model tier, then conservative family matching for known provider naming patterns. For example, a nearby newer Claude Opus 4.x or GPT 5.x variant can inherit the closest older bundled rate so the dashboard stays useful while public rate cards catch up. Inherited rates are labeled in Settings. Session warnings and `repospend doctor` flag model substitutions.
 
-If RepoSpend cannot resolve a usable rate, it still displays token totals and marks cost as unknown. Unknown pricing does not stop scans, dashboard responses, CLI output, or exports.
+If RepoSpend cannot resolve a usable rate, it still displays token totals and marks cost as unknown. A session with some priced requests keeps their known subtotal and reports the tokens it leaves out. Unknown pricing does not stop scans, dashboard responses, CLI output, or exports.
 
 If Codex only exposes a raw token total for an older session, RepoSpend also leaves cost unknown. It does not infer an input/output split because that would make the estimate look more precise than the local data supports.
 

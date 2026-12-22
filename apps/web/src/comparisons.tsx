@@ -1,6 +1,6 @@
 import React from "react";
 import type { ApiData, MetricKey, ModelUsageRow, UsageGroup } from "./app-types";
-import { count, money, tokens, percent } from "./format";
+import { costLabel, count, tokens, percent } from "./format";
 import { metricLabel, sourceLabel } from "./ui-utils";
 import { matchesModel } from "./model-picker";
 
@@ -17,7 +17,7 @@ export function Rankings({data,models=false,metric,onPick,limit=5}:{
     {!ranked.length && <p className="scope-note">No positive values recorded for this metric.</p>}
     {ranked.map(r=><button key={r.id} className="rank-row" onClick={()=>onPick(r.id)} title={r.id}>
       <span>{r.label}{!models&&!r.verified&&!/folder/i.test(r.label)?" · folder":""}</span>
-      <strong>{cost?money(value(r)):tokens(value(r))}</strong>
+      <strong>{cost?costLabel(r):tokens(value(r))}</strong>
       <small>{percent(value(r)/sum)}</small>
       <span className="rank-track"><i style={{width:value(r)/sum*100+"%"}}/></span>
     </button>)}
@@ -66,7 +66,7 @@ export function ModelComparison({data,rows,children}:{data:ApiData;rows:ModelUsa
           }
           return <article key={row.id}>
             <h3>{row.label}</h3>
-            <strong>{tokens(row.totalTokens)} · {money(row.estimatedCostUsd)} API equiv.</strong>
+            <strong>{tokens(row.totalTokens)} · {costLabel(row)} API equiv.</strong>
             <p>{row.inputTokens?percent(row.cacheRate):"—"} cache reads · {count(row.sessionCount, "session")}</p>
             {axis.length>1&&<><DailyTrend axis={axis} days={data.modelDays?.find(m=>m.model===row.id)?.days??[]}/>
               <small>Tokens · {axis[0]} – {axis.at(-1)} · active UTC days</small></>}

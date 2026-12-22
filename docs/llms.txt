@@ -10,8 +10,8 @@ Canonical URLs:
 - npm: https://www.npmjs.com/package/repospend
 - Package name: repospend
 - Run command: npx repospend
-- Current version: 0.4.0
-- Preview a weekly Markdown summary without names or paths. Cost lab includes 77 dated offline model and effort benchmarks separate from request price replay.
+- Current version: 0.4.1
+- Preview a weekly Markdown summary without names or paths. Cost lab includes 76 dated offline model and effort benchmarks separate from request price replay.
 - Compare agents and up to three rate cards, inspect cache reuse and repeated work, and check account-wide capacity separately from API-equivalent estimates.
 - GPT-6.3 Astra pricing: https://repospend.com/guides/gpt-6-3-astra-pricing
 - GPT-6.3 Astra vs Claude Fable 5.2: https://repospend.com/guides/gpt-6-3-astra-vs-claude-fable-5-2
@@ -77,6 +77,8 @@ Positioning:
 - RepoSpend totals can intentionally differ from ccusage or Tokscale because it includes Claude Desktop/local-agent session roots when present, treats cache reads/writes as input sub-buckets, prices cache writes by their recorded TTL (Claude 5-minute/1-hour, OpenAI 30-minute/12-hour), prices each Codex request at the model active for it, and separates Codex visible output from reasoning output.
 
 Cost language:
+- December 22, 2026 pricing update (0.4.1): Claude Opus 5.6 and Sonnet 5.6 use the same Standard rates as 5.5. Opus 5.6 $4 input, $0.20 cache reads, $5 5-minute and $8 1-hour cache writes, $20 output per million tokens; Sonnet 5.6 $2/$0.10/$2.50/$4/$10 in the same order. Opus 5.6 fast mode is published only for Anthropic-managed Google Cloud, so RepoSpend leaves fast turns unpriced unless you add that rate. Source: https://platform.claude.com/docs/en/about-claude/pricing
+- Costs with missing rates read as a known subtotal plus the tokens left out, never as $0.
 - December 12, 2026 pricing update (0.2.0): GPT-6.3 Astra $8 input, $0.40 cached input, $10 30-minute and $20 12-hour cache writes, $40 output per million tokens; above 272K input the whole request is $16/$0.80/$20/$40/$60. GPT-5.6 Sol promotion ended November 30 (now $5/$0.50/$6.25/$12.50/$30 in the same order). Gemini 4 Argon and Carbon are $4/$0.20/$20 since December 1. Sources: https://developers.openai.com/api/docs/pricing.md, https://aistudio.google.com/docs/pricing, https://platform.claude.com/docs/en/about-claude/pricing
 - Every bundled price card records its source and check date; each estimate is labelled exact, inherited, override, partial, or unknown pricing coverage.
 - November 21, 2026 pricing update: exact GPT-6.2 Astra/Sol, Claude Fable/Mythos 5.2 and additional Copilot model cards. Session warnings and doctor identify inherited cards.

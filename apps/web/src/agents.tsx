@@ -1,9 +1,9 @@
 import { apiFetch } from "./demo";
 import React from "react";
 import type { ApiData, Filters, Session, Summary, ViewKey } from "./app-types";
-import { compactNumber, formatDateTime, money } from "./format";
+import { compactNumber, formatDateTime, hasCostGap, money } from "./format";
 import { sourceLabel } from "./ui-utils";
-import { sessionDisplayTitle } from "./selectors";
+import { sessionCostTotal, sessionDisplayTitle } from "./selectors";
 
 export const hues: Record<Session["sourceClient"], string> = {
   codex: "#5eead4",
@@ -26,7 +26,9 @@ export function agentRows(sessions: Session[]) {
         .sort((a, b) => b.totalTokens - a.totalTokens);
       const sum = (pick: (s: Session) => number) =>
         list.reduce((n, s) => n + pick(s), 0);
-      const priced = list.filter((s) => s.estimatedCostUsd !== undefined);
+      const total = sessionCostTotal(list);
+      // Percentiles need complete session costs; a known subtotal would pull them down.
+      const priced = list.filter((s) => s.estimatedCostUsd !== undefined && !s.unpricedTokens);
       const costs = priced
         .map((s) => s.estimatedCostUsd!)
         .sort((a, b) => a - b);
@@ -57,7 +59,8 @@ export function agentRows(sessions: Session[]) {
         reasoning: sum((s) => s.reasoningTokens),
         cache: percent(cached, input),
         priced: priced.length,
-        cost: priced.length ? sum((s) => s.estimatedCostUsd ?? 0) : undefined,
+        cost: total.estimatedCostUsd,
+        gap: hasCostGap(total),
         median: costs.length
           ? (costs[mid]! + costs[Math.floor((costs.length - 1) / 2)]!) / 2
           : undefined,
@@ -176,7 +179,7 @@ export function AgentPanel({
                 <small>{metric}</small>
                 {metric==="API equivalent"?money(r.cost):compactNumber(measure(r)??0)}{" "}
                 <em>{measure(r)===undefined||!total?"—":percent(measure(r)!,total)}</em>
-                {metric==="API equivalent" && r.priced > 0 && r.priced < r.list.length && <em> partial</em>}
+                {metric==="API equivalent" && r.cost !== undefined && r.gap && <em> partial</em>}
                 <span className="share-track">
                   <span
                     style={{
@@ -196,7 +199,7 @@ export function AgentPanel({
               <span>
                 <small>{metric==="API equivalent"?"Tokens":"API equivalent"}</small>
                 {metric==="API equivalent"?compactNumber(r.total):money(r.cost)}
-                {metric!=="API equivalent" && r.priced > 0 && r.priced < r.list.length && <em> partial</em>}
+                {metric!=="API equivalent" && r.cost !== undefined && r.gap && <em> partial</em>}
               </span>
             </button>
           );
@@ -253,7 +256,7 @@ export function AgentPanel({
               Reasoning: compactNumber(row.reasoning),
               "Median estimate": money(row.median),
               "90th percentile": money(row.p90),
-              "Priced sessions": row.priced + " / " + row.list.length,
+              "Fully priced sessions": row.priced + " / " + row.list.length,
               "Top session share": percent(row.list[0]!.totalTokens, row.total),
             }).map(([k, v]) => (
               <div key={k}>
@@ -405,7 +408,7 @@ export function ComparePeriod({
           </span>
           <span>
             API equivalent{" "}
-            {s.unknownCostSessions || prior.unknownCostSessions
+            {hasCostGap(s) || hasCostGap(prior)
               ? "partial"
               : diff(s.estimatedCostUsd ?? 0, prior.estimatedCostUsd ?? 0)}
           </span>

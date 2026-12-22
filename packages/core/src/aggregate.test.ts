@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NormalizedUsage } from "@repospend/types";
-import { groupByDay, groupByModel, groupByRepo, groupBySourceApp, summarize, toCsv } from "./aggregate.js";
+import { groupByDay, groupByModel, groupByRepo, groupBySourceApp, summarize, toCsv, toJson } from "./aggregate.js";
 
 describe("summarize", () => {
   it("computes totals, cached input share, and repo counts", () => {
@@ -113,6 +113,26 @@ describe("group helpers", () => {
     ];
     expect(groupBySourceApp(sessions).map((g) => g.id).sort()).toEqual(["Terminal", "VS Code"]);
     expect(groupByDay(sessions).map((g) => g.id).sort()).toEqual(["2026-05-18", "2026-05-19"]);
+  });
+});
+
+describe("partial cost", () => {
+  it("keeps the known subtotal and the missing tokens through summaries, groups and exports", () => {
+    const sessions = [
+      usage({ id: "full", estimatedCostUsd: 2, totalTokens: 100 }),
+      usage({ id: "partial", estimatedCostUsd: 1, unpricedTokens: 40, totalTokens: 100 }),
+      usage({ id: "none", estimatedCostUsd: undefined, totalTokens: 100 }),
+    ];
+    const expected = { estimatedCostUsd: 3, knownCostSessions: 2, unknownCostSessions: 1, partialCostSessions: 1, unpricedTokens: 140 };
+    expect(summarize(sessions)).toMatchObject(expected);
+    expect(groupByRepo(sessions)[0]).toMatchObject(expected);
+    const complete = groupByRepo(sessions.slice(0, 1))[0];
+    expect(complete?.unpricedTokens).toBeUndefined();
+    expect(complete?.partialCostSessions).toBeUndefined();
+    // A session with only a token total has no unpricedTokens of its own; exports still report the whole total.
+    const [header, ...rows] = toCsv(sessions).split("\n").map((line) => line.split(","));
+    expect(rows.map((row) => row[header?.indexOf("unpricedTokens") ?? -1])).toEqual(["0", "40", "100"]);
+    expect(JSON.parse(toJson(sessions)).map((session: NormalizedUsage) => session.unpricedTokens)).toEqual([undefined, 40, 100]);
   });
 });
 

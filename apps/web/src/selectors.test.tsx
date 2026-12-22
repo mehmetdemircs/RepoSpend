@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { Session } from "./app-types";
 import { savedSessionColumns, sessionFullTitle, sessionModelSummary, sessionShortId, sessionTitleSource, sortSessionRows } from "./selectors";
-import { currencyCompact } from "./format";
+import { costLabel, currencyCompact } from "./format";
+import { agentRows } from "./agents";
+import { agentFrictionRepos, sessionBadges, sessionConcernSignals, sessionCostOutlierThreshold, sessionCostTotal } from "./selectors";
 import { sessionSearchItem } from "./view-tools";
 import { changedPricingModels, fillDayGaps, nextPricingDraft, freeModelsFromWarnings, pricingFree, pricingMissing } from "./selectors";
 import { compactModelLabel, modelUsageRows, objectsToCsv, pricingEditModel, pricingGapReason, pricingRows, pricingRowNote, readableWarning, repoDailyBreakdown, repoModelBreakdown, sessionDisplayTitle, sessionMatchesSearch, unpricedModelsFromWarnings, usedPricingModels } from "./selectors";
@@ -36,6 +38,32 @@ describe("web selectors", () => {
     // Over 800 days the whole axis keeps active-day spacing, never a half-filled hybrid.
     const long = [{ id: "2024-01-01" }, { id: "2026-10-01" }, { id: "2026-12-18" }];
     expect(fillDayGaps(long, (id) => ({ id }))).toEqual(long);
+  });
+
+  it("keeps the known subtotal beside the missing tokens in drilldowns", () => {
+    const slice = (model: string, totalTokens: number, estimatedCostUsd: number | undefined) => ({ model, requestCount: 1, inputTokens: totalTokens, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens, estimatedCostUsd });
+    const partial = usage({ id: "partial", totalTokens: 100, estimatedCostUsd: 2, unpricedTokens: 40, importantCommandFailures: 1, modelUsage: [slice("gpt-5", 60, 2), slice("mystery", 40, undefined)] });
+    const full = usage({ id: "full", totalTokens: 10, estimatedCostUsd: 6 });
+    const unknown = usage({ id: "unknown", totalTokens: 5, estimatedCostUsd: undefined });
+
+    expect([partial, full, unknown].map(costLabel)).toEqual(["Known $2.00 USD", "$6.00 USD", "Not priced"]);
+    expect(sessionCostTotal([partial, full, unknown])).toEqual({ estimatedCostUsd: 8, knownCostSessions: 2, unknownCostSessions: 1, partialCostSessions: 1, unpricedTokens: 45 });
+    expect(sessionBadges(partial)).toContain("Partial pricing");
+    expect(sessionConcernSignals(partial).join(" ")).toContain("known subtotal: 40 tokens");
+    expect(sessionMatchesSearch(partial, "cannot be priced")).toBe(true);
+    expect(agentFrictionRepos([partial])[0]).toMatchObject({ estimatedCostUsd: 2, unpricedTokens: 40 });
+    const repo = { id: "/tmp/repo", estimatedCostUsd: 2 } as Parameters<typeof repoModelBreakdown>[1];
+    expect(repoModelBreakdown([partial], repo).map((row) => [row.id, costLabel(row)])).toEqual([["gpt-5", "$2.00 USD"], ["mystery", "Not priced"]]);
+    expect(repoDailyBreakdown([partial])[0]).toMatchObject({ estimatedCostUsd: 2, unpricedTokens: 40 });
+    // The subtotal counts toward the agent's cost but not toward its median.
+    expect(agentRows([partial, full])[0]).toMatchObject({ cost: 8, gap: true, priced: 1, median: 6 });
+  });
+
+  it("sets the cost outlier threshold from fully priced sessions only", () => {
+    const full = [4, 5, 6].map((estimatedCostUsd) => usage({ estimatedCostUsd }));
+    const partial = [0.01, 0.01, 0.01, 0.01].map((estimatedCostUsd) => usage({ estimatedCostUsd, unpricedTokens: 40 }));
+    expect(sessionCostOutlierThreshold([...full, ...partial])).toBe(10);
+    expect(sessionCostOutlierThreshold([...full.slice(1), ...partial])).toBeUndefined();
   });
 
   it("lists only models whose draft rates differ from the saved table", () => {

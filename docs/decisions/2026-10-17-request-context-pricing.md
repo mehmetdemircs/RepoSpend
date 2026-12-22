@@ -17,3 +17,5 @@ Bundled prices remain current API-equivalent snapshots. Record promotion boundar
 ## Consequences
 
 Mixed context tiers and speeds retain one session and unchanged token totals. Aggregate-only Haiku imports may have unknown costs despite known model rates. Settings can edit both tiers without a new nested pricing schema. No new dependencies, provider calls, or access to source-client files are required.
+
+Update, December 22, 2026: bundled rows now follow published dated changes. See [known subtotals and dated rates](2026-12-22-known-subtotals-and-dated-rates.md).

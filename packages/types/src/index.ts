@@ -69,8 +69,10 @@ export interface SessionModelUsage {
   outputTokens: number;
   reasoningTokens: number;
   totalTokens: number;
-  /** API-equivalent cost for just this slice; undefined when any contributing request is unpriced. */
+  /** API-equivalent known subtotal for just this slice; undefined when no contributing request is priced. */
   estimatedCostUsd: number | undefined;
+  /** Tokens in this slice that estimatedCostUsd leaves out; set only when greater than 0. */
+  unpricedTokens?: number | undefined;
 }
 
 /** One priced request (or the smallest unit a source can attribute to a single model and time). */
@@ -94,6 +96,8 @@ export interface PricingRequest {
   cachedInputTokens: number;
   outputTokens: number;
   reasoningTokens: number;
+  /** Recorded total, set only when the source gave no input/output split. The request counts in tokens but cannot be priced. */
+  totalTokens?: number | undefined;
   cacheCreationInputTokens?: number | undefined;
   cacheCreationInputTokens5m?: number | undefined;
   cacheCreationInputTokens1h?: number | undefined;
@@ -105,6 +109,17 @@ export interface PricingRequest {
   sourceClient?: SourceClient | undefined;
   /** Provider ID the source recorded for this request (OpenCode `providerID`), only when the model ID was not routed. */
   provider?: string | undefined;
+}
+
+type RequestTokens = Pick<PricingRequest, "inputTokens" | "outputTokens" | "reasoningTokens" | "totalTokens">;
+
+export function hasTokenSplit(request: RequestTokens): boolean {
+  return request.inputTokens + request.outputTokens + request.reasoningTokens > 0;
+}
+
+/** Tokens a request adds to totals: its split, or the recorded total when there is no split. */
+export function requestTokens(request: RequestTokens): number {
+  return request.inputTokens + request.outputTokens + request.reasoningTokens || (request.totalTokens ?? 0);
 }
 
 /**
@@ -159,7 +174,10 @@ export interface TokenAggregation {
   tokenAggregationMethod: TokenAggregationMethod;
   tokenConfidence: TokenConfidence;
   tokenSnapshotCount: number;
+  /** Known subtotal: requests without a usable rate are left out. Undefined when nothing could be priced. */
   estimatedCostUsd: number | undefined;
+  /** Tokens in requests that estimatedCostUsd leaves out; set only when greater than 0. */
+  unpricedTokens?: number | undefined;
   messageCount: number;
   rawTokenTotal: number | undefined;
   warnings: string[];
@@ -244,7 +262,39 @@ export interface UsageFilters {
   to?: string;
 }
 
-export interface UsageGroup {
+/** What a known subtotal leaves out. Both are set only when greater than 0. */
+export interface CostGap {
+  /** Tokens without a usable rate, from unpriced sessions and from the unpriced part of partly priced ones. */
+  unpricedTokens?: number | undefined;
+  /** Sessions counted in knownCostSessions whose cost covers only some of their requests. */
+  partialCostSessions?: number | undefined;
+}
+
+type PricedUnit = { estimatedCostUsd?: number | undefined; unpricedTokens?: number | undefined; totalTokens: number };
+
+/** Tokens a session or model slice leaves without a price: everything when no cost is known, else the recorded gap. */
+export function unpricedTokensOf(unit: PricedUnit): number {
+  return unit.estimatedCostUsd === undefined ? unit.totalTokens : unit.unpricedTokens ?? 0;
+}
+
+/** The cost is a known subtotal that leaves some requests out. */
+export function isPartlyPriced(unit: Omit<PricedUnit, "totalTokens">): boolean {
+  return unit.estimatedCostUsd !== undefined && (unit.unpricedTokens ?? 0) > 0;
+}
+
+/** Adds one session or slice to a group's known subtotal and records what that subtotal leaves out. */
+export function addCostCoverage(group: CostGap & { estimatedCostUsd: number | undefined; knownCostSessions: number; unknownCostSessions: number }, unit: PricedUnit): void {
+  if (unit.estimatedCostUsd === undefined) group.unknownCostSessions += 1;
+  else {
+    group.estimatedCostUsd = Number(((group.estimatedCostUsd ?? 0) + unit.estimatedCostUsd).toFixed(6));
+    group.knownCostSessions += 1;
+    if (isPartlyPriced(unit)) group.partialCostSessions = (group.partialCostSessions ?? 0) + 1;
+  }
+  const gap = unpricedTokensOf(unit);
+  if (gap) group.unpricedTokens = (group.unpricedTokens ?? 0) + gap;
+}
+
+export interface UsageGroup extends CostGap {
   id: string;
   label: string;
   estimatedCostUsd: number | undefined;
@@ -266,7 +316,7 @@ export interface UsageGroup {
   verified?: boolean;
 }
 
-export interface Summary {
+export interface Summary extends CostGap {
   estimatedCostUsd: number | undefined;
   knownCostSessions: number;
   totalTokens: number;
@@ -375,7 +425,10 @@ export interface DataConfidenceReport {
   sourceCount: number;
   tokenDataSessions: number;
   missingTokenSessions: number;
+  /** Every request with tokens is priced. */
   pricedTokenSessions: number;
+  /** The cost is a known subtotal: some requests have no usable rate. */
+  partlyPricedSessions: number;
   unpricedTokenSessions: number;
   highConfidenceTokenSessions: number;
   verifiedRepoSessions: number;
@@ -507,6 +560,7 @@ export function claudePricingFamilyModel(model: string, isUsable: (model: string
     "claude-mythos-5",
     "claude-opus-5-5-fast-mode",
     "claude-opus-5-fast-mode",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-opus-4-8-fast-mode",
@@ -515,6 +569,7 @@ export function claudePricingFamilyModel(model: string, isUsable: (model: string
     "claude-opus-4-5",
     "claude-opus-4-1",
     "claude-opus-4",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-sonnet-4-6",
@@ -669,11 +724,23 @@ export interface PricingInfo {
   sourceUrls?: Array<{ label: string; url: string }> | undefined;
   unit: string;
   updatedAt: string;
+  /** Days after which the bundled review counts as overdue. */
+  maxAgeDays?: number | undefined;
   note: string;
   /** Published promotions whose end or follow-up rates must be rechecked on or after `on`. */
   rechecks?: Array<{ id: string; on: string; note: string }> | undefined;
-  /** Published rate changes after `updatedAt`; applied only by optional historical pricing. */
+  /** Published rate changes after `updatedAt`; current rates pick them up on their start date, historical pricing by request date. */
   scheduledChanges?: Array<{ model: string; from: string; apiOnly: boolean; note: string }> | undefined;
+}
+
+/** Why the bundled rates need another review, worked out offline from the installed review date. Empty when nothing is due. */
+export function overduePricingNotices(info: Pick<PricingInfo, "updatedAt" | "maxAgeDays" | "rechecks">, now: Date): string[] {
+  const age = Math.floor((now.getTime() - Date.parse(`${info.updatedAt}T00:00:00Z`)) / 86_400_000);
+  const today = now.toISOString().slice(0, 10);
+  return [
+    ...(info.maxAgeDays !== undefined && age > info.maxAgeDays ? [`Bundled rates were last reviewed ${age} days ago, on ${info.updatedAt} (review limit: ${info.maxAgeDays} days).`] : []),
+    ...(info.rechecks ?? []).filter((recheck) => recheck.on <= today && recheck.on > info.updatedAt).map((recheck) => `Due for review since ${recheck.on}: ${recheck.note}`),
+  ];
 }
 
 /** Engine-derived request-context rule: requests on baseModel above the threshold reprice at longContextModel. */
@@ -788,6 +855,9 @@ export type AnalysisGranularity = "request" | "model_slice" | "session";
 /** `free`: a request on a provider-listed free model (see OPENCODE_FREE_MODELS), priced at $0. */
 export type PricingCoverageStatus = "exact" | "inherited" | "override" | "partial" | "unknown" | "free";
 
+/** Requests per pricing status; statuses with no requests are omitted. */
+export type CoverageCounts = Partial<Record<PricingCoverageStatus, number>>;
+
 export interface AnalysisCost {
   /** Sum of priced requests only. */
   knownCostUsd: number;
@@ -800,7 +870,8 @@ export interface PricingCoverageRow {
   model: string;
   /** Copilot requests use GitHub Copilot cards, so the same model id can appear twice. */
   billing: "direct" | "copilot";
-  status: PricingCoverageStatus;
+  /** `mixed`: some requests are priced and some are not, so knownCostUsd is a subtotal. */
+  status: PricingCoverageStatus | "mixed";
   /** Rate card actually used; differs from model when inherited. */
   pricedAs: string | undefined;
   requestCount: number;
@@ -812,6 +883,7 @@ export interface PricingCoverageRow {
 
 export interface PricingCoverageReport {
   rows: PricingCoverageRow[];
+  /** Counts requests by their own status; `models` counts rows with that status and leaves out mixed rows. */
   byStatus: Record<PricingCoverageStatus, { models: number; requests: number; totalTokens: number }>;
   /** Share of tokens in priced requests (any status except unknown). */
   pricedTokenShare: number;
@@ -846,7 +918,11 @@ export interface WhatIfResult {
   simulatedCostUsd: number;
   comparableRequests: number;
   excludedRequests: number;
+  /** How the replayed requests are priced as recorded and on the target; unknown requests are in excludedRequests. */
+  baselineCoverage: CoverageCounts;
+  targetCoverage: CoverageCounts;
   rows: WhatIfRow[];
+  /** Codes: same_token_counts, pricing assumptions, and `cache_ttl:<recorded>:<priced as>` style cache notes. */
   assumptions: string[];
 }
 
@@ -865,6 +941,10 @@ export interface CacheInsightRow {
   /** Estimated extra cost of cache writes versus plain input. Negative when writes are discounted. */
   writePremiumUsd: number;
   netSavingsUsd: number;
+  /** Requests with cache activity left out of the savings because they have no usable rate. */
+  unpricedRequests: number;
+  /** Priced requests behind the savings; with 0 the amounts are unknown, not $0. */
+  pricedRequests: number;
 }
 
 export interface CacheInsights {
@@ -877,14 +957,22 @@ export interface CacheInsights {
 export interface WeeklyDriverRow {
   id: string;
   label: string;
+  /** Known subtotals; read them with the coverage of the same week. */
   currentCostUsd: number;
   previousCostUsd: number;
-  deltaUsd: number;
+  /** Undefined when either week has unpriced requests or sessions missing usage, so the subtotals are not comparable. */
+  deltaUsd: number | undefined;
   currentTokens: number;
   previousTokens: number;
+  currentCoverage: CoverageCounts;
+  previousCoverage: CoverageCounts;
+  /** Sessions of this driver without any token usage. */
+  currentMissingUsageSessions: number;
+  previousMissingUsageSessions: number;
 }
 
 export interface WeeklyTotals extends AnalysisCost {
+  coverage: CoverageCounts;
   missingUsageSessions: number;
   inputTokens: number;
   cachedInputTokens: number;
@@ -896,7 +984,8 @@ export interface WeeklyChange {
   previousWeek: { from: string; to: string };
   current: WeeklyTotals;
   previous: WeeklyTotals;
-  deltaUsd: number;
+  /** Undefined when either week is incomplete: no priced requests, requests without a rate, or sessions missing usage. */
+  deltaUsd: number | undefined;
   /** Requests with no recorded time; left out of both weeks. */
   undatedRequests: number;
   byModel: WeeklyDriverRow[];
@@ -911,8 +1000,10 @@ export interface TaskCostRow {
   sourceClient: SourceClient;
   model: string | undefined;
   startedAt: string | undefined;
-  /** Undefined when any request in the task is unpriced. */
+  /** Known subtotal; undefined when no request in the task is priced. */
   costUsd: number | undefined;
+  /** Requests costUsd leaves out. */
+  unpricedRequests: number;
   totalTokens: number;
   userPromptCount: number;
   fileEditCount: number;
@@ -921,6 +1012,9 @@ export interface TaskCostRow {
 export interface TaskCostSummary {
   taskCount: number;
   pricedTaskCount: number;
+  /** Tasks with a known subtotal that leaves some requests out; excluded from the averages. */
+  partialTaskCount: number;
+  /** Tasks with no known cost. */
   unpricedTaskCount: number;
   medianCostUsd: number | undefined;
   p90CostUsd: number | undefined;
@@ -939,6 +1033,8 @@ export interface CommitSpendRow {
   committedAt: string;
   knownCostUsd: number;
   requests: number;
+  /** Requests knownCostUsd leaves out. */
+  unpricedRequests: number;
   totalTokens: number;
   sessionCount: number;
 }
@@ -953,8 +1049,12 @@ export interface CommitAttribution {
   commitCount: number;
   commitsWithSpend: number;
   matchedCostUsd: number;
+  matchedRequests: number;
+  /** Matched requests without a rate; matchedCostUsd leaves them out. */
+  matchedUnpricedRequests: number;
   unmatchedCostUsd: number;
   unmatchedRequests: number;
+  unmatchedUnpricedRequests: number;
   medianCostPerCommitUsd: number | undefined;
   rows: CommitSpendRow[];
   notes: string[];

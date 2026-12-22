@@ -142,6 +142,19 @@ The list never leaves the machine: the local API strips it from responses and
 exports. Aggregate-only sessions keep their totals but are marked as unknown
 request size, so long-context tiers are flagged rather than guessed.
 
+## Known Subtotals
+
+A session that mixes priced and unpriced requests keeps the cost of the priced
+ones. `estimatedCostUsd` is that known subtotal and `unpricedTokens` counts the
+tokens it leaves out. The cost is undefined only when nothing could be priced.
+Repositories, models, days, sources and totals add up both numbers, so views
+show "Known $X" with the gap beside it. Averages, medians and percentiles use
+fully priced sessions only. JSON and CSV exports include `unpricedTokens`.
+
+A Codex turn that logs only `total_tokens` keeps that total on its own request.
+It counts toward the session, its day, its model and weekly totals, and stays
+unpriced because there is no input and output split to price.
+
 ## Date Windows
 
 Date filters (`--from`/`--to`, the dashboard range) and the per-day and per-hour

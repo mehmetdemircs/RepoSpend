@@ -1,11 +1,11 @@
 name: Pricing freshness
 
-# Weekly reminder that bundled API-equivalent rates need a human review. Fails when the reviewed
-# snapshot is too old, a dated provider change has taken effect, a promotion recheck is due, or a
-# public provider pricing page lists a model id without a bundled card. Reads public pages only.
+# Daily check that bundled API-equivalent rates still match the public pages. Fails when the reviewed
+# snapshot is too old, a promotion recheck is due, a published rate differs from the reviewed one for the
+# same model id, or a page lists a model id without a bundled card. Reads public pages only.
 on:
   schedule:
-    - cron: "17 6 * * 1"
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions:

@@ -1,7 +1,38 @@
-import type { CostAnalysisResponse, WeeklyChange, WeeklyTotals } from "@repospend/types";
-import { money, percent } from "./format";
+import type { CostAnalysisResponse, CoverageCounts, PricingCoverageStatus, WeeklyChange, WeeklyTotals } from "@repospend/types";
+import { costLabel, count, money, percent } from "./format";
 
-export function cacheShare(w: WeeklyTotals) {
+const coverageWords: Array<[PricingCoverageStatus, string]> = [["exact", "exact"], ["inherited", "inherited"], ["override", "custom rate"], ["partial", "assumed rate"], ["free", "free"], ["unknown", "unpriced"]];
+
+/** Requests per pricing status, such as "12 exact · 3 inherited · 1 unpriced", then sessions without token usage. */
+export function coverageText(counts: CoverageCounts, missingUsageSessions = 0): string {
+  const parts = coverageWords.filter(([status]) => counts[status]).map(([status, word]) => `${counts[status]!.toLocaleString("en-US")} ${word}`);
+  if (missingUsageSessions) parts.push(`${count(missingUsageSessions, "session")} missing usage`);
+  return parts.join(" · ") || "no requests";
+}
+
+/** One week's money: $0 only when nothing ran or everything ran free, never because rates or usage are missing. */
+export function periodCost(costUsd: number, counts: CoverageCounts, missingUsageSessions = 0): string {
+  const requests = Object.values(counts).reduce((sum, value) => sum + value, 0);
+  const unpriced = counts.unknown ?? 0;
+  const nothingPriced = requests === unpriced && (requests > 0 || missingUsageSessions > 0);
+  return costLabel({ estimatedCostUsd: nothingPriced ? undefined : costUsd, unpricedTokens: unpriced, unknownCostSessions: missingUsageSessions });
+}
+
+/** Why the cost change is withheld; empty when both weeks are complete. */
+export function notComparableReason(w: WeeklyChange): string {
+  if (w.deltaUsd !== undefined) return "";
+  if (w.current.unpricedRequests || w.previous.unpricedRequests) return "Unpriced usage leaves these costs incomplete";
+  if (w.current.missingUsageSessions || w.previous.missingUsageSessions) return "Sessions without token usage leave these costs incomplete";
+  return "One week has no priced requests";
+}
+
+export function signedMoney(value: number): string {
+  if (Math.abs(value) < 0.005) return money(0);
+  return `${value > 0 ? "+" : "−"}${money(Math.abs(value))}`;
+}
+
+/** Cached share of input; unknown when no input was recorded, so missing data never reads as 0%. */
+export function cacheShare(w: Pick<WeeklyTotals, "inputTokens" | "cachedInputTokens">) {
   return w.inputTokens ? percent(w.cachedInputTokens / w.inputTokens) : "Unknown";
 }
 
@@ -38,21 +69,22 @@ export function weekReport(w: WeeklyChange, mode: CostAnalysisResponse["pricingM
   const lines = [
     "# RepoSpend weekly report" + (demo ? " · fictional demo" : ""),
     "Selected sources, repositories and models. Sessions spanning both weeks count in each. Filter values and names omitted.",
-    "Estimated API-equivalent cost at " + (mode === "current" ? "current rates." : "historical rates where available.") + " Unpriced requests contribute zero to driver amounts.",
+    "Estimated API-equivalent cost at " + (mode === "current" ? "current rates." : "historical rates where available.") + " Known costs leave out unpriced usage; coverage counts requests by how they were priced.",
   ];
   for (const [title, range, totals] of [["Latest", w.currentWeek, w.current], ["Previous", w.previousWeek, w.previous]] as const) {
     lines.push("", "## " + title + " seven days",
       utcMinute(Date.parse(range.from) + 1) + " through " + utcMinute(Date.parse(range.to)),
       "- Recorded tokens " + totals.totalTokens.toLocaleString("en-US") + " · sessions " + totals.sessionCount.toLocaleString("en-US") + " · missing token usage " + totals.missingUsageSessions,
-      "- Known cost " + money(totals.pricedRequests ? totals.knownCostUsd : undefined) + " · priced " + totals.pricedRequests.toLocaleString("en-US") + " · unpriced " + totals.unpricedRequests.toLocaleString("en-US"),
+      "- API-equivalent cost " + periodCost(totals.knownCostUsd, totals.coverage, totals.missingUsageSessions) + " · coverage " + coverageText(totals.coverage),
       "- Cached share of input " + cacheShare(totals));
   }
   lines.push("", "## Change", "Tokens " + (w.current.totalTokens - w.previous.totalTokens).toLocaleString("en-US", {signDisplay:"always"}),
-    "Known cost change " + (w.current.pricedRequests && w.previous.pricedRequests ? (w.deltaUsd > 0 ? "+" : w.deltaUsd < 0 ? "−" : "") + money(Math.abs(w.deltaUsd)) : "Unavailable"),
+    "Cost change " + (w.deltaUsd === undefined ? "not comparable. " + notComparableReason(w) + "." : signedMoney(w.deltaUsd)),
     "Only activity assignable to these dates is included.", weeklyAdvice(w));
   for (const [label, rows] of [["Repository", w.byRepo], ["Model", w.byModel], ["Agent", w.bySource]] as const) {
-    lines.push("", "## " + label + " changes by absolute known cost difference (previous → latest)");
-    rows.slice(0, 3).forEach((row, i) => lines.push("- " + label + " " + (i+1) + " · " + row.previousTokens.toLocaleString("en-US") + " → " + row.currentTokens.toLocaleString("en-US") + " tokens · " + money(row.previousCostUsd) + " → " + money(row.currentCostUsd)));
+    lines.push("", "## " + label + " changes (previous → latest)");
+    rows.slice(0, 3).forEach((row, i) => lines.push("- " + label + " " + (i+1) + " · " + row.previousTokens.toLocaleString("en-US") + " → " + row.currentTokens.toLocaleString("en-US") + " tokens · " + periodCost(row.previousCostUsd, row.previousCoverage, row.previousMissingUsageSessions) + " → " + periodCost(row.currentCostUsd, row.currentCoverage, row.currentMissingUsageSessions)
+      + " · change " + (row.deltaUsd === undefined ? "not comparable" : signedMoney(row.deltaUsd)) + " · coverage " + coverageText(row.previousCoverage, row.previousMissingUsageSessions) + " → " + coverageText(row.currentCoverage, row.currentMissingUsageSessions)));
   }
   return lines.join("\n");
 }

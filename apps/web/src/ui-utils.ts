@@ -229,6 +229,8 @@ export function groupUsageForChart(groups: UsageGroup[], metric: MetricKey, limi
     sessionCount: hidden.reduce((sum, group) => sum + group.sessionCount, 0),
     messageCount: hidden.reduce((sum, group) => sum + group.messageCount, 0),
     warnings: [...new Set(hidden.flatMap((group) => group.warnings))].sort(),
+    unpricedTokens: hidden.reduce((sum, group) => sum + (group.unpricedTokens ?? 0), 0) || undefined,
+    partialCostSessions: hidden.reduce((sum, group) => sum + (group.partialCostSessions ?? 0), 0) || undefined,
   };
   return [...visible, other];
 }

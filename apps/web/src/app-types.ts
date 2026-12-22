@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type {
+  CostGap,
   DashboardResponse,
   HealthSignal,
   KeyInsight,
@@ -91,7 +92,7 @@ export type BreakdownRow = {
   missingTokenSessions: number;
   iconLabel?: string;
   source?: Session["sourceClient"];
-};
+} & CostGap;
 export type MetricBreakdownRow = { label: string; value: ReactNode; detail?: string };
 export type PopoverPosition = { top: number; left: number };
 export type TokenStats = {
@@ -125,7 +126,7 @@ export type ModelUsageRow = UsageGroup & {
   topRepo: RepoRow | undefined;
   latestSession: Session | undefined;
 };
-export type RepoModelSpend = { id: string; label: string; sessionCount: number; totalTokens: number; estimatedCostUsd: number | undefined; costShare: number };
+export type RepoModelSpend = { id: string; label: string; sessionCount: number; totalTokens: number; estimatedCostUsd: number | undefined; knownCostSessions: number; unknownCostSessions: number; costShare: number } & CostGap;
 export type RepoCommandTotals = { important: number; harmless: number; repeated: number };
 export type PricingRow = { model: string; pricing: ModelPricing; sourceModel: string | undefined; inherited: boolean };
 export type AgentFrictionRepo = {
@@ -139,7 +140,9 @@ export type AgentFrictionRepo = {
   impact: Session["commandIssueImpact"];
   totalTokens: number;
   estimatedCostUsd: number | undefined;
-};
+  knownCostSessions: number;
+  unknownCostSessions: number;
+} & CostGap;
 
 export const metricOptions: Array<{ value: MetricKey; label: string }> = [
   { value: "estimatedCostUsd", label: "API-equivalent cost" },

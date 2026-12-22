@@ -1,4 +1,4 @@
-import { isOpenCodeFreeRequest, isUsableModelPricing, normalizePricingModelId, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type SourceClient } from "@repospend/types";
+import { hasTokenSplit, isOpenCodeFreeRequest, isUsableModelPricing, normalizePricingModelId, requestTokens, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type SourceClient } from "@repospend/types";
 
 export type { ModelPricing } from "@repospend/types";
 
@@ -35,7 +35,7 @@ const PRICING_HISTORY: PricingPeriod[] = [
   { model: "mai-code-2-flash", from: "2027-05-17", pricing: { inputPerMillion: 0.1, cachedInputPerMillion: 0.01, outputPerMillion: 0.5, reasoningOutputPerMillion: 0.5, note: "GitHub Copilot rate from May 17, 2027, double the introductory rate." } },
 ];
 
-const PRICING_REVIEWED_AT = "2026-12-12";
+const PRICING_REVIEWED_AT = "2026-12-22";
 
 export const pricingInfo = {
   sourceName: "Bundled API-equivalent model pricing",
@@ -59,12 +59,14 @@ export const pricingInfo = {
   ],
   unit: "USD per 1M tokens",
   updatedAt: PRICING_REVIEWED_AT,
-  note: "RepoSpend estimates API-equivalent cost from local token counts and public Standard pricing reviewed on the date above. Current rates are the default; historical pricing is an optional local recalculation using the rates in effect on each request's date. Requests over each model's long-context threshold reprice per request when request sizes are recorded; aggregate-only usage assumes short-context rates and is flagged. GitHub Copilot requests use Copilot's published cards where they differ. Claude transcript fast-mode speeds use explicit published cards. Other processing modes, regional, and account-specific pricing can differ. This is not your actual bill.",
+  /** Same limit as docs/pricing-data.json; an older review shows an overdue notice. */
+  maxAgeDays: 45,
+  note: "RepoSpend estimates API-equivalent cost from local token counts and public Standard pricing reviewed on the date above. Current rates are the default, and published dated changes to bundled rates apply from their start date; historical pricing is an optional local recalculation using the rates in effect on each request's date. Requests over each model's long-context threshold reprice per request when request sizes are recorded; aggregate-only usage assumes short-context rates and is flagged. GitHub Copilot requests use Copilot's published cards where they differ. Claude transcript fast-mode speeds use explicit published cards; Opus 5.6 fast mode stays unpriced because its published price covers one Google Cloud platform that transcripts do not identify. Other processing modes, regional, and account-specific pricing can differ. This is not your actual bill.",
   /** Published promotions whose end or follow-up rates must be rechecked on or after `on`. */
   rechecks: [
     { id: "copilot-gemini-flash-promotion", on: "2027-01-01", note: "GitHub Copilot Gemini 3.6, 3.7 and 3.8 Flash promotional rates run through December 31, 2026. Follow-up rates were not published when reviewed." },
   ] as Array<{ id: string; on: string; note: string }>,
-  /** Published changes after the review date. Historical pricing applies them by request date; the default never switches by itself. */
+  /** Published changes after the review date. Current rates pick them up on their start date (UTC); historical pricing goes by request date. */
   scheduledChanges: PRICING_HISTORY
     .filter((period) => period.from && period.from > PRICING_REVIEWED_AT)
     .map((period) => ({ model: period.model, from: period.from!, apiOnly: period.apiOnly === true, note: period.pricing.note ?? "" })),
@@ -81,7 +83,7 @@ export const defaultPricing: PricingTable = {
   "claude-mythos-5-2": { inputPerMillion: 8, cachedInputPerMillion: 0.2, cacheCreationInput5mPerMillion: 10, cacheCreationInput1hPerMillion: 16, cacheCreationInputPerMillion: 16, outputPerMillion: 40 },
   "claude-fable-5-2-fast-mode": { inputPerMillion: 16, cachedInputPerMillion: 0.4, cacheCreationInput5mPerMillion: 20, cacheCreationInput1hPerMillion: 32, cacheCreationInputPerMillion: 32, outputPerMillion: 80 },
   "claude-mythos-5-2-fast-mode": { inputPerMillion: 16, cachedInputPerMillion: 0.4, cacheCreationInput5mPerMillion: 20, cacheCreationInput1hPerMillion: 32, cacheCreationInputPerMillion: 32, outputPerMillion: 80 },
-  "gemini-4-carbon": { inputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "Standard rates from December 1, 2026 (introductory $2 / $0.10 / $10 through November 30). Direct Gemini API cache writes become paid at 1.25x input from January 12, 2027; historical pricing applies that change by request date." },
+  "gemini-4-carbon": { inputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "Standard rates from December 1, 2026 (introductory $2 / $0.10 / $10 through November 30). Direct Gemini API cache writes become paid at 1.25x input from January 12, 2027." },
   "gemini-4-neon": { inputPerMillion: 3, cachedInputPerMillion: 0.15, outputPerMillion: 15, reasoningOutputPerMillion: 15 },
   "gemini-4-hydrogen": { inputPerMillion: 1.5, cachedInputPerMillion: 0.075, outputPerMillion: 7.5, reasoningOutputPerMillion: 7.5 },
   // No cache-write rate or January 12, 2027 change: the caching guide lists no explicit caching for Helium and that change names Gemini 4 only.
@@ -141,7 +143,7 @@ export const defaultPricing: PricingTable = {
   "gemini-3.6-flash": { inputPerMillion: 0.75, cachedInputPerMillion: 0.075, outputPerMillion: 3.75, note: "GitHub Copilot promotional rates through December 31, 2026; API-equivalent estimate." },
   "gemini-3.7-flash": { inputPerMillion: 0.75, cachedInputPerMillion: 0.075, outputPerMillion: 3.75, note: "GitHub Copilot promotional rates through December 31, 2026; API-equivalent estimate." },
   "gemini-3.8-flash": { inputPerMillion: 0.75, cachedInputPerMillion: 0.075, outputPerMillion: 3.75, note: "GitHub Copilot promotional rates through December 31, 2026; API-equivalent estimate." },
-  "gemini-4-argon": { inputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "Standard rates from December 1, 2026 (introductory $2 / $0.10 / $10 through November 30); output includes thinking. Direct Gemini API cache writes become paid at 1.25x input from January 12, 2027; historical pricing applies that change by request date." },
+  "gemini-4-argon": { inputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 20, reasoningOutputPerMillion: 20, note: "Standard rates from December 1, 2026 (introductory $2 / $0.10 / $10 through November 30); output includes thinking. Direct Gemini API cache writes become paid at 1.25x input from January 12, 2027." },
   "grok-4.5": { inputPerMillion: 2, cachedInputPerMillion: 0.5, outputPerMillion: 6, note: "GitHub Copilot Standard rates up to 200K input tokens; longer requests use different rates." },
   "grok-4.6": { inputPerMillion: 2, cachedInputPerMillion: 0.5, outputPerMillion: 6, note: "GitHub Copilot Standard rates up to 200K input tokens; longer requests use different rates." },
   "grok-4.7": { inputPerMillion: 2, cachedInputPerMillion: 0.5, outputPerMillion: 6, note: "GitHub Copilot Standard rates up to 200K input tokens; longer requests use different rates." },
@@ -160,6 +162,10 @@ export const defaultPricing: PricingTable = {
   "claude-fable-5-1": { inputPerMillion: 10, cacheCreationInput5mPerMillion: 12.5, cacheCreationInput1hPerMillion: 20, cacheCreationInputPerMillion: 20, cachedInputPerMillion: 0.25, outputPerMillion: 50 },
   "claude-mythos-5": { inputPerMillion: 10, cacheCreationInput5mPerMillion: 12.5, cacheCreationInput1hPerMillion: 20, cacheCreationInputPerMillion: 20, cachedInputPerMillion: 1, outputPerMillion: 50, note: "Limited availability Anthropic model; same public API-equivalent pricing as Claude Fable 5." },
   "claude-mythos-5-1": { inputPerMillion: 10, cacheCreationInput5mPerMillion: 12.5, cacheCreationInput1hPerMillion: 20, cacheCreationInputPerMillion: 20, cachedInputPerMillion: 0.25, outputPerMillion: 50, note: "Limited availability Anthropic model; same public API-equivalent pricing as Claude Fable 5.1." },
+  // Fast mode for Opus 5.6 is published only for Claude Models on Google Cloud (Anthropic managed). Transcripts record the speed, not the
+  // platform, so no `claude-opus-5-6-fast-mode` card exists and this one applies only when chosen or saved by the user.
+  "claude-opus-5-6-fast-mode-google-cloud": { inputPerMillion: 8, cacheCreationInput5mPerMillion: 10, cacheCreationInput1hPerMillion: 16, cacheCreationInputPerMillion: 16, cachedInputPerMillion: 0.4, outputPerMillion: 40, note: "Fast mode on Claude Models on Google Cloud (Anthropic managed) only; cache multipliers apply. RepoSpend pricing card, not a provider model ID, and never applied automatically. If you use that platform, save these rates as claude-opus-5-6-fast-mode." },
+  "claude-opus-5-6": { inputPerMillion: 4, cacheCreationInput5mPerMillion: 5, cacheCreationInput1hPerMillion: 8, cacheCreationInputPerMillion: 8, cachedInputPerMillion: 0.2, outputPerMillion: 20 },
   "claude-opus-5-5-fast-mode": { inputPerMillion: 8, cacheCreationInput5mPerMillion: 10.0, cacheCreationInput1hPerMillion: 16, cacheCreationInputPerMillion: 16, cachedInputPerMillion: 0.4, outputPerMillion: 40, note: "Anthropic first-party fast mode rates; cache multipliers apply." },
   "claude-opus-5-5": { inputPerMillion: 4, cacheCreationInput5mPerMillion: 5, cacheCreationInput1hPerMillion: 8, cacheCreationInputPerMillion: 8, cachedInputPerMillion: 0.2, outputPerMillion: 20 },
   "claude-opus-5-fast-mode": { inputPerMillion: 10, cacheCreationInput5mPerMillion: 12.5, cacheCreationInput1hPerMillion: 20, cacheCreationInputPerMillion: 20, cachedInputPerMillion: 1, outputPerMillion: 50, note: "Anthropic first-party fast mode rates; cache multipliers apply." },
@@ -172,6 +178,7 @@ export const defaultPricing: PricingTable = {
   "claude-opus-4-5": { inputPerMillion: 5, cacheCreationInput5mPerMillion: 6.25, cacheCreationInput1hPerMillion: 10, cacheCreationInputPerMillion: 10, cachedInputPerMillion: 0.5, outputPerMillion: 25 },
   "claude-opus-4-1": { inputPerMillion: 15, cacheCreationInput5mPerMillion: 18.75, cacheCreationInput1hPerMillion: 30, cacheCreationInputPerMillion: 30, cachedInputPerMillion: 1.5, outputPerMillion: 75 },
   "claude-opus-4": { inputPerMillion: 15, cacheCreationInput5mPerMillion: 18.75, cacheCreationInput1hPerMillion: 30, cacheCreationInputPerMillion: 30, cachedInputPerMillion: 1.5, outputPerMillion: 75 },
+  "claude-sonnet-5-6": { inputPerMillion: 2, cacheCreationInput5mPerMillion: 2.5, cacheCreationInput1hPerMillion: 4, cacheCreationInputPerMillion: 4, cachedInputPerMillion: 0.1, outputPerMillion: 10 },
   "claude-sonnet-5-5": { inputPerMillion: 2, cacheCreationInput5mPerMillion: 2.5, cacheCreationInput1hPerMillion: 4, cacheCreationInputPerMillion: 4, cachedInputPerMillion: 0.1, outputPerMillion: 10 },
   "claude-sonnet-5": { inputPerMillion: 2, cacheCreationInput5mPerMillion: 2.5, cacheCreationInput1hPerMillion: 4, cacheCreationInputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 10, note: "Anthropic made the $2 input / $10 output introductory pricing permanent on August 10, 2026." },
   "claude-sonnet-4-6": { inputPerMillion: 3, cacheCreationInput5mPerMillion: 3.75, cacheCreationInput1hPerMillion: 6, cacheCreationInputPerMillion: 6, cachedInputPerMillion: 0.3, outputPerMillion: 15 },
@@ -183,7 +190,7 @@ export const defaultPricing: PricingTable = {
   "claude-3-5-haiku": { inputPerMillion: 0.8, cacheCreationInput5mPerMillion: 1, cacheCreationInput1hPerMillion: 1.6, cacheCreationInputPerMillion: 1.6, cachedInputPerMillion: 0.08, outputPerMillion: 4 },
 };
 
-/** Published rate changes that take effect after the reviewed snapshot. The default table never switches by itself. */
+/** Published rate changes that take effect after the reviewed snapshot. */
 export const scheduledPricingChanges = pricingInfo.scheduledChanges;
 
 function isBundledRow(model: string, row: ModelPricing | undefined): boolean {
@@ -204,6 +211,15 @@ export function pricingAtDate(pricing: PricingTable, isoDate: string, sourceClie
     if (Object.hasOwn(pricing, period.model) && isBundledRow(period.model, pricing[period.model])) dated[period.model] = period.pricing;
   }
   return dated;
+}
+
+/**
+ * Rates in effect now: scheduled bundled changes switch on their own start date, so an installed version stays right without
+ * an update. A clock before the review date reads the reviewed snapshot.
+ */
+export function currentPricing(pricing: PricingTable, now = new Date(), sourceClient?: SourceClient): PricingTable {
+  const today = now.toISOString().slice(0, 10);
+  return pricingAtDate(pricing, today > PRICING_REVIEWED_AT ? today : PRICING_REVIEWED_AT, sourceClient);
 }
 
 const legacyBundledPricing: PricingTable = {
@@ -232,10 +248,8 @@ const legacyFullTableModelIds = [
 
 export function pricingOverrides(pricing: PricingTable): PricingTable {
   return Object.fromEntries(
-    Object.entries(pricing).filter(([model, modelPricing]) => {
-      const bundled = defaultPricing[model];
-      return !bundled || !pricingEntriesEqual(modelPricing, bundled);
-    }),
+    // Dated bundled rows count as bundled: saving Settings after a scheduled change must not freeze it as a custom rate.
+    Object.entries(pricing).filter(([model, modelPricing]) => !isBundledRow(model, modelPricing)),
   );
 }
 
@@ -263,11 +277,26 @@ export function calculateCostUsd(usage: CostUsage, pricing: PricingTable, reques
   return cost === undefined ? undefined : Number((cost + Number.EPSILON).toFixed(6));
 }
 
-type PricingRequestInput = CostUsage & { requestInputTokens?: number | undefined; timestamp?: string | undefined; sourceClient?: SourceClient | undefined; provider?: string | undefined };
+type PricingRequestInput = CostUsage & { requestInputTokens?: number | undefined; timestamp?: string | undefined; sourceClient?: SourceClient | undefined; provider?: string | undefined; totalTokens?: number | undefined };
 
 export interface RequestCostOptions {
   /** Reprice each request with the rates in effect on its own date. Requests without a timestamp use current rates. */
   historical?: boolean | undefined;
+  /** The requests ran on another model: match cache lifetimes to the ones this rate card publishes and report each assumption. */
+  replay?: boolean | undefined;
+  /** Clock for current rates; defaults to the real one. */
+  now?: Date | undefined;
+}
+
+export interface RequestCosts {
+  /** Sum over priced requests; undefined when none could be priced. Incomplete whenever unpricedTokens is set. */
+  costUsd: number | undefined;
+  /** Tokens in requests left out of costUsd; undefined when every request with tokens is priced. */
+  unpricedTokens: number | undefined;
+  requestCosts: Array<number | undefined>;
+  requestCoverage: PricingCoverageStatus[];
+  warnings: string[];
+  assumptions: string[];
 }
 
 export function calculateRequestCostsUsd(requests: PricingRequestInput[], pricing: PricingTable, options?: RequestCostOptions): number | undefined {
@@ -298,7 +327,7 @@ export function pricingCoverageForModel(model: string, pricing: PricingTable, so
   return inheritedAcrossModels(model, resolution) ? "inherited" : "exact";
 }
 
-export function calculateRequestCosts(requests: PricingRequestInput[], pricing: PricingTable, options: RequestCostOptions = {}): { costUsd: number | undefined; requestCosts: Array<number | undefined>; requestCoverage: PricingCoverageStatus[]; warnings: string[]; assumptions: string[] } {
+export function calculateRequestCosts(requests: PricingRequestInput[], pricing: PricingTable, options: RequestCostOptions = {}): RequestCosts {
   const tables = new Map<string, PricingTable>();
   const resolutions = new Map<string, PricingResolution>();
   const warnings = new Set<string>();
@@ -306,6 +335,12 @@ export function calculateRequestCosts(requests: PricingRequestInput[], pricing: 
   const requestCoverage: PricingCoverageStatus[] = [];
   let total = 0;
   const requestCosts = requests.map((request) => {
+    // A total without a split has no billable buckets; $0 would be invented.
+    if (!hasTokenSplit(request) && requestTokens(request) > 0) {
+      warnings.add("partial_token_breakdown");
+      requestCoverage.push("unknown");
+      return undefined;
+    }
     // Provider-listed free models cost $0, unless the user priced this exact ID. Cache writes have no listed rate.
     if (isOpenCodeFreeRequest(request) && !isUsableModelPricing(pricing[request.model!] ?? pricing[normalizePricingModelId(request.model!)])) {
       const writes = (request.cacheCreationInputTokens ?? 0) + (request.cacheCreationInputTokens5m ?? 0) + (request.cacheCreationInputTokens1h ?? 0) + (request.cacheCreationInputTokens30m ?? 0) + (request.cacheCreationInputTokens12h ?? 0);
@@ -324,7 +359,7 @@ export function calculateRequestCosts(requests: PricingRequestInput[], pricing: 
     const tableKey = `${day ?? "current"}|${copilot}`;
     let table = tables.get(tableKey);
     if (!table) {
-      table = day ? pricingAtDate(pricing, day, request.sourceClient) : pricing;
+      table = day ? pricingAtDate(pricing, day, request.sourceClient) : currentPricing(pricing, options.now, request.sourceClient);
       tables.set(tableKey, table);
     }
     const resolutionKey = `${tableKey}|${request.model}`;
@@ -337,7 +372,7 @@ export function calculateRequestCosts(requests: PricingRequestInput[], pricing: 
     if (inherited && request.model && resolution?.sourceModel) assumptions.add(`inherited_pricing:${normalizePricingModelId(request.model)}:${normalizePricingModelId(resolution.sourceModel)}`);
     const context = requestContextPricing(request, table, resolution);
     if (context.assumption) assumptions.add(context.assumption);
-    const cost = context.pricing === undefined ? undefined : costFromModelPricing(request, context.pricing);
+    const cost = context.pricing === undefined ? undefined : costFromModelPricing(request, context.pricing, options.replay ? assumptions : undefined);
     if (cost !== undefined) total += cost;
     else if (request.model && resolution) {
       warnings.add(context.unknownContext ? "unknown_request_context" : `unknown_pricing_model:${normalizePricingModelId(request.model)}`);
@@ -345,8 +380,10 @@ export function calculateRequestCosts(requests: PricingRequestInput[], pricing: 
     requestCoverage.push(cost === undefined ? "unknown" : context.assumption ? "partial" : context.card && !isBundledRow(context.card, table[context.card]) ? "override" : inherited ? "inherited" : "exact");
     return cost;
   });
+  const unpricedTokens = requests.reduce((sum, request, index) => sum + (requestCosts[index] === undefined ? requestTokens(request) : 0), 0);
   return {
-    costUsd: requests.length && !warnings.size ? Number((total + Number.EPSILON).toFixed(6)) : undefined,
+    costUsd: requestCosts.some((cost) => cost !== undefined) ? Number((total + Number.EPSILON).toFixed(6)) : undefined,
+    unpricedTokens: unpricedTokens || undefined,
     requestCosts,
     requestCoverage,
     warnings: [...warnings],
@@ -468,7 +505,32 @@ function unroundedCostUsd(usage: CostUsage, pricing: PricingTable, requestInputT
   return costFromModelPricing(usage, modelPricing);
 }
 
-function costFromModelPricing(usage: CostUsage, modelPricing: ModelPricing | undefined): number | undefined {
+const CACHE_LIFETIMES = [
+  { ttl: "5m", rate: "cacheCreationInput5mPerMillion" },
+  { ttl: "30m", rate: "cacheCreationInput30mPerMillion" },
+  { ttl: "1h", rate: "cacheCreationInput1hPerMillion" },
+  { ttl: "12h", rate: "cacheCreationInput12hPerMillion" },
+] as const;
+
+/**
+ * Write rate for a request replayed on another provider's card: the same lifetime, else the shortest published one that lasts at
+ * least as long, else the longest there is. Cards without a write rate bill writes as plain input. Every substitution is recorded.
+ */
+function replayWriteRate(ttl: (typeof CACHE_LIFETIMES)[number]["ttl"], pricing: ModelPricing, assumptions: Set<string>): number {
+  const published = CACHE_LIFETIMES.filter(({ rate }) => (pricing[rate] ?? 0) > 0);
+  const recorded = CACHE_LIFETIMES.findIndex((lifetime) => lifetime.ttl === ttl);
+  const match = published.find((lifetime) => CACHE_LIFETIMES.indexOf(lifetime) >= recorded) ?? published.at(-1);
+  if (match) {
+    if (match.ttl !== ttl) assumptions.add(`cache_ttl:${ttl}:${match.ttl}`);
+    return pricing[match.rate]!;
+  }
+  const generic = firstPositiveRate(pricing.cacheCreationInputPerMillion);
+  assumptions.add(generic ? `cache_ttl:${ttl}:unspecified` : "cache_writes_at_input_rate");
+  return generic || pricing.inputPerMillion;
+}
+
+/** `replay` collects cache assumptions when the usage was recorded on another model. */
+function costFromModelPricing(usage: CostUsage, modelPricing: ModelPricing | undefined, replay?: Set<string>): number | undefined {
   if (!usage.model || !isUsableModelPricing(modelPricing)) {
     return undefined;
   }
@@ -489,13 +551,18 @@ function costFromModelPricing(usage: CostUsage, modelPricing: ModelPricing | und
   const cacheCreation30mRate = firstPositiveRate(modelPricing.cacheCreationInput30mPerMillion, modelPricing.cacheCreationInputPerMillion, modelPricing.inputPerMillion);
   const cacheCreation12hRate = firstPositiveRate(modelPricing.cacheCreationInput12hPerMillion, modelPricing.cacheCreationInputPerMillion, modelPricing.inputPerMillion);
   const reasoningRate = modelPricing.reasoningOutputPerMillion ?? modelPricing.outputPerMillion;
+  if (replay) {
+    if (usage.cachedInputTokens > 0 && modelPricing.cachedInputPerMillion === undefined) replay.add("cache_reads_at_input_rate");
+    if (unclassifiedCacheCreationInput > 0) replay.add(CACHE_LIFETIMES.some(({ rate }) => modelPricing[rate]) || modelPricing.cacheCreationInputPerMillion ? "cache_ttl:unrecorded:default" : "cache_writes_at_input_rate");
+  }
+  const writeRate = (tokens: number, ttl: (typeof CACHE_LIFETIMES)[number]["ttl"], rate: number) => (replay && tokens > 0 ? replayWriteRate(ttl, modelPricing, replay) : rate);
   const cost =
     (billableInput / 1_000_000) * modelPricing.inputPerMillion +
     (usage.cachedInputTokens / 1_000_000) * cachedRate +
-    (cacheCreationInput5m / 1_000_000) * cacheCreation5mRate +
-    (cacheCreationInput1h / 1_000_000) * cacheCreation1hRate +
-    (cacheCreationInput30m / 1_000_000) * cacheCreation30mRate +
-    (cacheCreationInput12h / 1_000_000) * cacheCreation12hRate +
+    (cacheCreationInput5m / 1_000_000) * writeRate(cacheCreationInput5m, "5m", cacheCreation5mRate) +
+    (cacheCreationInput1h / 1_000_000) * writeRate(cacheCreationInput1h, "1h", cacheCreation1hRate) +
+    (cacheCreationInput30m / 1_000_000) * writeRate(cacheCreationInput30m, "30m", cacheCreation30mRate) +
+    (cacheCreationInput12h / 1_000_000) * writeRate(cacheCreationInput12h, "12h", cacheCreation12hRate) +
     (unclassifiedCacheCreationInput / 1_000_000) * cacheCreationRate +
     (usage.outputTokens / 1_000_000) * modelPricing.outputPerMillion +
     (usage.reasoningTokens / 1_000_000) * reasoningRate;

@@ -592,7 +592,19 @@ describe("Claude speed-aware costs", () => {
   it("keeps cost unknown when a fast turn has no published rate", () => {
     const claudeHome = makeTempDir(); const project = path.join(claudeHome, "projects", "test"); fs.mkdirSync(project, { recursive: true });
     fs.writeFileSync(path.join(project, "unknown.jsonl"), JSON.stringify({ type: "assistant", timestamp: "2026-09-28T10:00:00Z", message: { role: "assistant", model: "claude-opus-5-6", usage: { input_tokens: 1000, output_tokens: 100, speed: "fast" } } }));
-    expect(scanClaude({ claudeHome, pricing: defaultPricing }).sessions[0]?.estimatedCostUsd).toBeUndefined();
+    // Opus 5.6 fast has a price on one Google Cloud platform only, and the transcript does not name the platform.
+    expect(scanClaude({ claudeHome, pricing: defaultPricing }).sessions[0]).toMatchObject({ estimatedCostUsd: undefined, warnings: expect.arrayContaining(["unknown_fast_mode_pricing"]) });
+    const saved = { ...defaultPricing, "claude-opus-5-6-fast-mode": defaultPricing["claude-opus-5-6-fast-mode-google-cloud"]! };
+    expect(scanClaude({ claudeHome, pricing: saved }).sessions[0]?.estimatedCostUsd).toBe(0.012);
+  });
+  it("keeps the Standard subtotal when only the fast turn has no published rate", () => {
+    const claudeHome = makeTempDir(); const project = path.join(claudeHome, "projects", "test"); fs.mkdirSync(project, { recursive: true });
+    const rows = ["standard", "fast"].map((speed, index) => ({ type: "assistant", uuid: `u-${index}`, sessionId: "partial-speed", timestamp: `2026-12-20T10:00:0${index}.000Z`, message: { id: `m-${index}`, role: "assistant", model: "claude-opus-5-6", usage: { input_tokens: 100_000, output_tokens: 1_000, speed } } }));
+    fs.writeFileSync(path.join(project, "partial.jsonl"), rows.map((row) => JSON.stringify(row)).join("\n"));
+    const session = scanClaude({ claudeHome, pricing: defaultPricing }).sessions[0];
+    expect(session).toMatchObject({ estimatedCostUsd: 0.42, unpricedTokens: 101_000, totalTokens: 202_000 });
+    expect(session?.warnings).toEqual(expect.arrayContaining(["unknown_pricing", "unknown_fast_mode_pricing"]));
+    expect(session?.modelUsage?.map((slice) => [slice.model, slice.estimatedCostUsd, slice.unpricedTokens])).toEqual([["claude-opus-5-6", 0.42, undefined], ["claude-opus-5-6-fast-mode", undefined, 101_000]]);
   });
 });
 

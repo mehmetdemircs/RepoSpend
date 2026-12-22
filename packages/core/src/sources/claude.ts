@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { normalizePricingModelId, type NormalizedUsage, type PricingRequest, PromptTimelineItem, RepoSpendConfig, SourceStatus } from "@repospend/types";
 import type { PricingTable } from "../pricing.js";
-import { priceRequests } from "./pricing-requests.js";
+import { priceRequests, pricingNotes } from "./pricing-requests.js";
 import { resolveRepoInfo } from "../repo.js";
 import type { SourceScanWindow } from "./index.js";
 
@@ -388,14 +388,14 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
     };
   });
   const estimate = hasTokenBreakdown ? priceRequests(requests, options.pricing) : undefined;
-  const cost = estimate?.costUsd;
   return {
     ...usage,
-    estimatedCostUsd: cost,
+    estimatedCostUsd: estimate?.costUsd,
+    unpricedTokens: estimate?.unpricedTokens,
     pricingRequests: hasTokenBreakdown ? requests : undefined,
     // Day/model segments are usually single-model; slices only add information when fast mode or models mix.
     modelUsage: estimate?.modelUsage && estimate.modelUsage.length > 1 ? estimate.modelUsage : undefined,
-    warnings: cost === undefined ? [...new Set([...usage.warnings, "unknown_pricing", ...(estimate?.warnings ?? []), ...(estimate?.assumptions ?? []), ...(estimate?.warnings.some((warning) => warning.startsWith("unknown_pricing_model:") && warning.includes("fast-mode")) ? ["unknown_fast_mode_pricing"] : [])])] : [...new Set([...usage.warnings, ...(estimate?.assumptions ?? [])])],
+    warnings: [...new Set([...usage.warnings, ...(estimate ? pricingNotes(estimate) : ["unknown_pricing"])])],
   };
 }
 

@@ -2,9 +2,9 @@ import { loadPricingTable, savePricingTable } from "./pricing-storage.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { normalizePricingModelId, resolvePricingForModel } from "@repospend/types";
+import { normalizePricingModelId, overduePricingNotices, resolvePricingForModel } from "@repospend/types";
 import { afterEach, describe, expect, it } from "vitest";
-import { calculateCostUsd, calculateRequestCosts, calculateRequestCostsUsd, defaultPricing, pricingAtDate, pricingContextRules, pricingCoverageForModel, pricingInfo, pricingOverrides, scheduledPricingChanges } from "./pricing.js";
+import { calculateCostUsd, calculateRequestCosts, calculateRequestCostsUsd, currentPricing, defaultPricing, pricingAtDate, pricingContextRules, pricingCoverageForModel, pricingInfo, pricingOverrides, scheduledPricingChanges } from "./pricing.js";
 import { normalizeAntigravityModel } from "./sources/antigravity.js";
 
 const tempDirs: string[] = [];
@@ -440,6 +440,36 @@ describe("Claude snapshot version matching", () => {
   });
 });
 
+describe("Opus 5.6 and Sonnet 5.6 pricing", () => {
+  const usage = (model: string) => ({ model, inputTokens: 1_400_000, cachedInputTokens: 200_000, cacheCreationInputTokens: 200_000, cacheCreationInputTokens5m: 100_000, cacheCreationInputTokens1h: 100_000, outputTokens: 300_000, reasoningTokens: 0 });
+
+  it.each([
+    ["claude-opus-5-6", 11.34], ["claude-opus-5.6", 11.34], ["claude-opus-5-6-20261215", 11.34], ["anthropic/claude-opus-5.6", 11.34], ["copilot/claude-opus-5.6", 11.34],
+    ["claude-sonnet-5-6", 5.67], ["claude-sonnet-5.6", 5.67], ["claude-sonnet-5-6-20261215", 5.67], ["copilot/claude-sonnet-5.6", 5.67],
+  ])("prices %s from its own Standard card", (model, cost) => {
+    const canonical = model.includes("opus") ? "claude-opus-5-6" : "claude-sonnet-5-6";
+    expect(resolvePricingForModel(model, defaultPricing).sourceModel).toBe(canonical);
+    expect(calculateCostUsd(usage(model), defaultPricing)).toBe(cost);
+    expect(calculateRequestCosts([usage(model)], defaultPricing)).toMatchObject({ requestCoverage: ["exact"], assumptions: [] });
+  });
+
+  it("never applies the Google Cloud fast card by itself, nor Opus 5.5 fast or Standard rates", () => {
+    for (const model of ["claude-opus-5-6-fast-mode", "claude-opus-5.6-fast-mode", "claude-opus-5-6-20261215-fast-mode", "claude-sonnet-5-6-fast-mode"]) {
+      expect(calculateRequestCosts([usage(model)], defaultPricing), model).toMatchObject({ costUsd: undefined, unpricedTokens: 1_700_000, requestCoverage: ["unknown"] });
+    }
+    const card = defaultPricing["claude-opus-5-6-fast-mode-google-cloud"]!;
+    expect(calculateCostUsd(usage("claude-opus-5-6-fast-mode-google-cloud"), defaultPricing)).toBe(22.68);
+    // Saving the rates under the recorded id opts in, for dated ids too.
+    expect(calculateRequestCosts([usage("claude-opus-5-6-20261215-fast-mode")], { ...defaultPricing, "claude-opus-5-6-fast-mode": card })).toMatchObject({ costUsd: 22.68, requestCoverage: ["override"] });
+  });
+
+  it("keeps saved 5.6 rates", () => {
+    const pricing = { ...defaultPricing, "claude-opus-5-6": { inputPerMillion: 1, outputPerMillion: 1 } };
+    expect(calculateRequestCosts([usage("claude-opus-5-6-20261215")], pricing)).toMatchObject({ costUsd: 1.7, requestCoverage: ["override"] });
+    expect(pricingOverrides(pricing)).toEqual({ "claude-opus-5-6": pricing["claude-opus-5-6"] });
+  });
+});
+
 describe("November model pricing", () => {
   it("prices Astra 6.2 from its own card and applies long-context tiers per request", () => {
     const request = { model: "gpt-6.2-astra", inputTokens: 272_001, cachedInputTokens: 200_000, outputTokens: 10_000, reasoningTokens: 0 };
@@ -470,6 +500,8 @@ describe("reviewed pricing dataset parity (docs/pricing-data.json)", () => {
   type Period = { from: string | null; to: string | null; rates: Rates; longContext?: Rates };
   type Dataset = {
     reviewedAt: string;
+    maxAgeDays: number;
+    rechecks: Array<{ id: string; on: string }>;
     models: Array<{ id: string; surface: "api" | "github-copilot"; contextThreshold: number | null; periods: Period[] }>;
     workloads: Array<{ id: string; model: string; date: string; requests: Array<Rates & { count: number }>; expectedUsd: number }>;
   };
@@ -501,6 +533,8 @@ describe("reviewed pricing dataset parity (docs/pricing-data.json)", () => {
     }
     // The current default is the reviewed snapshot.
     expect(pricingInfo.updatedAt).toBe(dataset.reviewedAt);
+    expect(pricingInfo.maxAgeDays).toBe(dataset.maxAgeDays);
+    expect(pricingInfo.rechecks.map(({ id, on }) => ({ id, on }))).toEqual(dataset.rechecks.map(({ id, on }) => ({ id, on })));
   });
 
   it("prices the shared golden workloads to the same totals as the website calculator", () => {
@@ -537,7 +571,7 @@ describe("0.2.0 pricing: current default, history, Copilot cards and coverage", 
     expect(resolvePricingForModel("openai/gpt-6.3-astra", defaultPricing).sourceModel).toBe("gpt-6.3-astra");
   });
 
-  it("keeps the reviewed snapshot as the default and lists scheduled changes instead of switching", () => {
+  it("keeps the reviewed snapshot as the default table and lists scheduled changes", () => {
     expect(defaultPricing["gemini-4-argon"]?.inputPerMillion).toBe(4);
     expect(defaultPricing["gemini-4-neon"]?.cacheCreationInput5mPerMillion).toBeUndefined();
     expect(scheduledPricingChanges.map((change) => `${change.model}@${change.from}`)).toEqual([
@@ -552,7 +586,30 @@ describe("0.2.0 pricing: current default, history, Copilot cards and coverage", 
     expect(calculateRequestCostsUsd([usage], defaultPricing, { historical: true })).toBe(0.345);
     expect(calculateRequestCostsUsd([{ ...usage, timestamp: "2027-01-11T23:59:59Z" }], defaultPricing, { historical: true })).toBe(0.315);
     expect(calculateRequestCostsUsd([{ ...usage, sourceClient: "copilot" as const }], defaultPricing, { historical: true })).toBe(0.315);
-    expect(calculateRequestCostsUsd([usage], defaultPricing)).toBe(0.315);
+  });
+
+  it("switches current rates to scheduled changes on their start date, except for Copilot, overrides and past requests", () => {
+    const usage = { model: "gemini-4-neon", inputTokens: 100_000, cachedInputTokens: 0, cacheCreationInputTokens: 40_000, outputTokens: 1_000, reasoningTokens: 0, timestamp: "2026-12-20T00:00:00Z" };
+    const [before, after] = [new Date("2027-01-11T23:59:59Z"), new Date("2027-01-12T00:00:00Z")];
+    expect(calculateRequestCostsUsd([usage], defaultPricing, { now: before })).toBe(0.315);
+    expect(calculateRequestCostsUsd([usage], defaultPricing, { now: after })).toBe(0.345);
+    // A December request keeps December rates in historical mode, whatever today is.
+    expect(calculateRequestCostsUsd([usage], defaultPricing, { now: after, historical: true })).toBe(0.315);
+    expect(calculateRequestCostsUsd([{ ...usage, sourceClient: "copilot" as const }], defaultPricing, { now: after })).toBe(0.315);
+    const custom = { ...defaultPricing, "gemini-4-neon": { inputPerMillion: 1, outputPerMillion: 1 } };
+    expect(calculateRequestCostsUsd([usage], custom, { now: after })).toBe(0.101);
+    // GitHub Copilot's own dated change does apply, and a clock before the review reads the reviewed snapshot.
+    expect(currentPricing(defaultPricing, new Date("2027-05-17T00:00:00Z"), "copilot")["mai-code-2"]?.inputPerMillion).toBe(1);
+    expect(currentPricing(defaultPricing, new Date("2026-11-01T00:00:00Z"))["gpt-5.6-sol"]?.inputPerMillion).toBe(5);
+    // Settings shows the dated table; saving it back must not turn scheduled rows into custom ones.
+    expect(pricingOverrides(currentPricing(custom, after))).toEqual({ "gemini-4-neon": custom["gemini-4-neon"] });
+  });
+
+  it("says when the bundled review is overdue, offline", () => {
+    expect(overduePricingNotices(pricingInfo, new Date("2026-12-31T12:00:00Z"))).toEqual([]);
+    expect(overduePricingNotices(pricingInfo, new Date("2027-01-01T00:00:00Z"))).toEqual([expect.stringContaining("Due for review since 2027-01-01: GitHub Copilot Gemini")]);
+    expect(overduePricingNotices({ ...pricingInfo, rechecks: [] }, new Date("2027-02-05T23:00:00Z"))).toEqual([]);
+    expect(overduePricingNotices({ ...pricingInfo, rechecks: [] }, new Date("2027-02-06T00:00:00Z"))).toEqual([expect.stringContaining("46 days ago")]);
   });
 
   it("selects GitHub Copilot cards and thresholds by source without changing direct API rows", () => {

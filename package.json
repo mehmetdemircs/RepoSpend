@@ -1,6 +1,6 @@
 {
   "name": "repospend",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Track AI coding tokens and estimated costs by Git repository, agent and model. Local dashboard for Codex, Claude Code, Copilot, Gemini CLI, Antigravity and OpenCode.",
   "license": "Apache-2.0",
   "author": "Mehmet Mustafa Demir",

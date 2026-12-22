@@ -1,8 +1,10 @@
-import type { PricingRequest, SessionModelUsage } from "@repospend/types";
+import { requestTokens, type PricingRequest, type SessionModelUsage } from "@repospend/types";
 import { calculateRequestCosts, type PricingTable } from "../pricing.js";
 
 export interface PricedRequests {
+  /** Known subtotal; unpricedTokens says what it leaves out. */
   costUsd: number | undefined;
+  unpricedTokens: number | undefined;
   warnings: string[];
   assumptions: string[];
   /** Per-model slices; undefined when there are no requests. */
@@ -12,7 +14,14 @@ export interface PricedRequests {
 /** Prices normalized requests individually and rolls them up into per-model slices. */
 export function priceRequests(requests: PricingRequest[], pricing: PricingTable): PricedRequests {
   const result = calculateRequestCosts(requests, pricing);
-  return { costUsd: result.costUsd, warnings: result.warnings, assumptions: result.assumptions, modelUsage: buildSessionModelUsage(requests, result.requestCosts) };
+  return { costUsd: result.costUsd, unpricedTokens: result.unpricedTokens, warnings: result.warnings, assumptions: result.assumptions, modelUsage: buildSessionModelUsage(requests, result.requestCosts) };
+}
+
+/** Session warnings for request pricing: every gap, also when a subtotal is known, then the assumptions. */
+export function pricingNotes(priced: PricedRequests): string[] {
+  const incomplete = priced.costUsd === undefined || priced.unpricedTokens !== undefined;
+  const fastMode = priced.warnings.some((warning) => warning.startsWith("unknown_pricing_model:") && warning.includes("fast-mode"));
+  return [...(incomplete ? ["unknown_pricing", ...priced.warnings, ...(fastMode ? ["unknown_fast_mode_pricing"] : [])] : []), ...priced.assumptions];
 }
 
 export function buildSessionModelUsage(requests: PricingRequest[], requestCosts: Array<number | undefined>): SessionModelUsage[] | undefined {
@@ -28,7 +37,7 @@ export function buildSessionModelUsage(requests: PricingRequest[], requestCosts:
       outputTokens: 0,
       reasoningTokens: 0,
       totalTokens: 0,
-      estimatedCostUsd: 0 as number | undefined,
+      estimatedCostUsd: undefined as number | undefined,
     };
     entry.requestCount += 1;
     entry.inputTokens += request.inputTokens;
@@ -40,9 +49,11 @@ export function buildSessionModelUsage(requests: PricingRequest[], requestCosts:
     }
     entry.outputTokens += request.outputTokens;
     entry.reasoningTokens += request.reasoningTokens;
-    entry.totalTokens += request.inputTokens + request.outputTokens + request.reasoningTokens;
+    const tokens = requestTokens(request);
+    entry.totalTokens += tokens;
     const requestCost = requestCosts[index];
-    entry.estimatedCostUsd = requestCost === undefined || entry.estimatedCostUsd === undefined ? undefined : Number((entry.estimatedCostUsd + requestCost).toFixed(6));
+    if (requestCost !== undefined) entry.estimatedCostUsd = Number(((entry.estimatedCostUsd ?? 0) + requestCost).toFixed(6));
+    else if (tokens > 0) entry.unpricedTokens = (entry.unpricedTokens ?? 0) + tokens;
     groups.set(request.model, entry);
   });
   return [...groups.values()];

@@ -42,6 +42,18 @@ describe("data confidence", () => {
     ]);
   });
 
+  it("reports partly priced sessions apart from priced and unpriced ones", () => {
+    const report = buildDataConfidence({
+      sources: [{ id: "codex", label: "Codex", available: true, paths: [], warnings: [] }],
+      sourceStats: [],
+      sessions: [usage({ id: "full" }), usage({ id: "partial", unpricedTokens: 5 }), usage({ id: "none", estimatedCostUsd: undefined })],
+      scan: { rawSessionCount: 3, parseFailureCount: 0 },
+    });
+
+    expect(report).toMatchObject({ pricedTokenSessions: 1, partlyPricedSessions: 1, unpricedTokenSessions: 1 });
+    expect(report.issues.find((issue) => issue.id === "partly-priced-sessions")?.affectedSessionIds).toEqual(["partial"]);
+  });
+
   it("does not treat a verified repo with unknown in its name as unverified", () => {
     const report = buildDataConfidence({
       sources: [{ id: "codex", label: "Codex", available: true, paths: [], warnings: [] }],

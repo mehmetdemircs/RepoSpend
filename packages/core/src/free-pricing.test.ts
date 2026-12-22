@@ -51,9 +51,10 @@ describe("OpenCode free models", () => {
       expect(result.requestCoverage).toEqual(["unknown"]);
       expect(result.warnings[0]).toMatch(/^unknown_pricing_model:/);
     }
-    // A paid unknown request in the same session stays unknown; free requests never mask it.
+    // A paid unknown request in the same session stays a visible gap; free requests never mask it.
     const mixed = calculateRequestCosts([free(), free({ provider: "openrouter" })], defaultPricing);
-    expect(mixed.costUsd).toBeUndefined();
+    expect(mixed.costUsd).toBe(0);
+    expect(mixed.unpricedTokens).toBeGreaterThan(0);
     expect(mixed.requestCosts).toEqual([0, undefined]);
   });
 

@@ -35,8 +35,9 @@ describe("Copilot adapter", () => {
     const rows = ["unknown-auxiliary-model", "claude-haiku-5-5"].map((model, index) => ({ type: "span", traceId: `trace-${index}`, spanId: `span-${index}`, name: `chat ${model}`, attributes: { "gen_ai.operation.name": "chat", "gen_ai.conversation.id": "mixed", "gen_ai.response.model": model, "gen_ai.usage.input_tokens": 100, "gen_ai.usage.output_tokens": 1 } }));
     fs.writeFileSync(path.join(copilotHome, "otel", "mixed.jsonl"), rows.map((row) => JSON.stringify(row)).join("\n"));
     const result = scanCopilot({ copilotHome, codeUserRoots: [], pricing: defaultPricing });
-    expect(result.sessions[0]?.estimatedCostUsd).toBeUndefined();
-    expect(result.sessions[0]?.warnings).toContain("unknown_pricing_model:unknown-auxiliary-model");
+    // The Haiku request keeps its price; the other 101 tokens are reported as the gap.
+    expect(result.sessions[0]).toMatchObject({ estimatedCostUsd: 0.000011, unpricedTokens: 101 });
+    expect(result.sessions[0]?.warnings).toEqual(expect.arrayContaining(["unknown_pricing", "unknown_pricing_model:unknown-auxiliary-model"]));
   });
 
   it.each(["auto", "copilot/auto"])("prices %s inference records using the recovered VS Code model", (model) => {
@@ -53,12 +54,15 @@ describe("Copilot adapter", () => {
     expect(result.sessions[0]?.estimatedCostUsd).toBe(0.00029);
   });
 
-  it.each([undefined, -1, "unknown", 50_000])("keeps mixed Haiku sessions unknown when an inference has invalid input %s", (input) => {
+  it.each([undefined, -1, "unknown", 50_000])("keeps the known Haiku subtotal and flags the gap when an inference has invalid input %s", (input) => {
     const copilotHome = makeTempDir();
     fs.mkdirSync(path.join(copilotHome, "otel"));
     const records = [100_000, input].map((count, index) => ({ type: "span", traceId: `trace-${index}`, spanId: `span-${index}`, name: "chat claude-haiku-5.5", attributes: { "gen_ai.operation.name": "chat", "gen_ai.conversation.id": "partial", "gen_ai.response.model": "claude-haiku-5.5", "gen_ai.usage.input_tokens": count, "gen_ai.usage.cache_read.input_tokens": 95_000, "gen_ai.usage.output_tokens": 1_000 } }));
     fs.writeFileSync(path.join(copilotHome, "otel", "usage.jsonl"), records.map((row) => JSON.stringify(row)).join("\n"));
-    expect(scanCopilot({ copilotHome, codeUserRoots: [], pricing: defaultPricing }).sessions[0]?.estimatedCostUsd).toBeUndefined();
+    const session = scanCopilot({ copilotHome, codeUserRoots: [], pricing: defaultPricing }).sessions[0];
+    expect(session?.estimatedCostUsd).toBe(0.00195);
+    expect(session?.unpricedTokens).toBeGreaterThanOrEqual(1_000);
+    expect(session?.warnings).toEqual(expect.arrayContaining(["unknown_pricing", "unknown_request_context"]));
   });
 
   it("prices Haiku per inference instead of applying the tier to session totals", () => {

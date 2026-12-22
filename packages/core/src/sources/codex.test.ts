@@ -5,6 +5,10 @@ import { DatabaseSync as Database } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { defaultPricing } from "../pricing.js";
 import { scanCodex } from "./codex.js";
+import { buildCostAnalysis } from "../analysis.js";
+import { toCsv, toJson } from "../aggregate.js";
+import { buildDashboardSnapshot } from "../dashboard.js";
+import { filterUsage } from "../filters.js";
 
 const tempDirs: string[] = [];
 let previousRepoSpendHome: string | undefined;
@@ -616,6 +620,69 @@ describe("Codex adapter", () => {
       expect.objectContaining({ model: "gpt-6-astra", requestInputTokens: 100_000, timestamp: "2026-11-02T10:00:00.000Z", sourceClient: "codex" }),
       expect.objectContaining({ model: "gpt-6-sol", requestInputTokens: 100_000, timestamp: undefined, sourceClient: "codex" }),
     ]);
+  });
+
+  describe("turns that logged only a token total", () => {
+    const turn = (timestamp: string, last: object) => ({ type: "event_msg", timestamp, payload: { type: "token_count", info: { last_token_usage: last } } });
+    const split = (tokens: number) => ({ input_tokens: tokens, output_tokens: 0, total_tokens: tokens });
+    const scan = (...turns: object[]) => {
+      const codexHome = makeTempDir();
+      const sessionsDir = path.join(codexHome, "sessions");
+      fs.mkdirSync(sessionsDir, { recursive: true });
+      fs.writeFileSync(path.join(sessionsDir, "rollout-mixed-turns.jsonl"), [
+        { type: "session_meta", timestamp: "2026-12-03T09:59:00.000Z", payload: { id: "mixed-turns", timestamp: "2026-12-03T09:59:00.000Z", cwd: "/tmp/demo", model: "gpt-6.2-astra" } },
+        ...turns,
+      ].map((record) => JSON.stringify(record)).join("\n"));
+      return scanCodex({ codexHome, pricing: defaultPricing }).sessions;
+    };
+    const lastWeek = "2026-12-03T10:00:00.000Z", thisWeek = "2026-12-10T10:00:00.000Z";
+    const analyze = (sessions: ReturnType<typeof scan>) => buildCostAnalysis({ sessions, pricing: defaultPricing, now: new Date("2026-12-12T00:00:00.000Z") });
+
+    it("keeps them unpriced in the session, dashboard, date filters, Cost lab and both weeks", () => {
+      const sessions = scan(turn(lastWeek, split(100_000)), turn(lastWeek.replace(":00:", ":05:"), { total_tokens: 7_000 }), turn(thisWeek, split(100_000)), turn(thisWeek.replace(":00:", ":05:"), { total_tokens: 5_000 }));
+      expect(sessions[0]).toMatchObject({ totalTokens: 212_000, inputTokens: 200_000, estimatedCostUsd: 1.6, unpricedTokens: 12_000 });
+      expect(sessions[0]?.modelUsage).toEqual([expect.objectContaining({ requestCount: 4, totalTokens: 212_000, unpricedTokens: 12_000 })]);
+      expect(sessions[0]?.warnings).toEqual(expect.arrayContaining(["unknown_pricing", "partial_token_breakdown"]));
+      expect(sessions[0]?.warnings).not.toContain("missing_token_breakdown");
+
+      const snapshot = buildDashboardSnapshot({ sources: [], sourceStats: [], sessions, pricing: defaultPricing });
+      expect(snapshot.summary).toMatchObject({ totalTokens: 212_000, estimatedCostUsd: 1.6, unpricedTokens: 12_000, partialCostSessions: 1 });
+      expect(snapshot.models[0]).toMatchObject({ totalTokens: 212_000, unpricedTokens: 12_000 });
+      expect(snapshot.agentActivity?.[0]?.efforts[0]).toMatchObject({ requests: 4, tokens: 212_000 });
+      expect(snapshot.days.map((day) => [day.id, day.totalTokens, day.estimatedCostUsd, day.unpricedTokens]).sort()).toEqual([["2026-12-03", 107_000, 0.8, 7_000], ["2026-12-10", 105_000, 0.8, 5_000]]);
+      expect(filterUsage(sessions, { from: "2026-12-10", to: "2026-12-10", model: "gpt-6.2-astra" }, defaultPricing)[0]).toMatchObject({ totalTokens: 105_000, estimatedCostUsd: 0.8, unpricedTokens: 5_000 });
+
+      const { totals, coverage, weekly } = analyze(sessions);
+      expect(totals).toMatchObject({ totalTokens: 212_000, knownCostUsd: 1.6, pricedRequests: 2, unpricedRequests: 2 });
+      expect(coverage.rows[0]).toMatchObject({ status: "mixed", totalTokens: 212_000 });
+      expect(weekly.previous).toMatchObject({ totalTokens: 107_000, knownCostUsd: 0.8, coverage: { exact: 1, unknown: 1 } });
+      expect(weekly.current).toMatchObject({ totalTokens: 105_000, knownCostUsd: 0.8, coverage: { exact: 1, unknown: 1 } });
+      expect([weekly, ...weekly.byModel, ...weekly.byRepo, ...weekly.bySource].map((row) => row.deltaUsd)).toEqual([undefined, undefined, undefined, undefined]);
+    });
+
+    it("drops the gap and its warnings when a date filter keeps only itemized turns", () => {
+      const sessions = scan(turn(lastWeek, { total_tokens: 7_000 }), turn(thisWeek, split(100_000)));
+      const [kept] = filterUsage(sessions, { from: "2026-12-10", to: "2026-12-10" }, defaultPricing);
+      expect(kept).toMatchObject({ totalTokens: 100_000, estimatedCostUsd: 0.8, unpricedTokens: undefined });
+      expect(kept?.warnings).not.toContain("partial_token_breakdown");
+      expect(kept?.warnings).not.toContain("unknown_pricing");
+    });
+
+    it("splits an all-total transcript by day and exports its gap", () => {
+      const sessions = scan(turn(lastWeek, { total_tokens: 7_000 }), turn(thisWeek, { total_tokens: 5_000 }));
+      expect(sessions[0]).toMatchObject({ totalTokens: 12_000, estimatedCostUsd: undefined });
+      expect(sessions[0]?.warnings).toContain("missing_token_breakdown");
+      const { weekly } = analyze(sessions);
+      expect([weekly.previous.totalTokens, weekly.current.totalTokens, weekly.deltaUsd]).toEqual([7_000, 5_000, undefined]);
+      expect(weekly.current).toMatchObject({ pricedRequests: 0, unpricedRequests: 1, missingUsageSessions: 0 });
+      // Raw scan sessions still carry request data; the export must drop it and keep everything else.
+      expect(sessions[0]?.pricingRequests).toHaveLength(2);
+      const [exported] = JSON.parse(toJson(sessions));
+      expect(exported).not.toHaveProperty("pricingRequests");
+      expect(exported).toEqual(JSON.parse(JSON.stringify({ ...sessions[0], pricingRequests: undefined, unpricedTokens: 12_000 })));
+      expect(sessions[0]?.pricingRequests).toHaveLength(2);
+      expect(toCsv(sessions)).toContain(",,12000,0,12000,");
+    });
   });
 
   it("prices nested cache-write usage at the request level", () => {
