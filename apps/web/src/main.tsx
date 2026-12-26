@@ -5,7 +5,7 @@ import { Capacity, CapacityStrip, SubscriptionPolicy, Efficiency, Reductions } f
 import { BatteryMedium, Gauge } from "lucide-react";
 import ReactDOM from "react-dom/client";
 import { AppWindow, ArrowDownUp, Blocks, Bot, BrainCircuit, Calculator, ChartNoAxesCombined, CircleDollarSign, Code2, Columns3, Command, Copy, Cpu, Database, Download, ExternalLink, Filter, FlaskConical, FolderGit2, FolderOpen, Github, GitBranch, Info, LayoutDashboard, LayoutPanelTop, MonitorCog, PanelLeftClose, PanelLeftOpen, RefreshCw, Rocket, Search, Settings, Sparkles, SquareTerminal, Terminal, TriangleAlert, X } from "lucide-react";
-import { isPartlyPriced, overduePricingNotices, resolvePricingForModel, unpricedTokensOf, type DashboardFilterOptions } from "@repospend/types";
+import { isLocalCommandSession, isLocalZeroPricing, isPartlyPriced, overduePricingNotices, resolvePricingForModel, unpricedTokensOf, type DashboardFilterOptions } from "@repospend/types";
 import {
   Bar,
   BarChart,
@@ -80,6 +80,8 @@ import { compactNumber, count, countExact, currencyCompact, formatDateTime, form
 import { newestSnapshot, REPORT_FRESH_MS } from "./report-cache";
 import { buildUrlPath, buildUrlSearch, parseUrlState } from "./url-state";
 import { CostLabPage } from "./cost-lab";
+import { costLabChoiceKey, usePreparedReports } from "./reports";
+import { useCapacityChecks } from "./capacity-store";
 import {
   buildGroupPickerOptions,
   buildSourcePickerOptions,
@@ -124,6 +126,11 @@ import {
   polishCostLanguage,
   pricingMissing,
   pricingFree,
+  localZeroKeysFromWarnings,
+  longContextCardLabel,
+  zeroRateProviders,
+  isLocalProvider,
+  pricingRowUsage,
   freeModelsFromWarnings,
   pricingEditModel,
   changedPricingModels,
@@ -312,6 +319,8 @@ function App() {
   // Efficiency's filter choices expire with its report (one minute) and are refetched on the next visit.
   const lightOptions = newestSnapshot(filterOptionsData && optionsSnapshot, shellData && shell);
   const fresh = (at: number | undefined) => at !== undefined && Date.now() - at < REPORT_FRESH_MS;
+  const queryStop = useScopeAbort(`${refreshNonce}:${query}`);
+  const optionsStop = useScopeAbort(`${refreshNonce}:${filterOptionsQuery}`);
   React.useEffect(() => {
     if (!lightView) return;
     // Another page's dashboard error does not apply here; a failed rescan still reports below.
@@ -319,7 +328,7 @@ function App() {
     setError(null);
     if (!lightOptions.stale) return;
     let live = true;
-    fetchJson<DashboardFilterOptions>(`/api/dashboard?${filterOptionsQuery ? filterOptionsQuery + "&" : ""}optionsOnly=1`)
+    fetchJson<DashboardFilterOptions>(`/api/dashboard?${filterOptionsQuery ? filterOptionsQuery + "&" : ""}optionsOnly=1`, optionsStop.current.signal)
       .then(options => { if (live) setShell({query:filterOptionsQuery, nonce:refreshNonce, data:options, at:Date.now()}); })
       .catch(() => { /* Filters keep their selected values; the report shows its own errors. */ });
     return () => { live = false; };
@@ -334,7 +343,8 @@ function App() {
     let mounted = true;
     setLoading(true);
     setError(null);
-    fetchJson<ApiData>(`/api/dashboard?${query}`)
+    const { signal } = queryStop.current;
+    fetchJson<ApiData>(`/api/dashboard?${query}`, signal)
       .then(withRepoSessions)
       .then((dashboard) => {
         if (!mounted) return;
@@ -342,7 +352,7 @@ function App() {
         setData(dashboard);
         if (query === filterOptionsQuery) setOptionsSnapshot({query:filterOptionsQuery,data:dashboard,at:Date.now()});
         else if (!filterOptionsData) {
-          void fetchJson<ApiData>(`/api/dashboard${filterOptionsQuery ? `?${filterOptionsQuery}` : ""}`)
+          void fetchJson<ApiData>(`/api/dashboard${filterOptionsQuery ? `?${filterOptionsQuery}` : ""}`, signal)
             .then(withRepoSessions)
             .then((optionDashboard) => {
               if (mounted) setOptionsSnapshot({query:filterOptionsQuery,data:optionDashboard,at:Date.now()});
@@ -362,6 +372,10 @@ function App() {
       mounted = false;
     };
   }, [filterOptionsQuery, query, refreshNonce, standalone, lightView]);
+
+  useCapacityChecks(refreshNonce);
+  const viewSettled = standalone || lightView || (!loading && !error && loaded.current?.query === query && loaded.current.nonce === refreshNonce);
+  usePreparedReports({ query, generation: refreshNonce, ready: viewSettled, view: activeView });
 
   React.useEffect(() => {
     const repoSource = filterOptionsData ?? data;
@@ -480,9 +494,10 @@ function App() {
     const key = { query, nonce: refreshNonce };
     // Expired results stay searchable while they reload.
     setSearchResults({ ...searchReady, ...key, status: "loading" });
-    fetchJson<ApiData>(`/api/dashboard?${query}`)
+    const { signal } = queryStop.current;
+    fetchJson<ApiData>(`/api/dashboard?${query}`, signal)
       .then((dashboard) => setSearchResults((current) => current?.query === key.query && current.nonce === key.nonce ? { ...key, data: { repos: dashboard.repos, models: dashboard.models, sessions: dashboard.sessions }, at: Date.now() } : current))
-      .catch(() => setSearchResults((current) => current?.query === key.query && current.nonce === key.nonce ? { ...current, status: "error" } : current));
+      .catch(() => setSearchResults((current) => current?.query === key.query && current.nonce === key.nonce ? signal.aborted ? null : { ...current, status: "error" } : current));
   }, [query, refreshNonce, searchReady]);
 
   const navigateToView = React.useCallback((view: ViewKey) => {
@@ -667,7 +682,7 @@ function App() {
             }}
           />
         ) : null}
-        {!standalone && !lightView && !error && loading ? data ? <p className="scope-note" role="status">Updating local usage… Previous results remain visible.</p> : <LoadingState compact={false} data={null} /> : null}
+        {!standalone && !lightView && !error && loading && (data || activeView !== "costLab") ? data ? <p className="scope-note" role="status">Updating local usage… Previous results remain visible.</p> : <LoadingState compact={false} data={null} /> : null}
 
         {!standalone && error ? <ErrorState message={error} onRetry={rescanLocalLogs} /> : null}
         {!error && activeView === "dashboard" && !loading && data && data.sessions.length === 0 ? (
@@ -743,6 +758,7 @@ function App() {
                 window.localStorage.removeItem(preferenceKey("repospend.charts"));
                 window.localStorage.removeItem(preferenceKey("repospend.columns"));
                 window.localStorage.removeItem(preferenceKey("repospend.columns.v2"));
+                window.localStorage.removeItem(costLabChoiceKey);
               } catch {
                 // Local browser preferences are optional.
               }
@@ -768,7 +784,7 @@ function App() {
         {!error && data && activeView === "insights" ? <InsightsPage data={data} onNavigate={navigateToView} onReviewUnpricedSessions={() => openSessionsWithSearch("cannot be priced")} onOpenSessionsWithSearch={openSessionsWithSearch} /> : null}
 
         {!error && data && (["agents", "repos", "repoDetail", "models", "sessions", "sessionDetail"].includes(activeView)) &&
-          <div className="mt-4"><CapacityStrip key={refreshNonce} onOpen={()=>navigateToView("capacity")} /></div>}
+          <div className="mt-4"><CapacityStrip onOpen={()=>navigateToView("capacity")} /></div>}
 
         {!error && data && (activeView==="sessions" || (activeView==="sessionDetail" && origin.current?.view==="sessions")) ? (
           <div hidden={activeView!=="sessions"}><SessionsPage
@@ -815,28 +831,38 @@ function App() {
           />
         ) : null}
 
-        {!error && data && activeView === "costLab" ? <CostLabPage initialSection={labSection} activity={loading ? [] : data.agentActivity ?? []} query={query} refreshKey={refreshNonce} onOpenSession={openSession} /> : null}
+        {/* Cost lab has its own report, so it never waits for the dashboard. Only the Value Index counts need it. */}
+        {activeView === "costLab" ? <CostLabPage initialSection={labSection} activity={data && dataMatchesScope ? data.agentActivity ?? [] : null} query={query} refreshKey={refreshNonce} onOpenSession={openSession} /> : null}
 
         {!error && data && activeView === "commands" ? <AgentFrictionPage data={data} onOpenRepo={openRepo} onOpenSession={openSession} displaySettings={displaySettings} setDisplaySettings={updateDisplaySettings} /> : null}
 
-        {activeView === "capacity" && <Capacity key={refreshNonce} />}
+        {activeView === "capacity" && <Capacity />}
         {activeView === "efficiency" && <Efficiency onOpenSession={openSession} generation={refreshNonce} query={query} />}
         {activeView === "rtk" && <>
-          <Reductions onRepo={repo=>setFilters(current=>({...current,repo:[repo]}))} onRefresh={refetchDashboard} key={query+":"+refreshNonce} query={query} unavailable={<RtkInstallGuide />} />
+          <Reductions onRepo={repo=>setFilters(current=>({...current,repo:[repo]}))} onRefresh={refetchDashboard} generation={refreshNonce} query={query} unavailable={<RtkInstallGuide />} />
           <GlobalRtk displaySettings={displaySettings} />
         </>}
 
         {!error && data && data.sessions.length > 0 && activeView === "dashboard" ? (
           <div className="mt-4 space-y-4">
             <OverviewKpis data={data} onOpenRepo={openRepo} />
-            <div className="review-controls text-sm">
+            {publicDemo ? <nav aria-label="Demo journeys" className="review-controls text-sm">
+              <strong>Try this week</strong>
+              <a className="text-button" href="/repos/demo/middle-earth/one-ring-infra">Trace a repo to its sessions →</a>
+              <button className="text-button" onClick={() => navigateToView("costLab")}>Compare rates in Cost lab →</button>
+              <button className="text-button" onClick={() => navigateToView("capacity")}>Check resets in Capacity →</button>
+              <button className="text-button" onClick={() => {
+                navigateToView("costLab");
+                setLabSection("Weekly changes");
+              }}>Preview a Weekly report →</button>
+            </nav> : <div className="review-controls text-sm">
               <span>Start with a repository, then open a session to see what drove its usage.</span>
               {["Weekly changes","Value Index"].map(name=><button key={name} className="text-button" onClick={()=>{
                 navigateToView("costLab"); setLabSection(name);
               }}>{name === "Weekly changes" ? "Weekly report →" : "Compare model value →"}</button>)}
-            </div>
+            </div>}
             {!loading && <ComparePeriod key={query+":"+refreshNonce} data={data} query={query} filters={filters}/>}
-            <CapacityStrip key={refreshNonce} onOpen={()=>navigateToView("capacity")} />
+            <CapacityStrip onOpen={()=>navigateToView("capacity")} />
             <div className="panel chart-options">
               <div className="display-control-row">
                 <Select
@@ -1511,8 +1537,8 @@ function DataHealthCard({ data, onOpenSettings }: { data: ApiData; onOpenSetting
       </div>
       <div className="data-health-grid">
         <MiniStat label="Data confidence" value={`${confidence.label} (${confidence.score}/100)`} />
-        <MiniStat label="Token coverage" value={<PercentValue value={confidence.tokenDataPct} />} />
-        <MiniStat label="Pricing coverage" value={<PercentValue value={confidence.pricingCoveragePct} />} />
+        <MiniStat label="Token coverage" value={confidence.sessionCount ? <PercentValue value={confidence.tokenDataPct} /> : "No sessions"} />
+        <MiniStat label="Pricing coverage" value={confidence.sessionCount ? <PercentValue value={confidence.pricingCoveragePct} /> : "No sessions"} />
         <MiniStat label="Sessions scanned" value={<CountValue value={data.scan.sessionFileCount} noun="file" />} />
         <MiniStat label="Repos / folders discovered" value={<CountValue value={data.scan.repoCount} noun="item" />} />
         <MiniStat label="Parser issues" value={data.scan.parseFailureCount ? <CountValue value={data.scan.parseFailureCount} noun="issue" /> : "No parser issues found"} />
@@ -2660,6 +2686,9 @@ function repoWarningDetail(warning: string): RepoWarningDetail {
   if (normalized.startsWith("free_model:")) {
     return { ...fallback, title: "Free model", category: "pricing", categoryLabel: "Pricing note", actionLabel: "Pricing review" };
   }
+  if (normalized.startsWith("local_zero:")) {
+    return { ...fallback, title: "Local $0 rate", category: "pricing", categoryLabel: "Pricing note", actionLabel: "Pricing review" };
+  }
   if (normalized.startsWith("inherited_pricing:")) {
     return { ...fallback, title: "Inherited rate", category: "pricing", categoryLabel: "Pricing assumption", actionLabel: "Pricing review" };
   }
@@ -2692,6 +2721,9 @@ function repoWarningDetail(warning: string): RepoWarningDetail {
   }
   if (normalizedText === "missing token breakdown") {
     return { key: warning, title: "Missing token breakdowns", detail: "Some local session records do not include enough detail to split tokens by input, cache, output, or reasoning.", category: "data", categoryLabel: "Data caveat", tone: "warning", actionLabel: "Session review" };
+  }
+  if (normalizedText === "claude local commands only") {
+    return { ...fallback, title: "Local commands only", actionLabel: "Nothing to fix" };
   }
   if (normalizedText === "claude synthetic zero usage") {
     return { key: warning, title: "Claude synthetic usage marker", detail: "Claude only persisted a local zero-usage placeholder, so RepoSpend cannot recover real model or token counts for those sessions.", category: "data", categoryLabel: "Data caveat", tone: "warning", actionLabel: "No local fix" };
@@ -3376,11 +3408,13 @@ function cacheReuseLabel(session: Session): string {
 
 function cacheReuseDetail(session: Session): string {
   const rate = session.inputTokens ? session.cachedInputTokens / session.inputTokens : 0;
+  if (isLocalCommandSession(session)) return "No model request ran in this session, so there is no cache use to measure.";
   if (!session.inputTokens) return "Cache reuse cannot be calculated because input token data is missing.";
   return `${percent(rate)} of input tokens were reported as cached input. Strong reuse usually means the model was able to reuse existing context efficiently.`;
 }
 
 function costDriverExplanation(session: Session): string {
+  if (isLocalCommandSession(session)) return readableWarning("claude_local_commands_only");
   if (session.estimatedCostUsd === undefined) return "API-equivalent cost is unavailable because this session is missing pricing coverage or a token split.";
   const rows = [
     { label: "input", value: session.inputTokens },
@@ -3738,15 +3772,24 @@ function SettingsPricingTab({
   const [viewFilter, setViewFilter] = React.useState<PricingViewFilter>("used");
   const warningModels = React.useMemo(() => unpricedModelsFromWarnings(data.sessions.flatMap((session) => session.warnings)), [data.sessions]);
   const freeModels = React.useMemo(() => freeModelsFromWarnings(data.sessions.flatMap((session) => session.warnings)), [data.sessions]);
-  const usedModels = React.useMemo(() => usedPricingModels(draft, data.models.map((model) => model.id), warningModels, data.pricing.contextRules), [draft, data.models, warningModels, data.pricing.contextRules]);
-  const usageCounts = React.useMemo(() => new Map(data.models.map((model) => [model.id, model.sessionCount])), [data.models]);
+  const localKeys = React.useMemo(() => localZeroKeysFromWarnings(data.sessions.flatMap((session) => session.warnings)), [data.sessions]);
+  const localProviders = React.useMemo(() => zeroRateProviders(data.sessions), [data.sessions]);
+  const usedModels = React.useMemo(() => {
+    const providerKeys = [...localProviders].flatMap(([model, providers]) => providers.map((provider) => `${provider}/${model}`)).filter((key) => Object.hasOwn(draft, key));
+    return usedPricingModels(draft, [...data.models.map((model) => model.id), ...localKeys, ...providerKeys], warningModels, data.pricing.contextRules);
+  }, [draft, data.models, warningModels, data.pricing.contextRules, localKeys, localProviders]);
   const rows = pricingRows(draft, data.models, warningModels);
   const pricingGap = React.useMemo(() => pricingGapSummary(data.sessions, draft), [data.sessions, draft]);
 
+  const isLocalZero = (model: string) => isLocalZeroPricing(model, draft[model]);
+  const coveredByLocal = (model: string) => !warningModels.includes(model) && localKeys.some((key) => key.slice(key.indexOf("/") + 1) === model.toLowerCase());
+  const removeRow = (model: string) => setDraft(Object.fromEntries(Object.entries(draft).filter(([key]) => key !== model)));
   const updatePrice = (model: string, key: keyof ModelPricing, value: string) => {
     model = pricingEditModel(model, draft);
     const parsed = value === "" ? undefined : Number(value);
-    const basePricing = Object.hasOwn(draft, model) ? draft[model] : resolvePricingForModel(model, draft).pricing;
+    // Typing a rate replaces an explicit $0 choice.
+    const basePricing: Partial<ModelPricing> = { ...(Object.hasOwn(draft, model) ? draft[model] : resolvePricingForModel(model, draft).pricing) };
+    delete basePricing.localZero;
     setDraft({
       ...draft,
       [model]: {
@@ -3779,7 +3822,7 @@ function SettingsPricingTab({
     const model = row.model.toLowerCase();
     const used = usedModels.has(row.model);
     const provider = pricingProvider(row.model);
-    const missing = pricingMissing(row) && !pricingFree(row, warningModels, freeModels);
+    const missing = pricingMissing(row) && !pricingFree(row, warningModels, freeModels) && !isLocalZero(row.model) && !coveredByLocal(row.model);
     const matchesSearch = !search.trim() || matchesModel(model,search);
     if (!matchesSearch) return false;
     if (providerFilter !== "all" && provider !== providerFilter) return false;
@@ -3877,9 +3920,15 @@ function SettingsPricingTab({
                   <div className="pricing-model-cell">
                   <div className="font-medium"><ModelLabel model={row.model} /></div>
                     <div className="pricing-model-meta">
-                      {row.model === "claude-haiku-5-5-long-context" ? "Rate card for Haiku 5.5 prompts above 100K" : row.model.endsWith("-long-context") ? "Rate card for requests above 272K input tokens" : warningModels.includes(row.model) ? "Unpriced request model in current scan" : usedModels.has(row.model) ? `${count(usageCounts.get(row.model) ?? 0, "session")} in current scan` : "Unused in current scan"}
-                      {pricingRowNote(row, draft, data.pricing.defaults, data.pricing.contextRules) ? <span>{pricingRowNote(row, draft, data.pricing.defaults, data.pricing.contextRules)}</span> : null}
-                      {pricingFree(row, warningModels, freeModels) ? <span>Free on OpenCode · $0 in current scan</span> : pricingMissing(row) ? <span className="warning-text">Missing price</span> : null}
+                      {row.model.endsWith("-long-context") ? longContextCardLabel(row.model, data.pricing.contextRules) : warningModels.includes(row.model) ? "Unpriced request model in current scan" : pricingRowUsage(row.model, usedModels, data.models, data.sessions)}
+                      {!isLocalZero(row.model) && pricingRowNote(row, draft, data.pricing.defaults, data.pricing.contextRules) ? <span>{pricingRowNote(row, draft, data.pricing.defaults, data.pricing.contextRules)}</span> : null}
+                      {pricingFree(row, warningModels, freeModels) ? <span>Free on OpenCode · $0 in current scan</span>
+                        : isLocalZero(row.model) ? <span>$0 for {row.model.slice(0, row.model.indexOf("/"))} requests only · <button className="text-button" type="button" aria-label={`Remove the $0 rate for ${row.model}`} onClick={() => removeRow(row.model)}>Remove</button></span>
+                          : coveredByLocal(row.model) ? <span>$0 on your local server in current scan</span>
+                            : pricingMissing(row) ? <span className="warning-text">Missing price</span> : null}
+                      {(localProviders.get(row.model.toLowerCase()) ?? []).filter((provider) => isLocalProvider(provider) && !Object.hasOwn(draft, `${provider}/${row.model.toLowerCase()}`)).map((provider) => (
+                        <button key={provider} className="text-button" type="button" title={`Use this only if you run ${provider} yourself. Other providers of ${row.model} are not affected.`} onClick={() => setDraft({ ...draft, [`${provider}/${row.model.toLowerCase()}`]: { inputPerMillion: 0, outputPerMillion: 0, localZero: true } })}>I run {provider} myself: count it as $0</button>
+                      ))}
                     </div>
                   </div>
                 </td>
@@ -3919,14 +3968,15 @@ function SettingsPricingTab({
         </p>
       ) : null}
       <div className="settings-supporting-copy">
-        <p>Haiku 5.5 uses the base card for prompts up to 100K tokens and the separate <code>claude-haiku-5-5-long-context</code> rate card above 100K, selected per request. GPT-6/6.1 and tiered GPT-5.x models use their own <code>-long-context</code> cards for requests above 272K input tokens. Customizing a GPT base card makes it a flat card at every request size; its bundled long-context card no longer applies unless you also edit that card. Long-context cards are pricing assumptions, not provider model IDs. Aggregate-only Haiku usage stays unpriced when request lengths are unknown; aggregate-only GPT usage stays at short-context rates and is flagged.</p>
+        <p>Haiku 5.5 uses the base card for prompts up to 100K tokens and the separate <code>claude-haiku-5-5-long-context</code> rate card above 100K, selected per request. GPT-6/6.1 and tiered GPT-5.x models use their own <code>-long-context</code> cards for requests above 272K input tokens. Sonnet 4.5 and Sonnet 4 share <code>claude-sonnet-4-5-long-context</code>, their legacy rate for requests above 200K; Sonnet 4.6 and later cost the same at every size. Customizing a GPT, Sonnet 4.5 or Sonnet 4 base card makes it a flat card at every request size; its bundled long-context card no longer applies unless you also edit that card. Long-context cards are pricing assumptions, not provider model IDs. Aggregate-only Haiku usage stays unpriced when request lengths are unknown; aggregate-only GPT, Sonnet 4.5 and Sonnet 4 usage stays at short-context rates and is flagged.</p>
         <p>Bundled rates were reviewed on {data.pricing.info.updatedAt}. Published dated changes take effect on their start date without an update; rates you saved never change.</p>
         {[...new Set(data.pricing.info.scheduledChanges?.map((change) => change.note))].map((note) => {
           const changes = data.pricing.info.scheduledChanges!.filter((change) => change.note === note);
           return <p key={note}>{changes.map((change, index) => <React.Fragment key={change.model}>{index ? ", " : ""}<code>{change.model}</code></React.Fragment>)}: {note}{changes[0]!.apiOnly ? " GitHub Copilot is not affected." : ""}</p>;
         })}
+        <p>Models you run yourself have no published price, so they stay unpriced until you choose. A $0 rate applies only to the provider and model you pick, for example <code>ollama/qwen3-coder:30b</code>. Empty or zero rates never count as free, and electricity and hardware are not included.</p>
         <p>Opus 5.6 fast mode has a published rate only on Anthropic-managed Google Cloud. RepoSpend cannot see where a request ran, so those turns stay unpriced. If yours ran there, add <code>claude-opus-5-6-fast-mode</code> with the rates on the <code>claude-opus-5-6-fast-mode-google-cloud</code> card.</p>
-        <p>Rates are USD per 1M tokens. Cache writes are priced by the TTL recorded in local usage: Claude 5-minute and 1-hour writes use the 5m and 1h rates, OpenAI 30-minute and 12-hour writes use the 30m and 12h rates, and unsplit cache writes fall back to the generic cache-write rate when present. Saving writes local RepoSpend settings under <code>~/.repospend/</code> unless <code>repospend.config.json</code> sets <code>pricingPath</code>.</p>
+        <p>Rates are USD per 1M tokens. Cache writes are priced by the TTL recorded in local usage: Claude 5-minute and 1-hour writes use the 5m and 1h rates, OpenAI 30-minute and 12-hour writes use the 30m and 12h rates, and unsplit cache writes fall back to the generic cache-write rate when present. Saving writes local RepoSpend settings under <code>~/.repospend/</code> unless <code>~/.repospend/config.json</code> sets <code>pricingPath</code>.</p>
         {(data.pricing.info.sourceUrls ?? [{ label: data.pricing.info.sourceName, url: data.pricing.info.sourceUrl }]).map((source) => (
           <a className="text-button" href={source.url} key={source.url}>{source.label}</a>
         ))}
@@ -4021,7 +4071,7 @@ function SettingsDataSourcesTab({ data, status, onSaveConfig }: { data: ApiData;
           </div>
         ))}
       </div>
-      {sourceWarnings.length ? <p className="warning-text">{sourceWarnings.slice(0, 4).join(" · ")}</p> : null}
+      {sourceWarnings.length ? <p className="warning-text">{[...new Set(sourceWarnings)].slice(0, 4).join(" · ")}</p> : null}
     </div>
   );
 }
@@ -4129,7 +4179,7 @@ function SettingsPrivacyTab() {
       </div>
       <div className="privacy-grid">
         <InfoPanel title="Your history stays on this computer" text="Scans read files on this machine. RepoSpend never uploads prompts, code, session content, token counts or settings." />
-        <InfoPanel title="We only check your limits" text="Capacity checks your subscription limits when you open it, every minute while it’s open and when you refresh. Your signed-in tools may contact their providers and update their own local data. No AI responses are requested." />
+        <InfoPanel title="We only check your limits" text="RepoSpend checks your subscription limits when the dashboard opens, every minute while it’s open on any page and when you refresh on Capacity. Terminal reports and the demo never check. Your signed-in tools may contact their providers and update their own local data. No AI responses are requested." />
         <InfoPanel title="Read-only source logs" text="Usage scans leave local AI coding tool files unchanged. Experimental sources stay off unless enabled in Data Sources." />
         <InfoPanel title="Read-only Git history" text="Cost lab reads local commit times and subjects for repos it already detected, to estimate spend per commit. It never writes to repositories or contacts remotes." />
       </div>
@@ -4662,7 +4712,7 @@ function ModelsPage({
         <MiniStat label="Models used" value={<CountValue value={rows.length} noun="model" />} />
         <MiniStat label="Top estimated cost model" value={topModel?.estimatedCostUsd!==undefined ? <ModelLabel model={topModel.label} /> : "None"} />
         <MiniStat label="Share of known estimate" value={topModel?.estimatedCostUsd!==undefined && data.summary.estimatedCostUsd ? <PercentValue value={topModel.estimatedCostUsd / data.summary.estimatedCostUsd} /> : "—"} />
-        <MiniStat label="Best cache reuse" value={bestCache ? <span>{bestCache.label} · <PercentValue value={bestCache.cacheRate} /></span> : "None"} />
+        <MiniStat label="Best cache reuse" value={bestCache && bestCache.cacheRate > 0 ? <span>{bestCache.label} · <PercentValue value={bestCache.cacheRate} /></span> : "None"} />
         <MiniStat label="Models with unpriced tokens" value={<CountValue value={modelsWithUnknownCost} noun="model" />} />
       </div>
 
@@ -4688,7 +4738,7 @@ function ModelsPage({
             <MiniStat label="Highest input" value={topInputModel ? <span>{topInputModel.label} · <TokenValue value={topInputModel.inputTokens} /></span> : "None"} />
             <MiniStat label="Largest cached input" value={topCachedModel && topCachedModel.cachedInputTokens > 0 ? <span>{topCachedModel.label} · <TokenValue value={topCachedModel.cachedInputTokens} /></span> : "None"} />
             <MiniStat label="Highest output" value={topOutputModel ? <span>{topOutputModel.label} · <TokenValue value={topOutputModel.outputTokens} /></span> : "None"} />
-            <MiniStat label="Highest reasoning" value={topReasoningModel ? <span>{topReasoningModel.label} · <TokenValue value={topReasoningModel.reasoningTokens} /></span> : "None"} />
+            <MiniStat label="Highest reasoning" value={topReasoningModel && topReasoningModel.reasoningTokens > 0 ? <span>{topReasoningModel.label} · <TokenValue value={topReasoningModel.reasoningTokens} /></span> : "None"} />
           </div>
         </div>
       </div>
@@ -5721,6 +5771,7 @@ function ModelLabel({ model }: { model?: string | undefined }) {
 
 function sessionDisplayModel(session: Session): string | undefined {
   if (!session.model && session.warnings.includes("claude_synthetic_zero_usage")) return "Claude synthetic / no usage";
+  if (isLocalCommandSession(session)) return "Local commands only";
   return sessionModelSummary(session).model;
 }
 
@@ -6248,6 +6299,7 @@ function repoWarningBadgeItem(warning: string): WarningBadgeItem {
   if (warning.toLowerCase().startsWith("unknown_pricing_model:")) return { label: "Unpriced request model", title, tone: "warning" };
   if (warning.toLowerCase().startsWith("inherited_pricing:")) return { label: "Inherited rate", title, tone: "info" };
   if (warning.toLowerCase().startsWith("free_model:")) return { label: "Free model", title, tone: "info" };
+  if (warning.toLowerCase().startsWith("local_zero:")) return { label: "Local $0 rate", title, tone: "info" };
   if (normalized === "codex cumulative checkpoint without request detail") return { label: "Incomplete Codex coverage", title, tone: "warning" };
   if (warning.toLowerCase().startsWith("assumed_short_context_rates:")) return { label: "Short-context assumed", title, tone: "info" };
   if (warning.toLowerCase().startsWith("missing_long_context_pricing:")) return { label: "Long-context card missing", title, tone: "warning" };
@@ -6255,6 +6307,7 @@ function repoWarningBadgeItem(warning: string): WarningBadgeItem {
   if (normalized === "failed commands" || normalized === "command issues") return { label: "Possible failed commands", title, tone: "critical" };
   if (normalized === "repo unverified no git root") return { label: "Repo unverified", title, tone: "info" };
   if (normalized === "copilot missing cwd") return { label: "Missing workspace", title, tone: "info" };
+  if (normalized === "claude local commands only") return { label: "Local commands only", title, tone: "info" };
   if (normalized === "claude synthetic zero usage") return { label: "Synthetic marker", title, tone: "warning" };
   if (normalized === "unknown pricing" || normalized === "unknown cost") return { label: "Unpriced", title, tone: "warning" };
   if (normalized === "missing token breakdown") return { label: "Missing token split", title, tone: "warning" };
@@ -6350,8 +6403,18 @@ function buildWarnings(repo: UsageGroup, sessions: Session[]): string[] {
   return [...warnings].sort();
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const response = await apiFetch(url);
+/** Aborts once `scope` is left, so the local server stops reading for it. Switching pages within a scope keeps its requests. */
+function useScopeAbort(scope: string): React.MutableRefObject<AbortController> {
+  const stop = React.useRef(new AbortController());
+  React.useEffect(() => () => {
+    stop.current.abort();
+    stop.current = new AbortController();
+  }, [scope]);
+  return stop;
+}
+
+async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const response = await apiFetch(url, signal ? { signal } : undefined);
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   return response.json() as Promise<T>;
 }

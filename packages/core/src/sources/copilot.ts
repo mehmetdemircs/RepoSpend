@@ -5,6 +5,7 @@ import { isCopilotAliasModel, normalizePricingModelId, type NormalizedUsage, typ
 import type { PricingTable } from "../pricing.js";
 import { priceRequests, pricingNotes } from "./pricing-requests.js";
 import { resolveRepoInfo } from "../repo.js";
+import { errorMessage, isoFromEpochMs } from "./request-session.js";
 import type { SourceScanWindow } from "./index.js";
 
 const maxJsonlBytes = 50 * 1024 * 1024;
@@ -152,7 +153,9 @@ interface CopilotSessionBreakdown {
 export function scanCopilot(options: CopilotAdapterOptions): CopilotScanResult {
   const copilotHome = options.copilotHome ?? path.join(os.homedir(), ".copilot");
   const discovery = discoverCopilotFiles(copilotHome, Boolean(options.copilotHome), options.codeUserRoots);
-  const files = discovery.files.filter((file) => fileMayOverlapScanWindow(file.filePath, options.scanWindow));
+  // One session can span several files, and a file's modified time says nothing about the usage inside, so a window
+  // never skips files. Callers narrow the sessions by their own dates.
+  const { files } = discovery;
   const sessionMap = new Map<string, CopilotSessionBreakdown>();
   const fileStats: CopilotFileReadStats[] = [];
 
@@ -536,7 +539,7 @@ const sessionAttrs: Array<{ key: string; priority: number }> = [
 function applyCandidate(breakdown: CopilotSessionBreakdown, candidate: CopilotUsageCandidate): void {
   breakdown.id = candidate.sessionId;
   breakdown.model = candidate.model ?? breakdown.model;
-  const candidateStartedAt = candidate.timestamp && candidate.durationMs ? new Date(Date.parse(candidate.timestamp) - candidate.durationMs).toISOString() : candidate.timestamp;
+  const candidateStartedAt = candidate.timestamp && candidate.durationMs ? isoFromEpochMs(Date.parse(candidate.timestamp) - candidate.durationMs) : candidate.timestamp;
   breakdown.startedAt = minDate(breakdown.startedAt, candidateStartedAt);
   breakdown.endedAt = maxDate(breakdown.endedAt, candidate.timestamp);
   applyTokenEvent(breakdown, {
@@ -904,7 +907,7 @@ function timestampMsFromParts(value: unknown): string | undefined {
   const seconds = numberValue(value[0]);
   const nanos = numberValue(value[1]);
   if (seconds <= 0) return undefined;
-  return new Date(seconds * 1000 + Math.floor(nanos / 1_000_000)).toISOString();
+  return isoFromEpochMs(seconds * 1000 + Math.floor(nanos / 1_000_000));
 }
 
 function timestampMsFromScalar(value: unknown): string | undefined {
@@ -912,12 +915,12 @@ function timestampMsFromScalar(value: unknown): string | undefined {
   if (raw <= 0) return undefined;
   const absolute = Math.abs(raw);
   const ms = absolute >= 100_000_000_000_000_000 ? raw / 1_000_000 : absolute >= 100_000_000_000_000 ? raw / 1_000 : absolute >= 100_000_000_000 ? raw : raw * 1000;
-  return new Date(ms).toISOString();
+  return isoFromEpochMs(ms);
 }
 
 function timestampMsFromUnixNanos(value: unknown): string | undefined {
   const raw = numberValue(value);
-  return raw > 0 ? new Date(Math.floor(raw / 1_000_000)).toISOString() : undefined;
+  return raw > 0 ? isoFromEpochMs(Math.floor(raw / 1_000_000)) : undefined;
 }
 
 function durationMsFromRecord(record: Record<string, unknown>): number | undefined {
@@ -965,18 +968,6 @@ function cwdFromWorkspaceYaml(filePath: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function fileMayOverlapScanWindow(filePath: string, scanWindow: SourceScanWindow | undefined): boolean {
-  if (!scanWindow?.fromMs && !scanWindow?.toMs) return true;
-  try {
-    const mtime = fs.statSync(filePath).mtimeMs;
-    if (scanWindow.fromMs !== undefined && mtime < scanWindow.fromMs) return false;
-    if (scanWindow.toMs !== undefined && mtime > scanWindow.toMs) return false;
-  } catch {
-    return true;
-  }
-  return true;
 }
 
 function walk(root: string, maxDepth: number, onFile: (filePath: string) => void, depth = 0): void {
@@ -1080,8 +1071,4 @@ function uniqueFiles(files: CopilotFile[]): CopilotFile[] {
     seen.add(key);
     return true;
   }).sort((a, b) => a.filePath.localeCompare(b.filePath));
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

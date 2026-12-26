@@ -19,6 +19,7 @@ export * from "./sources/antigravity.js";
 export * from "./sources/gemini-cli.js";
 export * from "./sources/opencode.js";
 export * from "./sources/pricing-requests.js";
+export { countParseIssues } from "./sources/parse-issues.js";
 export * from "./sources/index.js";
 export * from "./usage-health.js";
 export { sqliteRows, withSqliteSnapshot, sqliteFileSignature, tableExists } from "./sources/sqlite-snapshot.js";

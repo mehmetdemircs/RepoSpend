@@ -4,13 +4,24 @@ import os from "node:os";
 import path from "node:path";
 import { normalizePricingModelId, overduePricingNotices, resolvePricingForModel } from "@repospend/types";
 import { afterEach, describe, expect, it } from "vitest";
-import { calculateCostUsd, calculateRequestCosts, calculateRequestCostsUsd, currentPricing, defaultPricing, pricingAtDate, pricingContextRules, pricingCoverageForModel, pricingInfo, pricingOverrides, scheduledPricingChanges } from "./pricing.js";
+import { latestModels, calculateCostUsd, calculateRequestCosts, calculateRequestCostsUsd, currentPricing, defaultPricing, pricingAtDate, pricingContextRules, pricingCoverageForModel, pricingInfo, pricingOverrides, scheduledPricingChanges } from "./pricing.js";
 import { normalizeAntigravityModel } from "./sources/antigravity.js";
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("smaller model sizes", () => {
+  it("never charges a smaller size at the larger model's rate", () => {
+    for (const model of ["gpt-4.1-mini", "gpt-4.1-nano-2025-04-14", "gemini-3-flash-lite", "gemini-3.5-flash-lite-preview"]) {
+      expect(pricingCoverageForModel(model, defaultPricing), model).toBe("unknown");
+    }
+    for (const model of ["gpt-4.1-2025-04-14", "gemini-3-flash-preview", "gpt-5-mini", "raptor-mini"]) {
+      expect(pricingCoverageForModel(model, defaultPricing), model).not.toBe("unknown");
+    }
+  });
 });
 
 describe("pricing persistence", () => {
@@ -502,7 +513,7 @@ describe("reviewed pricing dataset parity (docs/pricing-data.json)", () => {
     reviewedAt: string;
     maxAgeDays: number;
     rechecks: Array<{ id: string; on: string }>;
-    models: Array<{ id: string; surface: "api" | "github-copilot"; contextThreshold: number | null; periods: Period[] }>;
+    models: Array<{ id: string; surface: "api" | "github-copilot"; historicalOnly?: boolean; contextThreshold: number | null; periods: Period[] }>;
     workloads: Array<{ id: string; model: string; date: string; requests: Array<Rates & { count: number }>; expectedUsd: number }>;
   };
   const dataset = JSON.parse(fs.readFileSync(new URL("../../../docs/pricing-data.json", import.meta.url), "utf8")) as Dataset;
@@ -537,6 +548,12 @@ describe("reviewed pricing dataset parity (docs/pricing-data.json)", () => {
     expect(pricingInfo.rechecks.map(({ id, on }) => ({ id, on }))).toEqual(dataset.rechecks.map(({ id, on }) => ({ id, on })));
   });
 
+  it("marks retired models as historical and never recommends them", () => {
+    const historical = dataset.models.filter((model) => model.historicalOnly).map((model) => model.id);
+    expect(historical).toEqual(["claude-sonnet-4-5", "claude-sonnet-4"]);
+    expect(latestModels.filter((model) => historical.includes(model))).toEqual([]);
+  });
+
   it("prices the shared golden workloads to the same totals as the website calculator", () => {
     for (const workload of dataset.workloads) {
       const surface = dataset.models.find((model) => model.id === workload.model)!.surface;
@@ -559,6 +576,54 @@ describe("reviewed pricing dataset parity (docs/pricing-data.json)", () => {
       const result = calculateRequestCosts(requests, defaultPricing, { historical: true });
       expect(result.costUsd, workload.id).toBeCloseTo(workload.expectedUsd, 6);
     }
+  });
+});
+
+describe("Sonnet 4.5 and Sonnet 4 legacy tier above 200K", () => {
+  const cost = (model: string, input: number, extra: Record<string, unknown> = {}, pricing = defaultPricing) =>
+    calculateRequestCosts([{ model, inputTokens: input, cachedInputTokens: 0, outputTokens: 10_000, reasoningTokens: 0, requestInputTokens: input, ...extra }], pricing);
+
+  it("reprices the whole request only above 200,000 total input tokens", () => {
+    expect(cost("claude-sonnet-4-5", 200_000).costUsd).toBe(0.75);
+    expect(cost("claude-sonnet-4-5", 200_001).costUsd).toBeCloseTo(200_001 * 6e-6 + 0.225, 6);
+    // Cache reads and writes count toward the size, and each has its own long rate.
+    expect(cost("claude-sonnet-4-5", 300_000, { cachedInputTokens: 100_000, cacheCreationInputTokens: 150_000, cacheCreationInputTokens5m: 100_000, cacheCreationInputTokens1h: 50_000 }).costUsd)
+      .toBeCloseTo(0.3 + 0.06 + 0.75 + 0.6 + 0.225, 6);
+    for (const id of ["claude-sonnet-4-5-20250929", "anthropic/claude-sonnet-4-5", "claude-sonnet-4.5"]) expect(cost(id, 220_000).costUsd, id).toBe(1.545);
+  });
+
+  it("covers Sonnet 4 at the same rates, including its dated and prefixed IDs", () => {
+    for (const id of ["claude-sonnet-4", "claude-sonnet-4-20250514", "claude-sonnet-4@20250514", "claude-sonnet-4-0", "anthropic/claude-sonnet-4", "anthropic/claude-sonnet-4-20250514", "claude-sonnet-4[1m]"]) {
+      expect(cost(id, 200_000).costUsd, id).toBe(0.75);
+      expect(cost(id, 200_001).costUsd, id).toBeCloseTo(200_001 * 6e-6 + 0.225, 6);
+      expect(cost(id, 300_000, { cachedInputTokens: 100_000, cacheCreationInputTokens: 150_000, cacheCreationInputTokens5m: 100_000, cacheCreationInputTokens1h: 50_000 }).costUsd, id).toBeCloseTo(1.935, 6);
+      expect(cost(id, 220_000, { sourceClient: "copilot" }).costUsd, id).toBe(0.81);
+    }
+    for (const id of ["claude-sonnet-4-5@20250929", "claude-sonnet-4-5[1m]"]) expect(cost(id, 220_000).costUsd, id).toBe(1.545);
+    expect(cost("claude-sonnet-4", 220_000, {}, { ...defaultPricing, "claude-sonnet-4": { inputPerMillion: 1, outputPerMillion: 1 } }).costUsd).toBe(0.23);
+  });
+
+  it("keeps a version that only borrows a legacy card flat", () => {
+    const without46 = Object.fromEntries(Object.entries(defaultPricing).filter(([model]) => model !== "claude-sonnet-4-6"));
+    expect(resolvePricingForModel("claude-sonnet-4-6", without46).sourceModel).toBe("claude-sonnet-4-5");
+    for (const id of ["claude-sonnet-4-6", "claude-sonnet-4-6-20260217"]) expect(cost(id, 220_000, {}, without46).costUsd, id).toBe(0.81);
+    for (const id of ["claude-sonnet-4-1", "claude-sonnet-4-7", "claude-sonnet-4-10"]) expect(cost(id, 220_000).costUsd, id).toBe(0.81);
+  });
+
+  it("prices each request by its own size, never by the session total", () => {
+    const small = { model: "claude-sonnet-4-5", inputTokens: 150_000, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, requestInputTokens: 150_000 };
+    expect(calculateRequestCosts([small, small, small], defaultPricing).costUsd).toBe(1.35);
+    const aggregate = cost("claude-sonnet-4-5", 450_000, { requestInputTokens: undefined, outputTokens: 0 });
+    expect(aggregate.costUsd).toBe(1.35);
+    expect(aggregate.assumptions).toEqual(["assumed_short_context_rates:claude-sonnet-4-5"]);
+  });
+
+  it("leaves other Sonnet versions, GitHub Copilot and the user's own rate alone", () => {
+    for (const id of ["claude-sonnet-4-6", "claude-sonnet-4-6-20260217", "claude-sonnet-4-6[1m]", "anthropic/claude-sonnet-4.6"]) expect(cost(id, 220_000).costUsd, id).toBe(0.81);
+    expect(cost("claude-sonnet-5-6", 220_000).costUsd).toBe(0.54);
+    expect(cost("claude-sonnet-4-5", 220_000, { sourceClient: "copilot" }).costUsd).toBe(0.81);
+    expect(cost("claude-sonnet-4-5", 220_000, { sourceClient: "claude" }).costUsd).toBe(1.545);
+    expect(cost("claude-sonnet-4-5", 220_000, {}, { ...defaultPricing, "claude-sonnet-4-5": { inputPerMillion: 1, outputPerMillion: 1 } }).costUsd).toBe(0.23);
   });
 });
 

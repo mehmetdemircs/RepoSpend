@@ -735,6 +735,11 @@ input {
   gap: 6px;
 }
 
+.kpi-detail-stack .status-badge {
+  max-width: 100%;
+  white-space: normal;
+}
+
 .kpi-link {
   max-width: 100%;
   overflow: hidden;
@@ -5304,17 +5309,9 @@ tbody tr.selected {
 
 /* Cost lab */
 .cost-lab-loading .cost-lab-grid,
-.cost-lab-loading > .panel:not(.cost-lab-header) {
+.cost-lab-loading > .panel:not(.cost-lab-header, .simulator) {
   opacity: 0.6;
   transition: opacity 120ms ease;
-}
-
-.cost-lab-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: #94a3b8;
-  font-size: 12px;
 }
 
 .cost-lab-grid {
@@ -5329,13 +5326,6 @@ tbody tr.selected {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-}
-
-.cost-lab-controls {
-  display: grid;
-  gap: 12px;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-  padding-bottom: 12px;
 }
 
 .cost-lab-table {

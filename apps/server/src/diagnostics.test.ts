@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
-import { claudeUsage, runUsageCommand, mergeUsage, agyWindows, claudeWindows, codexWindows, codexLiveWindows, codexUsage, pickCodex } from "./capacity.js";
+import { claudeUsage, runUsageCommand, createCapacity, agyWindows, claudeWindows, codexWindows, codexLiveWindows, codexUsage, pickCodex } from "./capacity.js";
 import { reductions } from "./reductions.js";
 import { createServer } from "./server.js";
 
@@ -90,10 +90,63 @@ it("blocks cross-origin refresh and non-local diagnostic reads", async () => {
   }
 });
 
-it("keeps dated readings and identifies provider failures", () => {
+it("keeps dated readings and identifies provider failures", async () => {
   const old = claudeWindows("using your subscription\nCurrent session: 45% used", 1);
   const next = agyWindows(JSON.stringify({ response: "Gemini Models\tWeekly Limit Remaining\t75%" }), 2);
-  expect(mergeUsage(old, [[], next])).toEqual({ failed: ["Claude Code"], reports: [...old, ...next] });
+  const claude = vi.fn().mockResolvedValueOnce({ rows: old }).mockResolvedValueOnce({ rows: [], failure: "timeout" });
+  const agy = vi.fn().mockRejectedValueOnce(new Error("private")).mockResolvedValueOnce(next);
+  const codex = vi.fn().mockResolvedValue({ rows: [], failure: "missing" });
+  const capacity = createCapacity({ claude, agy, codex }, () => []);
+  expect(await capacity(false)).toMatchObject({ failed: [], windows: [] });
+  expect(claude).not.toHaveBeenCalled();
+  expect(await capacity(true)).toMatchObject({ failed: ["Antigravity"], windows: old, checkedAt: expect.any(Number) });
+  // No cooldown: the next check runs at once. The failed provider keeps its earlier observed time.
+  expect(await capacity(true)).toMatchObject({ failed: ["Claude Code"], claudeFailure: "timeout", codexFailure: "missing", windows: [...old, ...next], unavailable: ["Codex"] });
+});
+
+it("shares one check between callers and publishes each provider as it answers", async () => {
+  let finishClaude = (_: { rows: ReturnType<typeof claudeWindows> }) => {};
+  const claude = vi.fn(() => new Promise<{ rows: ReturnType<typeof claudeWindows> }>((resolve) => { finishClaude = resolve; }));
+  const next = agyWindows(JSON.stringify({ response: "Gemini Models\tWeekly Limit Remaining\t75%" }), 2);
+  const agy = vi.fn(async () => next);
+  const capacity = createCapacity({ claude, agy, codex: async () => ({ rows: [], failure: "missing" }) }, () => []);
+  const checks = [capacity(true), capacity(true)];
+  await new Promise(setImmediate);
+  const early = await capacity(false);
+  expect(early.windows).toEqual(next);
+  expect(early.checkedAt).toBeUndefined();
+  finishClaude({ rows: claudeWindows("using your subscription\nCurrent session: 45% used", 3) });
+  for (const report of await Promise.all(checks)) expect(report.windows).toHaveLength(2);
+  expect(claude).toHaveBeenCalledTimes(1);
+  expect(agy).toHaveBeenCalledTimes(1);
+});
+
+it("answers automatic checks from other tabs with the last one, and always runs a manual check", async () => {
+  vi.useFakeTimers();
+  try {
+    const rows = agyWindows(JSON.stringify({ response: "Gemini Models\tWeekly Limit Remaining\t75%" }), 2);
+    let finishClaude = (_: { rows: ReturnType<typeof claudeWindows> }) => {};
+    const claude = vi.fn(() => new Promise<{ rows: ReturnType<typeof claudeWindows> }>((resolve) => { finishClaude = resolve; }));
+    const agy = vi.fn(async () => rows);
+    const capacity = createCapacity({ claude, agy, codex: async () => ({ rows: [], failure: "missing" }) }, () => []);
+    const tabs = [capacity(true, true), capacity(true, true)];
+    await vi.advanceTimersByTimeAsync(0);
+    expect(agy).toHaveBeenCalledTimes(1);
+    // A manual one asks the provider that already answered again and joins the one still busy.
+    const manual = capacity(true);
+    expect([agy.mock.calls.length, claude.mock.calls.length]).toEqual([2, 1]);
+    finishClaude({ rows: claudeWindows("using your subscription\nCurrent session: 45% used", 3) });
+    for (const report of await Promise.all([...tabs, manual])) expect(report.windows).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(50_000);
+    await capacity(true, true);
+    expect(agy).toHaveBeenCalledTimes(2);
+    // A tab's own next minute always checks.
+    await vi.advanceTimersByTimeAsync(9_000);
+    void capacity(true, true);
+    expect(agy).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("closes the usage command's input without waiting for the command to exit", async () => {

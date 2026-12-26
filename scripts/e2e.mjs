@@ -37,7 +37,7 @@ fs.mkdirSync(home, { recursive: true });
 const fixtures = seedFixtures(home);
 
 // Whitelisted env only, so no real CODEX_HOME / CLAUDE_CONFIG_DIR / REPOSPEND_HOME / demo flags leak in.
-// Capacity checks providers when it opens. Only the test server preloads a child_process mock that
+// The dashboard checks providers when it opens and every minute. Only the test server preloads a child_process mock that
 // answers Claude, Antigravity and the Codex app server with fixtures on every OS and fails anything unexpected.
 const providerMock = path.join(root, "scripts", "e2e-providers.cjs");
 const providerLog = path.join(sandbox, "provider-calls.log");
@@ -176,11 +176,11 @@ try {
   check("api analysis coverage rows", a?.coverage?.rows?.length > 0 && a.coverage.pricedTokenShare > 0, JSON.stringify(a?.coverage?.byStatus));
   check("api analysis cache reuse", a?.cache?.totals?.cachedInputTokens > 0 && a.cache.byModel.length > 0, JSON.stringify(a?.cache?.totals));
   check("api analysis flags unknown-duration cache writes", a?.cache?.totals?.unknownDurationWriteTokens > 0, a?.cache?.totals?.unknownDurationWriteTokens);
-  check("api analysis weekly drivers see both weeks", a?.weekly?.current?.pricedRequests > 0 && a.weekly.previous.pricedRequests + a.weekly.previous.unpricedRequests > 0 && a.weekly.byModel.length > 0, JSON.stringify({ current: a?.weekly?.current, previous: a?.weekly?.previous }));
+  check("api analysis weekly drivers see both weeks", a?.weekly?.current?.pricedRequests + a?.weekly?.current?.pricedAggregates > 0 && Object.keys(a.weekly.previous.coverage).length > 0 && a.weekly.byModel.length > 0, JSON.stringify({ current: a?.weekly?.current, previous: a?.weekly?.previous }));
   check("api analysis task costs", a?.tasks?.taskCount > 0 && a.tasks.top.length > 0, JSON.stringify(a?.tasks && { taskCount: a.tasks.taskCount, priced: a.tasks.pricedTaskCount }));
   const commitRow = a?.commits?.rows?.find((row) => row.subject === fixtures.commitSubject);
   check("api analysis matches spend to the local git commit", a?.commits?.status === "ok" && commitRow?.knownCostUsd > 0 && commitRow.repoName === "e2e-alpha", JSON.stringify(a?.commits && { ...a.commits, rows: a.commits.rows.map((row) => row.subject) }));
-  check("api analysis keeps spend outside the commit window unmatched", a?.commits?.unmatchedCostUsd > 0 && a.commits.unmatchedRequests > 0, a?.commits?.unmatchedCostUsd);
+  check("api analysis keeps spend outside the commit window unmatched", a?.commits?.unmatchedCostUsd > 0 && a.commits.unmatchedRequests + a.commits.unmatchedAggregates > 0, a?.commits?.unmatchedCostUsd);
   const historical = (await api("/api/analysis?pricing=historical")).body;
   const argon = historical?.historical?.rows?.find((row) => row.model === "gemini-4-argon");
   check("api historical pricing reprices pre-December Argon at intro rates", historical?.pricingMode === "historical" && argon && argon.historicalCostUsd < argon.currentCostUsd, JSON.stringify(historical?.historical?.rows));
@@ -246,7 +246,15 @@ async function browserChecks(url) {
       });
       const page = await context.newPage();
       const providerChecks = [];
-      page.on("request", (request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/capacity" && providerChecks.push(new URL(page.url()).pathname));
+      // Name the view on screen when a check starts: the address changes just after the page's first check.
+      await page.exposeFunction("recordProviderCheck", (view) => { providerChecks.push(view); });
+      await page.addInitScript(() => {
+        const send = window.fetch;
+        window.fetch = (url, init) => {
+          if (init?.method === "POST" && String(url).includes("/api/capacity")) window.recordProviderCheck(document.querySelector("nav [aria-current=page]")?.textContent.trim() ?? "none");
+          return send(url, init);
+        };
+      });
       page.setDefaultTimeout(20_000); // a missing control fails its step quickly instead of stalling the run
       page.on("pageerror", (error) => errors.push(error.message));
       page.on("console", (entry) => entry.type() === "error" && errors.push(entry.text()));
@@ -373,10 +381,10 @@ async function browserChecks(url) {
             await page.keyboard.press("Escape");
           }
           if (view.route === "capacity") {
-            await page.getByRole("button", { name: /Refresh provider usage|Refresh available in/ }).waitFor({ state: "visible", timeout: 10_000 });
+            await page.getByRole("button", { name: "Refresh provider usage" }).waitFor({ state: "visible", timeout: 10_000 });
             const claude = page.locator(".quota-provider", { has: page.getByRole("heading", { name: "Claude Code" }) });
             const agy = page.locator(".quota-provider", { has: page.getByRole("heading", { name: "Antigravity" }) });
-            check(`${viewportName} opening capacity checks fake providers`, providerChecks.includes("/capacity") &&
+            check(`${viewportName} opening the dashboard checks fake providers`, providerChecks[0] === "Overview" &&
               fs.readFileSync(providerLog, "utf8").includes("-p /usage") &&
               await claude.getByText("No account reading").count() === 0 && await agy.getByText("No account reading").count() === 0,
               providerChecks.join(","));
@@ -461,6 +469,8 @@ async function browserChecks(url) {
         await first.press("Enter");
         await page.waitForURL(current=>current.searchParams.has("model"));
         await ready();
+        // The address changes before the filtered report arrives.
+        await page.locator(".model-share-row").nth(1).waitFor({state:"detached"}).catch(()=>{});
         check(`${viewportName} chart keyboard filters models`,await page.locator(".model-share-row").count()===1);
       });
 
@@ -502,7 +512,7 @@ async function browserChecks(url) {
       await step("Claude refresh timeout", async () => {
         let calls = 0;
         await page.route("**/api/capacity", route => route.fulfill({
-          json: { windows: [], failed: ["Claude Code"], claudeFailure: ++calls === 1 ? "timeout" : "environment", unavailable: ["Claude Code"], refreshAvailableAt: 0 },
+          json: { windows: [], failed: ["Claude Code"], claudeFailure: (route.request().method() === "POST" ? ++calls : calls) <= 1 ? "timeout" : "environment", unavailable: ["Claude Code"] },
         }));
         try {
           await open("/capacity");
@@ -522,14 +532,15 @@ async function browserChecks(url) {
         let release;
         const held = new Promise((resolve) => { release = resolve; });
         await page.route("**/api/capacity", async (route) => {
-          calls += 1;
+          if (route.request().method() === "POST") calls += 1;
+          else return route.fulfill({ json: { windows: [], failed: [], unavailable: [] } });
           if (calls === 1) { await held; return route.fulfill({ contentType: "application/json", body: "unreadable" }); } // fails parsing without a console error
-          return route.fulfill({ json: { windows: [], failed: [], unavailable: [], refreshAvailableAt: 0 } });
+          return route.fulfill({ json: { windows: [], failed: [], unavailable: [] } });
         });
         try {
           await page.goto(new URL("/capacity", url).toString());
-          await page.getByRole("button", { name: "Checking…" }).waitFor();
-          check(`${viewportName} first check shows provider disclosure immediately`, await page.getByText(/We check your subscription limits when you open this page/).isVisible() &&
+          await page.getByRole("heading", { name: "Checking provider readings…" }).waitFor();
+          check(`${viewportName} first check shows provider disclosure immediately`, await page.getByText(/RepoSpend checks your subscription limits when the dashboard opens, every minute while it.s open on any page/).isVisible() &&
             await page.getByText(/Your signed-in tools may contact their providers\. No AI responses are requested\./).isVisible() &&
             await page.getByText("Reading local data…").count() === 0);
           await shot("capacity-checking");
@@ -544,39 +555,100 @@ async function browserChecks(url) {
           await page.unroute("**/api/capacity");
         }
       });
-      await step("capacity checks every minute until navigation", async () => {
+      await step("capacity shows each provider as it answers", async () => {
+        const reading = (provider, remaining) => ({ provider, pool: "account", window: "Weekly", remaining, observed: Date.now(), reset: Date.now() + 86_400_000 });
+        const report = (...windows) => ({ copilotDetected: false, cursorEnabled: false, failed: [], unavailable: [], windows });
+        let checking = false;
+        let release;
+        const held = new Promise((resolve) => { release = resolve; });
+        await page.route("**/api/capacity", async (route) => {
+          if (route.request().method() !== "POST") return route.fulfill({ json: checking ? report(reading("Codex", 61)) : report() });
+          checking = true;
+          await held;
+          return route.fulfill({ json: report(reading("Codex", 61), reading("Claude Code", 42)) });
+        });
+        try {
+          await page.goto(new URL("/capacity", url).toString());
+          const headline = page.locator(".capacity-banner h2");
+          await headline.filter({ hasText: "61% left" }).waitFor({ timeout: 10_000 });
+          check(`${viewportName} shows a fast provider while a slow one is still being checked`, await page.getByText("Last check finished").count() === 0);
+          release();
+          await page.getByRole("button", { name: "Refresh provider usage" }).waitFor();
+          await page.waitForTimeout(1_800);
+          check(`${viewportName} the finished check replaces the partial readings`, (await headline.innerText()).includes("42% left"), await headline.innerText());
+        } finally {
+          release();
+          await page.unroute("**/api/capacity");
+        }
+      });
+      await step("capacity can be refreshed during an automatic check", async () => {
+        const report = { copilotDetected: false, cursorEnabled: false, failed: [], unavailable: [], windows: [] };
+        const held = [];
+        await page.route("**/api/capacity", async (route) => {
+          if (route.request().method() === "POST") await new Promise((resolve) => held.push(resolve));
+          return route.fulfill({ json: report });
+        });
+        try {
+          await page.goto(new URL("/capacity", url).toString());
+          await page.getByRole("heading", { name: "Checking provider readings…" }).waitFor();
+          const refresh = page.getByRole("button", { name: "Refresh provider usage" });
+          check(`${viewportName} offers a refresh during an automatic check`, await refresh.isEnabled() && held.length === 1, held.length);
+          await page.getByText("How fresh are these readings?").click();
+          check(`${viewportName} explains the refresh during an automatic check`, await page.getByText(/You can also refresh at any time, including during an automatic check\./).isVisible());
+          await refresh.click();
+          await page.getByRole("button", { name: "Checking…" }).waitFor();
+          check(`${viewportName} a manual refresh starts at once and cannot be started twice`, held.length === 2 && await page.getByRole("button", { name: "Checking…" }).isDisabled(), held.length);
+          await shot("capacity-manual-refresh");
+          held.forEach((resolve) => resolve());
+          await refresh.waitFor();
+        } finally {
+          held.forEach((resolve) => resolve());
+          await page.unroute("**/api/capacity");
+        }
+      });
+      await step("capacity checks every minute on every page", async () => {
         const timed = await context.newPage();
         let calls = 0;
         await timed.route("**/api/capacity", route => {
           if (route.request().method() === "POST") calls += 1;
-          return route.fulfill({ json: { windows: [], failed: [], unavailable: [], refreshAvailableAt: 0 } });
+          return route.fulfill({ json: { windows: [], failed: [], unavailable: [] } });
         });
         const settle = async (expected) => {
           for (let i = 0; i < 50 && calls < expected; i += 1) await timed.waitForTimeout(100);
           await timed.waitForTimeout(300);
           return calls;
         };
+        const go = async (target) => {
+          await timed.evaluate((next) => { history.pushState(null, "", next); window.dispatchEvent(new PopStateEvent("popstate")); }, target);
+          await timed.waitForURL((current) => current.pathname === target);
+        };
         try {
           await timed.clock.install();
-          await timed.goto(new URL("/capacity", url).toString());
-          await timed.getByRole("button", { name: "Refresh provider usage" }).waitFor();
-          check(`${viewportName} capacity checks once on open`, await settle(1) === 1, calls);
+          await timed.goto(new URL("/", url).toString());
+          await timed.waitForSelector(".app-shell");
+          check(`${viewportName} overview checks capacity once on open`, await settle(1) === 1, calls);
           await timed.clock.runFor(59_000);
           check(`${viewportName} capacity waits a minute between checks`, await settle(1) === 1, calls);
+          await go("/settings");
           await timed.clock.runFor(1_000);
-          check(`${viewportName} capacity checks again after a minute`, await settle(2) === 2, calls);
-          await timed.evaluate(() => { history.pushState(null, "", "/"); window.dispatchEvent(new PopStateEvent("popstate")); });
-          await timed.waitForURL((current) => current.pathname === "/");
-          await timed.clock.runFor(180_000);
-          check(`${viewportName} leaving capacity stops provider checks`, await settle(3) === 2, calls);
+          check(`${viewportName} capacity checks again after a minute on another page`, await settle(2) === 2, calls);
+          await go("/capacity");
+          await timed.getByRole("button", { name: "Refresh provider usage" }).waitFor();
+          check(`${viewportName} opening capacity adds no extra check`, await settle(2) === 2, calls);
+          await timed.getByRole("button", { name: "Refresh provider usage" }).click();
+          check(`${viewportName} manual capacity refresh has no cooldown`, await settle(3) === 3, calls);
+          await go("/models");
+          await timed.clock.runFor(60_000);
+          check(`${viewportName} capacity keeps checking after leaving its page`, await settle(4) === 4, calls);
         } finally {
           await timed.close();
         }
       });
+      await preparedReportChecks({ browser, options, origin, viewportName, step });
       await step("optional provider accounts", async () => {
         let detected = true;
         await page.route("**/api/capacity", route => route.fulfill({
-          json: { windows: [], failed: [], unavailable: [], refreshAvailableAt: 0, copilotDetected: detected, cursorEnabled: detected },
+          json: { windows: [], failed: [], unavailable: [], copilotDetected: detected, cursorEnabled: detected },
         }));
         try {
           await open("/capacity");
@@ -745,6 +817,32 @@ async function browserChecks(url) {
         } finally { await page.unrouteAll({ behavior: "wait" }); }
       });
 
+      // The card hides its overflow, so the page overflow check cannot see a cut-off badge.
+      await step("service tier badge stays inside its card", async () => {
+        await page.route("**/api/dashboard**", async (route) => {
+          const response = await route.fetch();
+          const json = await response.json();
+          for (const source of json.sourceStats) source.serviceTier = source.sourceId === "claude" ? "standard" : undefined;
+          await route.fulfill({ response, json });
+        });
+        const original = page.viewportSize();
+        try {
+          await open("/?range=all");
+          for (const width of viewportName === "mobile" ? [320, 390] : [original.width]) {
+            await page.setViewportSize({ ...original, width });
+            const box = await page.locator(".kpi-detail-stack .status-badge", { hasText: "Claude Standard observed" }).evaluate((badge) => {
+              const card = badge.closest(".kpi-card"), text = document.createRange();
+              text.selectNodeContents(badge);
+              return { text: text.getBoundingClientRect().right, badge: badge.getBoundingClientRect().right, card: card.getBoundingClientRect().right - parseFloat(getComputedStyle(card).paddingRight) };
+            });
+            check(`${viewportName} service tier badge stays inside its card at ${width}px`, box.text <= box.badge && box.badge <= box.card + 0.5, JSON.stringify(box));
+          }
+        } finally {
+          await page.setViewportSize(original);
+          await page.unrouteAll({ behavior: "wait" });
+        }
+      });
+
       await step("cost popover keyboard stays inside its row", async () => {
         await open("/repos?range=all");
         check(`${viewportName} repo rows nest no interactive controls`, await page.locator(".repo-table tr[role=button], .repo-table tr[tabindex]").count() === 0);
@@ -762,7 +860,7 @@ async function browserChecks(url) {
 
       await step("failed capacity refresh keeps the previous headline", async () => {
         let failNext = false;
-        const reading = { copilotDetected: false, cursorEnabled: false, refreshAvailableAt: 0, failed: [], unavailable: [], windows: [{ provider: "Claude Code", pool: "account", window: "Weekly", remaining: 42, observed: Date.now(), reset: Date.now() + 86_400_000 }] };
+        const reading = { copilotDetected: false, cursorEnabled: false, failed: [], unavailable: [], windows: [{ provider: "Claude Code", pool: "account", window: "Weekly", remaining: 42, observed: Date.now(), reset: Date.now() + 86_400_000 }] };
         await page.route("**/api/capacity", (route) => failNext && route.request().method() === "POST"
           ? route.fulfill({ contentType: "application/json", body: "unreadable" }) // fails parsing without a console error
           : route.fulfill({ json: reading }));
@@ -1121,7 +1219,7 @@ async function browserChecks(url) {
         await noOverflow("value-index");
         await shot("value-index");
         await page.getByRole("button",{name:"Try rate card for GPT-6.2 Sol · Low"}).click();
-        await page.locator(".sim-row").filter({hasText:"gpt-6.2-sol"}).first().waitFor({timeout:8000});
+        await page.locator(".sim-row").filter({hasText:"GPT-6.2 Sol"}).first().waitFor({timeout:8000});
         check(`${viewportName} replays an exact card from a benchmark`, true);
         await open("/cost-lab?range=all");
         for(const name of ["Weekly changes","Cache","Historical rates","Cost per session & commit"]){
@@ -1151,29 +1249,132 @@ async function browserChecks(url) {
         await shot("cost-lab-historical");
       });
       await step("cost lab what-if model switch", async () => {
-        const target = visible(page.getByRole("combobox", { name: /as if it ran on/i }));
-        await target.fill("zznomatch");
+        const source = visible(page.getByRole("combobox", { name: "Your usage" }));
+        await (viewportName === "mobile" ? source.tap() : source.click());
+        await page.getByRole("listbox", { name: "Your usage" }).waitFor();
+        await page.waitForTimeout(300);
+        // What a finger or pointer would really hit, so a sticky header or bar over the open list fails here.
+        const covered = await source.evaluate((input) => {
+          const list = document.querySelector(".picker-menu ul").getBoundingClientRect();
+          const targets = [input, ...document.querySelectorAll(".picker-menu [role=option]")].filter((element) => {
+            const box = element.getBoundingClientRect();
+            const middle = box.top + box.height / 2;
+            return element === input || (middle > list.top && middle < list.bottom && middle < innerHeight);
+          });
+          return { shown: targets.length - 1, blocked: targets.filter((element) => {
+            const box = element.getBoundingClientRect();
+            const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+            return !element.contains(hit) && element !== hit;
+          }).map((element) => element.textContent || element.tagName) };
+        });
+        check(`${viewportName} open model picker is not covered`, covered.shown > 0 && covered.blocked.length === 0, JSON.stringify(covered));
+        await page.screenshot({ path: path.join(artifacts, `${viewportName}-picker-viewport.png`) });
+        await source.fill("zznomatch");
         check(`${viewportName} picker empty state`, (await text()).includes("No matches. Try"));
-        await target.press("Escape");
-        await target.fill("openai 6.3 astra");
-        check(`${viewportName} provider alias search`,await page.getByRole("option",{name:/gpt-6.3-astra/}).count()===1);
-        const switched = await analysisAfter((requestUrl) => requestUrl.includes("whatIf=gpt-6.3-astra"), () => target.press("Enter"));
+        await source.press("Escape");
+        await source.fill("anthropic sonnet 5.5");
+        check(`${viewportName} provider alias search`, await page.getByRole("option", { name: /claude-sonnet-5-5/ }).count() === 1);
+        const replayed = await analysisAfter((requestUrl) => requestUrl.includes("whatIfFrom=claude-sonnet-5-5"), () => source.press("Enter"));
+        check(`${viewportName} older recorded models can be replayed`, (await replayed.json()).whatIf?.replayedModels.join() === "claude-sonnet-5-5");
+        await ready();
+        const add = page.getByRole("combobox", { name: /Add model/ });
+        const press = async (name) => {
+          await add.fill(name);
+          const option = page.getByRole("listbox", { name: "Add model" }).getByRole("option").filter({ hasText: new RegExp(`^${name}[A-Z]`) }); // the provider follows the name
+          await (viewportName === "mobile" ? option.tap() : option.click());
+        };
+        while (await page.locator(".sim-row").count()) await page.getByRole("button", { name: /^Remove / }).first().click();
+        check(`${viewportName} simulator explains an empty comparison`, await page.locator(".sim-row").count() === 0 && (await text()).includes("Add up to three models to compare"));
+        await add.click();
+        const offered = await page.getByRole("listbox", { name: "Add model" }).getByRole("option").allInnerTexts();
+        check(`${viewportName} simulator offers Luna and no outdated model`, offered.filter((option) => /^GPT-6 Luna\b/.test(option)).length === 1 && !offered.some((option) => /3\.5|Haiku 4|GPT-5/.test(option)), offered.join(" | ").replace(/\s+/g, " "));
+        const switched = await analysisAfter((requestUrl) => requestUrl.includes("whatIf=gpt-6-luna"), () => press("GPT-6 Luna"));
         const body = await switched.json();
-        check(`${viewportName} cost lab what-if switch re-prices`, body.whatIf?.targetModel === "gpt-6.3-astra" && Number.isFinite(body.whatIf.simulatedCostUsd), JSON.stringify(body.whatIf ?? null).slice(0, 200));
+        check(`${viewportName} cost lab what-if switch re-prices`, body.whatIf?.targetModel === "gpt-6-luna" && Number.isFinite(body.whatIf.simulatedCostUsd), JSON.stringify(body.whatIf ?? null).slice(0, 200));
         await ready();
-        const extra=page.getByRole("combobox",{name:"Compare model 2"});
-        await extra.fill("opus 5.5");
-        const option = page.getByRole("option",{name:/claude-opus-5-5 /}).first();
-        const additional = await analysisAfter(url=>url.includes("compare=claude-opus-5-5"),()=>viewportName==="mobile"?option.tap():option.click());
+        const additional = await analysisAfter((requestUrl) => requestUrl.includes("compare=claude-opus-5-6"), () => press("Claude Opus 5.6"));
         await ready();
-        check(`${viewportName} two simulations on one snapshot`,(await additional.json()).comparisons.length===1 && await page.locator(".sim-row").count()===2);
+        check(`${viewportName} two simulations on one snapshot`, (await additional.json()).comparisons.length === 1 && await page.locator(".sim-row").count() === 2);
+        await analysisAfter((requestUrl) => requestUrl.includes("whatIf=gpt-6-luna") && requestUrl.includes("compare=claude-opus-5-6") && requestUrl.includes("whatIfFrom=claude-sonnet-5-5"), () => open("/cost-lab?range=all"));
+        await page.locator(".sim-row").nth(1).waitFor();
+        const names = () => page.locator(".sim-model span").allInnerTexts();
+        check(`${viewportName} cost lab remembers the comparison`, (await names()).join() === "GPT-6 Luna,Claude Opus 5.6", (await names()).join());
+        await page.locator(".sim-estimate").nth(1).waitFor();
+        const bounds = await page.locator(".sim-row").nth(viewportName === "mobile" ? 0 : 1).evaluate((row) => {
+          window.scrollTo(0, 0);
+          return [".sim-estimate", ".sim-change strong"].map((part) => { const box = row.querySelector(part).getBoundingClientRect(); return { width: box.width, height: box.height, top: box.top, bottom: box.bottom, left: box.left, right: box.right, fits: box.width > 0 && box.height > 0 && box.top >= 0 && box.left >= 0 && box.bottom <= innerHeight && box.right <= innerWidth }; });
+        });
+        check(`${viewportName} simulator results fit the first screen`, bounds.every((box) => box.fits), JSON.stringify(bounds));
         await noOverflow("cost-lab-what-if");
+        await page.getByRole("button", { name: "Details for GPT-6 Luna" }).click();
+        check(`${viewportName} details open inside their row`, await page.locator(".sim-row").first().getByText("By recorded model").isVisible());
+        await noOverflow("cost-lab-details");
+        // Keyboard: change a model in place, and focus returns to that row's control.
+        await page.getByRole("button", { name: "Change Claude Opus 5.6" }).focus();
+        await page.keyboard.press("Enter");
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Change Claude Opus 5.6");
+        await page.keyboard.press("Enter");
+        await page.keyboard.type("neon");
+        await analysisAfter((requestUrl) => requestUrl.includes("compare=gemini-4-neon"), () => page.keyboard.press("Enter"));
+        await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Change Gemini 4 Neon");
+        check(`${viewportName} keyboard changes a model in place`, (await names()).join() === "GPT-6 Luna,Gemini 4 Neon", (await names()).join());
         await shot("cost-lab-what-if");
+      });
+      await step("cost lab keeps its result between pages and forgets choices with local data", async () => {
+        const pick = () => page.evaluate(() => Object.keys(localStorage).some((key) => key.endsWith("repospend.costLab.v1")));
+        check(`${viewportName} cost lab remembers a comparison`, await pick());
+        await open("/cost-lab?range=all");
+        await page.locator(".sim-row").first().waitFor();
+        await page.evaluate(() => { history.pushState(null, "", "/repos?range=all"); window.dispatchEvent(new PopStateEvent("popstate")); });
+        await page.locator(".repo-table").waitFor();
+        let requests = 0;
+        const count = (request) => { if (request.url().includes("/api/analysis")) requests += 1; };
+        page.on("request", count);
+        await page.evaluate(() => { history.pushState(null, "", "/cost-lab?range=all"); window.dispatchEvent(new PopStateEvent("popstate")); });
+        await page.locator(".sim-row").first().waitFor();
+        page.off("request", count);
+        check(`${viewportName} returning to cost lab reuses its fresh result`, requests === 0, requests);
+
+        // Past the fresh window the same choices update in the background, and the saved comparison stays.
+        const go = (route) => page.evaluate((next) => { history.pushState(null, "", next); window.dispatchEvent(new PopStateEvent("popstate")); }, route);
+        let release;
+        const held = new Promise((resolve) => { release = resolve; });
+        const hold = async (route) => { await held; await route.continue().catch(() => {}); }; // The page may have dropped it already.
+        await go("/repos?range=all");
+        await page.locator(".repo-table").waitFor();
+        await page.route("**/api/analysis*", hold);
+        try {
+          await page.evaluate(() => { const now = Date.now.bind(Date); Date.now = () => now() + 61_000; });
+          await go("/cost-lab?range=all");
+          await page.locator(".report-status", { hasText: "Updating · showing results from" }).waitFor();
+          check(`${viewportName} an older comparison stays visible while it updates`, await page.locator(".sim-estimate").count() > 0 && !(await text()).includes("Calculating…"));
+          await page.getByRole("group", { name: "Pricing used for this view" }).getByRole("button", { name: "Rates on request date" }).click();
+          await page.getByText("Calculating…").first().waitFor();
+          check(`${viewportName} a comparison for other choices stays hidden while updating`, await page.locator(".sim-estimate").count() === 0 && !(await page.locator(".sim-table").innerText()).includes("$"));
+          release();
+          await page.locator(".sim-estimate").first().waitFor();
+        } finally {
+          release();
+          await page.unroute("**/api/analysis*", hold);
+        }
+
+        await page.route("**/api/settings/local-data", (route) => route.fulfill({ json: { path: "fixture", removed: true } }));
+        try {
+          await open("/settings?range=all");
+          page.once("dialog", (dialog) => dialog.accept());
+          await visible(page.getByRole("tab", { name: "Advanced" })).click();
+          await visible(page.getByRole("button", { name: "Clear local RepoSpend data" })).click();
+          for (let i = 0; i < 50 && await pick(); i += 1) await page.waitForTimeout(100);
+          check(`${viewportName} clearing local data forgets cost lab choices`, !(await pick()));
+          await analysisAfter((requestUrl) => !requestUrl.includes("whatIf="), () => open("/cost-lab?range=all"));
+          check(`${viewportName} cost lab opens with its default again`, true);
+        } finally { await page.unroute("**/api/settings/local-data"); }
       });
       check(`${viewportName} copy says API-equivalent`, /API-equivalent/i.test(settingsBody + repoBody + (await text())));
 
       check(`${viewportName} provider mock saw no unexpected calls`, !fs.readFileSync(providerLog, "utf8").includes("UNEXPECTED"), fs.readFileSync(providerLog, "utf8"));
-      check(`${viewportName} provider checks only start on Capacity`, providerChecks.length > 0 && providerChecks.every((pathname) => pathname === "/capacity"), providerChecks.join(","));
+      check(`${viewportName} provider checks start with the dashboard on any page`, new Set(providerChecks).size > 2 && !providerChecks.includes("none"), providerChecks.join(","));
       check(`${viewportName} made no external requests`, external.length === 0, external.join(", "));
       check(`${viewportName} no page or console errors`, errors.length === 0, errors.join(" | "));
       await context.close();
@@ -1181,6 +1382,307 @@ async function browserChecks(url) {
   } finally {
     await browser.close();
   }
+}
+
+// The reports behind Cost lab, Efficiency and RTK must be finished before anyone opens those pages.
+async function preparedReportChecks({ browser, options, origin, viewportName, step }) {
+  const reportPaths = ["/api/analysis", "/api/efficiency", "/api/rtk"];
+  const until = async (test, what) => {
+    for (let i = 0; i < 400; i += 1) { if (await test()) return; await new Promise((resolve) => setTimeout(resolve, 50)); }
+    throw new Error("timed out waiting for " + what);
+  };
+  /** A first visit in its own storage, with every API request and every loading placeholder recorded. */
+  const visit = async (body, saved) => {
+    const context = await browser.newContext({ ...options, colorScheme: "dark", timezoneId: "UTC" });
+    try {
+      await context.route((target) => target.origin !== origin && target.protocol.startsWith("http"), (route) => route.abort());
+      await context.addInitScript((choice) => {
+        if (choice && !localStorage.getItem("repospend.costLab.v1")) localStorage.setItem("repospend.costLab.v1", choice);
+        window.placeholders = [];
+        const placeholder = /Repricing local usage|Calculating…|Building the efficiency report|Reading (local|RTK)[^.…]*…/;
+        new MutationObserver(() => {
+          const match = document.querySelector("main")?.innerText.match(placeholder);
+          if (match) window.placeholders.push(match[0]);
+        }).observe(document, { childList: true, subtree: true, characterData: true });
+      }, saved && JSON.stringify(saved));
+      const page = await context.newPage();
+      page.setDefaultTimeout(20_000);
+      const all = [];
+      page.on("request", (request) => {
+        const target = new URL(request.url());
+        if (target.pathname.startsWith("/api/")) all.push({ request, path: target.pathname, params: target.searchParams, url: target.pathname + target.search, ahead: request.headers()["x-repospend-priority"] === "background", state: "open", started: all.length, running: all.filter((item) => item.state === "open" && reportPaths.includes(item.path)).length });
+      });
+      const end = (state) => (request) => { const item = all.find((entry) => entry.request === request); if (item) { item.state = state; item.finishedAfter = all.length; } };
+      page.on("requestfinished", end("done"));
+      page.on("requestfailed", end("dropped"));
+      const reports = () => all.filter((item) => reportPaths.includes(item.path));
+      const done = (path) => reports().filter((item) => item.path === path && item.state === "done");
+      const prepared = async (since = 0) => {
+        await until(() => reports().slice(since).some((item) => item.path === "/api/rtk" && item.state === "done") && reports().every((item) => item.state !== "open"), "prepared reports");
+        await page.waitForTimeout(200);
+      };
+      const show = async (name, section) => {
+        const nav = page.getByRole("navigation", { name: "Primary" }).getByRole("button", { name });
+        if (!(await nav.filter({ visible: true }).count())) await page.getByRole("button", { name: /menu|navigation|expand sidebar/i }).filter({ visible: true }).first().click({ timeout: 2_000 }).catch(() => {});
+        await nav.filter({ visible: true }).first().click();
+        if (section) await page.getByRole("navigation", { name: "Diagnostics" }).getByRole("button", { name: section }).click();
+      };
+      const spa = (target) => page.evaluate((next) => { history.pushState(null, "", next); window.dispatchEvent(new PopStateEvent("popstate")); }, target);
+      const goto = (target) => page.goto(new URL(target, origin).toString());
+      /** Holds or breaks matching requests until `release`. */
+      const hold = async (pattern) => {
+        let release;
+        const held = new Promise((resolve) => { release = resolve; });
+        await page.route(pattern, async (route) => { await held; await route.continue().catch(() => {}); });
+        return release;
+      };
+      await body({ page, all, reports, done, prepared, show, spa, goto, hold });
+    } finally {
+      await context.close();
+    }
+  };
+  const list = (items) => items.map((item) => `${item.state}${item.ahead ? "" : " (page)"} ${item.url}`).join(" | ");
+  const name = (label) => `${viewportName} ${label}`;
+
+  const saved = { targets: ["gpt-6-luna", "claude-opus-5-6"], from: "claude-sonnet-5-5" };
+  // The dashboard's default dates, a rolling window and a filtered scope, with the default and a saved comparison.
+  for (const [label, start, choice] of [["default comparison", "/", undefined], ["saved comparison", "/?range=all", saved], ["rolling 24 hours", "/?range=last24&source=claude", undefined]]) {
+    await step(`reports are ready before the first click (${label})`, () => visit(async ({ page, all, reports, done, prepared, show, goto }) => {
+      // The Claude fixture ran yesterday at 14:00 UTC, so a rolling day is read from yesterday 20:00, whatever the time is now.
+      if (start.includes("last24")) await page.clock.setFixedTime(new Date().setUTCHours(0, 0, 0, 0) - 4 * 3_600_000);
+      await goto(start);
+      await prepared();
+      const before = reports();
+      const simulated = before.filter((item) => item.path === "/api/analysis" && item.params.has("whatIf"));
+      const wanted = choice ? simulated[0]?.params.get("whatIf") === "gpt-6-luna" && simulated[0].params.getAll("compare").join() === "claude-opus-5-6" && simulated[0].params.get("whatIfFrom") === "claude-sonnet-5-5" : simulated.length === 1;
+      check(name(`prepares every report before the first click (${label})`), before.every((item) => item.state === "done" && item.ahead) && wanted && done("/api/analysis").length === (choice ? 1 : 2) && done("/api/efficiency").length === 1 && done("/api/rtk").length === 1, list(before));
+      const dashboard = all.find((item) => item.path === "/api/dashboard" && !item.params.has("optionsOnly"));
+      check(name(`prepares one report at a time after the open page has its data (${label})`), dashboard?.finishedAfter <= before[0].started && before.every((item) => item.running === 0), JSON.stringify({ dashboard: dashboard?.finishedAfter, first: before[0].started }));
+      const scope = (item) => ["from", "to", "source", "repo", "model"].map((key) => item.params.get(key)).join();
+      check(name(`prepares only the selected scope (${label})`), before.every((item) => scope(item) === scope(dashboard)) && !all.some((item) => /rtk\/global|cache\/warm/.test(item.path)), list(before));
+      await page.evaluate(() => { window.placeholders = []; });
+      await show("Cost Lab");
+      await page.locator(".sim-estimate").first().waitFor();
+      const rows = await page.locator(".sim-estimate").count();
+      await show("Efficiency");
+      await page.getByText("Model and effort", { exact: true }).waitFor();
+      await show("Diagnostics", "RTK");
+      await page.getByText("No RTK history yet").waitFor();
+      await show("Cost Lab");
+      await page.locator(".sim-estimate").first().waitFor();
+      await page.waitForTimeout(400);
+      const placeholders = await page.evaluate(() => window.placeholders);
+      check(name(`opening prepared pages asks for nothing again (${label})`), reports().length === before.length, list(reports().slice(before.length)));
+      check(name(`opening prepared pages shows no loading state (${label})`), placeholders.length === 0 && rows === (choice ? 2 : 1), JSON.stringify({ placeholders, rows }));
+    }, choice));
+  }
+
+  await step("opening a page joins its report in flight", () => visit(async ({ page, all, reports, prepared, show, goto, hold }) => {
+    const release = await hold("**/api/analysis*");
+    try {
+      await goto("/?range=all");
+      await until(() => reports().length === 1, "the first prepared report");
+      await show("Cost Lab");
+      await page.getByText("Repricing local usage…").waitFor();
+      await page.waitForTimeout(300);
+      check(name("opening Cost lab joins the prepared request"), reports().filter((item) => item.path === "/api/analysis").length === 1 && reports()[0].state === "open", list(reports()));
+      const opened = all.filter((item) => item.path === "/api/reports/opened").map((item) => item.request.headers()["x-repospend-report"]);
+      check(name("the joined request is announced once as open"), opened.length === 1 && Boolean(opened[0]) && opened[0] === reports()[0].request.headers()["x-repospend-report"], JSON.stringify(opened));
+    } finally { release(); }
+    await page.locator(".sim-estimate").first().waitFor();
+    await prepared();
+    const urls = reports().map((item) => item.url);
+    check(name("joined reports finish without duplicates"), new Set(urls).size === urls.length && reports().every((item) => item.state === "done"), list(reports()));
+  }));
+
+  await step("prepared reports follow the filters and wait for the open page", () => visit(async ({ page, all, reports, prepared, spa, goto, hold }) => {
+    const releaseDashboard = await hold(/\/api\/dashboard\?(?!.*optionsOnly)/);
+    const release = await hold("**/api/analysis*");
+    try {
+      await goto("/?range=all");
+      await until(() => all.some((item) => item.path === "/api/dashboard"), "the dashboard request");
+      await page.waitForTimeout(400);
+      check(name("nothing is prepared while the open page is loading"), reports().length === 0, list(reports()));
+      releaseDashboard();
+      await until(() => reports().length === 1, "the first prepared report");
+      await spa("/?range=all&source=claude");
+      await until(() => reports()[0].state === "dropped", "the old scope to be dropped");
+      check(name("changing a filter drops the old scope's report"), true);
+    } finally { releaseDashboard(); release(); }
+    await prepared();
+    check(name("reports are prepared again for the new filter only"), reports().slice(1).length === 4 && reports().slice(1).every((item) => item.params.get("source") === "claude" && item.state === "done"), list(reports()));
+    // A rescan makes every report old, so each one is prepared again.
+    const count = reports().length;
+    await page.getByRole("button", { name: "Refresh local scan" }).filter({ visible: true }).first().click();
+    await prepared(count);
+    check(name("a rescan prepares every report again"), new Set(reports().slice(count).map((item) => item.path)).size === 3, list(reports().slice(count)));
+  }));
+
+  await step("an old prepared report stays visible while it updates", () => visit(async ({ page, reports, prepared, show, goto, hold }) => {
+    await goto("/?range=all");
+    await prepared();
+    const count = reports().length;
+    const release = await hold("**/api/efficiency*");
+    try {
+      await page.evaluate(() => { const now = Date.now.bind(Date); Date.now = () => now() + 61_000; });
+      await show("Efficiency");
+      await page.locator(".report-status", { hasText: "Updating · showing results from" }).waitFor();
+      check(name("a report over a minute old shows its time while it updates"), await page.getByText("Model and effort", { exact: true }).isVisible());
+    } finally { release(); }
+    await page.locator(".report-status", { hasText: /^Updated/ }).waitFor();
+    const later = reports().slice(count);
+    check(name("an old report updates once, as the user's own request"), later.length === 1 && !later[0].ahead, list(later));
+  }));
+
+  await step("a report that fails to prepare recovers on its page", () => visit(async ({ page, reports, done, show, goto }) => {
+    let broken = true;
+    await page.route("**/api/analysis*", (route) => broken ? route.fulfill({ status: 500, body: "broken" }) : route.continue());
+    await goto("/?range=all");
+    await until(() => done("/api/rtk").length === 1 && done("/api/efficiency").length === 1, "the other reports");
+    check(name("a failed report stays quiet and does not stop the others"), !(await page.locator("body").innerText()).includes("Unable to run") && await page.locator(".recharts-wrapper:visible").count() > 0, list(reports()));
+    await show("Cost Lab");
+    await page.getByText("Unable to run the local cost analysis.").waitFor();
+    broken = false;
+    await page.getByRole("button", { name: "Retry" }).click();
+    await page.locator(".sim-estimate").first().waitFor();
+    check(name("retry recovers a report that failed to prepare"), true);
+  }));
+
+  await step("cost lab does not wait for the dashboard", () => visit(async ({ page, prepared, show, goto, hold }) => {
+    await goto("/efficiency?range=all");
+    await prepared();
+    const release = await hold(/\/api\/dashboard\?(?!.*optionsOnly)/);
+    try {
+      await page.evaluate(() => { window.placeholders = []; });
+      await show("Cost Lab");
+      await page.locator(".sim-estimate").first().waitFor();
+      const body = await page.locator("body").innerText();
+      check(name("prepared Cost lab opens while the dashboard is still loading"), !body.includes("Loading local usage") && (await page.evaluate(() => window.placeholders)).length === 0, body.slice(0, 200));
+      await page.locator(".lab-tabs").getByText("Value Index").click();
+      await page.getByText("Your request counts have not loaded yet.").waitFor();
+    } finally { release(); }
+    await page.getByText("Your request counts have not loaded yet.").waitFor({ state: "detached" });
+    await page.getByText("Your most used").waitFor();
+    check(name("Value Index adds your usage when the dashboard arrives"), true);
+  }));
+
+  await step("cost lab never shows or exports another scope", () => visit(async ({ page, prepared, spa, goto, hold }) => {
+    await goto("/cost-lab?range=all");
+    await prepared();
+    await page.locator(".lab-tabs").getByText("Weekly changes").click();
+    await page.getByText("Preview weekly report").click();
+    const download = page.getByRole("button", { name: "Download Markdown" });
+    check(name("a current weekly report can be exported"), await download.isEnabled());
+    let broken = true;
+    const fail = (route) => broken ? route.fulfill({ status: 500, body: "broken" }) : route.continue();
+    await page.route("**/api/analysis*", fail);
+    await spa("/cost-lab?range=all&source=claude");
+    await page.getByText("Unable to run the local cost analysis.").waitFor();
+    check(name("a failed filter change shows none of the old numbers"), await page.locator(".week-preview").count() === 0 && !(await page.locator(".cost-lab").innerText()).includes("$"));
+    await page.locator(".lab-tabs").getByText("Simulator").click();
+    check(name("a failed filter change keeps the tabs, rates and picked models"), await page.locator(".sim-row").count() === 1 && (await page.locator(".sim-row").innerText()).includes("Not calculated") && await page.getByRole("button", { name: "Rates on request date" }).isEnabled() && await page.getByRole("combobox", { name: /Add model/ }).isEnabled());
+    await page.locator(".lab-tabs").getByText("Weekly changes").click();
+    broken = false;
+    await page.getByRole("button", { name: "Retry" }).click();
+    await page.getByText("Preview weekly report").click();
+    await download.waitFor();
+    await prepared();
+    await page.unroute("**/api/analysis*", fail);
+    const release = await hold("**/api/analysis*");
+    try {
+      await page.getByRole("button", { name: "Refresh local scan" }).filter({ visible: true }).first().click();
+      await page.getByText("Repricing local usage…").waitFor();
+      check(name("a rescan withdraws the old weekly report"), await page.locator(".week-preview").count() === 0);
+      await page.locator(".lab-tabs").getByText("Simulator").click();
+      const lab = await page.locator(".cost-lab").innerText();
+      check(name("a rescan keeps the Cost lab controls without old figures"), await page.locator(".sim-row").count() === 1 && lab.includes("Calculating…") && !lab.includes("$"), lab);
+      await page.locator(".lab-tabs").getByText("Weekly changes").click();
+    } finally { release(); }
+    await page.getByText("Preview weekly report").click();
+    await download.waitFor();
+    check(name("the weekly report returns after the rescan"), await download.isEnabled());
+  }));
+
+  await step("RTK keeps its last report when the history cannot be read", () => visit(async ({ page, reports, prepared, show, goto }) => {
+    const row = { label: "e2e-alpha", repoKey: "e2e-alpha", eligible: 7, gross: 4321, input: 9000, output: 4679, oversized: 0, largestOutput: 900 };
+    const report = { total: row, repos: [row], agents: [row], families: [row], retrieved: null, linked: 0, unlinked: 0, earliest: null, invalid: 0 };
+    let body = report;
+    await page.route("**/api/rtk?*", (route) => route.fulfill({ json: body }));
+    await goto("/?range=all");
+    await prepared();
+    body = { status: "unreadable" };
+    await page.evaluate(() => { const now = Date.now.bind(Date); Date.now = () => now() + 61_000; });
+    await show("Diagnostics", "RTK");
+    await page.locator(".report-status", { hasText: "Couldn’t update · showing results from" }).waitFor();
+    check(name("an unreadable RTK history keeps the last figures"), await page.getByText("Initial command output").isVisible() && await page.getByText("9,000 input → 4,679 output").isVisible());
+    body = report;
+    await page.locator(".report-status").getByRole("button", { name: "Retry" }).click();
+    await page.locator(".report-status", { hasText: /^Updated/ }).waitFor();
+    body = { status: "unreadable" };
+    const count = reports().length;
+    await page.getByRole("button", { name: "Refresh local scan" }).filter({ visible: true }).first().click();
+    await page.getByText("RTK history could not be read.").waitFor();
+    await prepared(count);
+    body = { status: "missing" };
+    await page.getByRole("button", { name: "Retry" }).click();
+    await page.getByText("No RTK history yet").waitFor();
+    check(name("RTK explains an unreadable history and can retry"), true);
+  }));
+
+  await step("large simulator amounts never collide", () => visit(async ({ page, goto }) => {
+    await page.route("**/api/analysis*", async (route) => {
+      const json = await (await route.fetch()).json();
+      for (const [i, result] of [json.whatIf, ...(json.comparisons ?? [])].entries()) if (result) Object.assign(result, { actualCostUsd: 9876.54, simulatedCostUsd: i ? 1234.56 : 98765.43, comparableRequests: 123456, comparableAggregates: 23456, excludedRequests: 23456, excludedAggregates: 3456 });
+      Object.assign(json.totals, { knownCostUsd: 98765.43, unpricedRequests: 23456, unpricedAggregates: 3456 });
+      await route.fulfill({ json });
+    });
+    await goto("/cost-lab?range=all");
+    await page.locator(".sim-estimate").nth(1).waitFor();
+    const problems = [];
+    for (const width of viewportName === "mobile" ? [320, 390, 768] : [821, 1024, 1440]) for (const scale of [1, 1.3]) {
+      await page.setViewportSize({ width, height: 844 });
+      problems.push(...await page.evaluate(({ width, scale }) => {
+        const all = [...document.querySelectorAll(".sim-row, .sim-row *")];
+        for (const node of all) node.style.fontSize = "";
+        const sizes = all.map((node) => parseFloat(getComputedStyle(node).fontSize) * scale);
+        if (scale !== 1) all.forEach((node, i) => { node.style.fontSize = sizes[i] + "px"; });
+        const found = [];
+        for (const row of document.querySelectorAll(".sim-row")) {
+          const parts = [".sim-model", ".sim-estimate", ".sim-change strong", ".sim-change small", ".sim-recorded", ".sim-compared", ".sim-actions"].map((part) => {
+            const range = document.createRange(); range.selectNodeContents(row.querySelector(part));
+            return { part, box: range.getBoundingClientRect() };
+          });
+          parts.forEach(({ part, box }, i) => {
+            if (!(box.width > 0) || box.left < 0 || box.right > document.documentElement.clientWidth + 1) found.push(`${width}x${scale} ${part} ${Math.round(box.left)}-${Math.round(box.right)}`);
+            for (const other of parts.slice(i + 1)) if (Math.min(box.right, other.box.right) - Math.max(box.left, other.box.left) > 1 && Math.min(box.bottom, other.box.bottom) - Math.max(box.top, other.box.top) > 1) found.push(`${width}x${scale} ${part} overlaps ${other.part}`);
+          });
+        }
+        for (const input of document.querySelectorAll(".sim-controls input")) if (input.scrollWidth > input.clientWidth + 1) found.push(`${width}x${scale} "${input.value}" is cut off`);
+        if (document.documentElement.scrollWidth > document.documentElement.clientWidth + 1) found.push(`${width}x${scale} page overflow ${document.documentElement.scrollWidth}`);
+        return found;
+      }, { width, scale }));
+      if (width === 320 && scale === 1) {
+        const layout = await page.evaluate(() => {
+          window.scrollTo(0, 0);
+          const box = (selector) => [...document.querySelectorAll(selector)].map((node) => { const { top, bottom, left, right, width, height } = node.getBoundingClientRect(); return { top, bottom, left, right, width, height, clipped: node.scrollWidth > node.clientWidth + 1 }; });
+          return { label: getComputedStyle(document.querySelector(".sim-estimate"), "::before").content, height: innerHeight, width: innerWidth, results: [box(".sim-estimate")[0], box(".sim-change strong")[0]], rates: box(".pricing-strip button"), actions: box(".sim-actions button"), title: box(".sim-head h2")[0], icon: box(".sim-head h2 svg")[0] };
+        });
+        check(name("the first estimate and difference fit a 320px screen"), layout.results.every((box) => box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= layout.height && box.left >= 0 && box.right <= layout.width), JSON.stringify(layout.results));
+        check(name("stacked rows label the estimate"), layout.label === '"Estimate"', layout.label);
+        check(name("rate choices share one line at 320px"), layout.rates.length === 2 && layout.rates[0].top === layout.rates[1].top && [...layout.rates, ...layout.actions].every((box) => box.height >= 44 && !box.clipped) && layout.title.height < 30 && layout.icon.top >= layout.title.top && layout.icon.bottom <= layout.title.bottom, JSON.stringify({ rates: layout.rates, title: layout.title, icon: layout.icon }));
+        const rates = page.getByRole("group", { name: "Pricing used for this view" });
+        check(name("short rate labels keep their full names"), await rates.getByRole("button", { name: "Current rates", exact: true }).count() === 1 && await rates.getByRole("button", { name: "Rates on request date", exact: true }).count() === 1);
+      }
+      if (width === 320 || width === 1024) await page.screenshot({ path: path.join(artifacts, `simulator-large-${width}-${scale}.png`), fullPage: true });
+    }
+    check(name("large simulator amounts stay apart and on screen"), problems.length === 0, problems.join(" | "));
+  }, saved));
+
+  await step("a page opened directly loads its own report first", () => visit(async ({ reports, prepared, goto }) => {
+    await goto("/efficiency?range=all");
+    await prepared();
+    check(name("direct entry asks for its own report first, once"), reports()[0].path === "/api/efficiency" && !reports()[0].ahead && reports().filter((item) => item.path === "/api/efficiency").length === 1 && reports().slice(1).every((item) => item.ahead), list(reports()));
+  }));
 }
 
 function checkPackageContents() {

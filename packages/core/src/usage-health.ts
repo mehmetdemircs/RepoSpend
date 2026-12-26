@@ -36,7 +36,7 @@ function buildKeyInsights({ sessions, summary, repos, sourceApps }: UsageHealthI
   if (summary.noCodeChangeSessions === 0 && summary.sessionCount > 0) {
     insights.push({ label: "No-edit sessions", text: "No no-edit sessions were detected.", metric: "0", tone: "good" });
   } else if (summary.noCodeChangeSessions > 0) {
-    insights.push({ label: "No-edit sessions", text: `${count(summary.noCodeChangeSessions, "session")} used tokens without detected file edits.`, metric: count(summary.noCodeChangeSessions, "session"), tone: "attention" });
+    insights.push({ label: "No-edit sessions", text: `${count(summary.noCodeChangeSessions, "session")} had no detected file edits.`, metric: count(summary.noCodeChangeSessions, "session"), tone: "attention" });
   }
   if (mostUsedApp) insights.push({ label: "Most-used app", text: `${mostUsedApp.label} accounts for most detected local Codex usage.`, metric: tokens(mostUsedApp.totalTokens), tone: "neutral" });
   if (summary.inputTokens > 0) {
@@ -218,7 +218,7 @@ const healthSignalDetectors: HealthSignalDetector[] = [
       id: "no-code-sessions",
       tone: "attention",
       title: "Many sessions have no detected edits",
-      detail: `${count(summary.noCodeChangeSessions, "session")} used tokens without detected file edits; ${count(highTokenNoCode.length, "above-average token session")} counted as affected.`,
+      detail: `${count(summary.noCodeChangeSessions, "session")} had no detected file edits; ${count(highTokenNoCode.length, "above-average token session")} counted as affected.`,
       action: "Some may be research-only, but high-token no-edit sessions are worth reviewing.",
       actionTarget: "sessions",
       actionLabel: "Open affected sessions",

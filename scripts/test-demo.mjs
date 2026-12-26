@@ -1,18 +1,9 @@
 // Smoke-test the actual static export, with no RepoSpend API or network fallback.
 import fs from "node:fs";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { startDemo, launchBrowser } from "./demo-preview.mjs";
 
-const web = new URL("../apps/web/", import.meta.url);
-const { preview } = createRequire(new URL("package.json", web))("vite");
-const server = await preview({
-  root: fileURLToPath(web),
-  configFile: fileURLToPath(new URL("vite.demo.config.ts", web)),
-  preview: { port: 0 },
-});
-const origin = "http://127.0.0.1:" + server.httpServer.address().port;
+const { server, origin } = await startDemo();
 const host = "https://demo.repospend.com";
 const reports = ["/", "/agents", "/cost-lab", "/capacity", "/repos", "/sessions", "/models",
   "/efficiency", "/agent-friction", "/rtk", "/insights", "/settings"];
@@ -63,7 +54,7 @@ try {
   assert.equal(titles.size, documents.length);
   assert.equal(descriptions.size, documents.length);
   console.log(`Crawled ${documents.length} static documents and ${paths.length} sitemap entries`);
-  browser = await chromium.launch();
+  browser = await launchBrowser();
   for (const width of [1440, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 940 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(6500);
@@ -110,7 +101,13 @@ try {
         await evidence.first().click();
         await page.waitForURL("**/sessions/**");
         await page.goto(origin + "/");
-        await page.getByRole("button",{name:/Weekly report/}).click();
+        const journeys = page.getByRole("navigation", { name: "Demo journeys" });
+        for (const [name, result] of [[/Trace a repo/, "$75.15"], [/Compare rates/, "Simulator"], [/Check resets/, "14% left"]]) {
+          await journeys.getByText(name).click();
+          await page.getByText(result).first().waitFor();
+          await page.goto(origin + "/");
+        }
+        await journeys.getByText(/Weekly report/).click();
         await page.getByText("Preview weekly report").waitFor();
       }
       if (path === "settings") {
@@ -122,7 +119,7 @@ try {
         await page.reload();
         await page.getByText("$75.15").first().waitFor();
         await page.getByRole("button", { name: "Cost lab", exact: true }).click();
-        await page.getByText(/Replays sample requests/).waitFor();
+        await page.getByText(/Replays sample usage/).waitFor();
         await checkHead(page);
         await page.getByText("$75.15").first().waitFor();
         await page.goBack();
@@ -144,10 +141,10 @@ try {
         assert.doesNotMatch(preview, /one-ring-infra|lotr-session|middle-earth/);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         await page.getByRole("button", {name:"Simulator", exact:true}).click();
-        const picker = page.getByRole("combobox", { name: "As if it ran on" });
-        await picker.fill("gpt-6.2-sol");
-        await picker.press("Enter");
-        await page.locator(".sim-row").filter({hasText:"gpt-6.2-sol"}).first().waitFor();
+        await page.getByRole("button", { name: "Remove Gemini 4 Neon", exact: true }).click();
+        await page.getByRole("combobox", { name: /Add model/ }).fill("GPT-6.2 Sol");
+        await page.getByRole("option", { name: /GPT-6\.2 Sol/ }).first().click();
+        await page.locator(".sim-row").filter({hasText:"GPT-6.2 Sol"}).first().waitFor();
       }
       if (path === "capacity") assert.equal(await page.getByText("Refresh provider usage").count(), 0);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), path);

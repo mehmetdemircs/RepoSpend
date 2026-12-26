@@ -6,7 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { NormalizedUsage, PricingRequest, RepoSpendConfig, SourceStatus } from "@repospend/types";
 import { readJsonCache, writeJsonCache } from "../cache.js";
 import type { PricingTable } from "../pricing.js";
-import { buildRequestSession, errorMessage } from "./request-session.js";
+import { buildRequestSession, errorMessage, isoFromEpochMs } from "./request-session.js";
 import { sqliteFileSignature, sqliteRows, tableExists, withSqliteSnapshot } from "./sqlite-snapshot.js";
 import type { SourceScanWindow } from "./types.js";
 
@@ -84,11 +84,10 @@ export function scanAntigravity(options: AntigravityAdapterOptions): Antigravity
   let unreadableFileCount = 0;
   let malformedFileCount = 0;
 
+  // A window never skips a file, so counts and warnings are the same for each. Callers narrow the sessions by date.
   for (const filePath of files) {
     const id = path.basename(filePath, ".db");
     if (seenConversations.has(id)) continue;
-    // Active conversations may only have new requests in the WAL, so use the newer of the two.
-    if (options.scanWindow?.fromMs !== undefined && latestMtimeMs(filePath) < options.scanWindow.fromMs) continue;
     seenConversations.add(id);
     try {
       const conversation = readConversation(filePath);
@@ -494,7 +493,7 @@ function timestampFromMessage(blob: Uint8Array): string | undefined {
   const seconds = fieldVarint(fields, 1);
   if (!seconds) return undefined;
   const nanos = Math.min(fieldVarint(fields, 2) ?? 0, 999_999_999);
-  return new Date(seconds * 1000 + Math.floor(nanos / 1_000_000)).toISOString();
+  return isoFromEpochMs(seconds * 1000 + Math.floor(nanos / 1_000_000));
 }
 
 function latestMtimeMs(filePath: string): number {

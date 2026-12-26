@@ -89,6 +89,22 @@ export function count(value: number, noun: string): string {
   return `${compactNumber(value)} ${pluralize(noun, value)}`;
 }
 
+/** Recorded requests, then aggregates (usage recorded without its separate requests), which are never counted as requests. */
+export function usageCount(requests: number, aggregates: number, prefix = ""): string {
+  const parts = [requests || !aggregates ? count(requests, `${prefix}request`) : "", aggregates ? count(aggregates, `${prefix}aggregate`) : ""];
+  return parts.filter(Boolean).join(" + ");
+}
+
+/** A short note such as "3 unpriced", or "3 requests + 1 aggregate unpriced" when the gap is not only requests. */
+export function usageNote(requests: number, aggregates: number, word: string): string {
+  return `${aggregates ? usageCount(requests, aggregates) : compactNumber(requests)} ${word}`;
+}
+
+type PricedCounts = { pricedRequests: number; pricedAggregates: number; unpricedRequests: number; unpricedAggregates: number };
+export const hasPricedUsage = (usage: Pick<PricedCounts, "pricedRequests" | "pricedAggregates">) => usage.pricedRequests + usage.pricedAggregates > 0;
+/** Everything left out of a cost, whether requests or aggregates. */
+export const unpricedUsage = (usage: Pick<PricedCounts, "unpricedRequests" | "unpricedAggregates">) => usage.unpricedRequests + usage.unpricedAggregates;
+
 export function countExact(value: number, noun: string): string {
   return `${new Intl.NumberFormat().format(value)} ${pluralize(noun, value)}`;
 }

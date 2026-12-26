@@ -258,66 +258,90 @@ export async function claudeUsage(command = runUsageCommand): Promise<ClaudeResu
   }
 }
 
-export function mergeUsage(previous: CapacityWindow[], rows: CapacityWindow[][]) {
-  const providers = ["Claude Code", "Antigravity"];
-  const failed = providers.filter((_, i) => !rows[i]?.length);
-  const reports = [...previous.filter((w) => failed.includes(w.provider)), ...rows.flat()];
-  return { failed, reports };
-}
+const liveCurrent = (live: CapacityWindow[], failed: boolean, now: number) => live.length > 0 && !failed && now - live[0]!.observed <= 1800000;
 // Pick one whole Codex observation, keeping its own time; windows from different sources never mix.
 // A successful live reading wins while it is current (30 minutes, like the page): a newer log line can come from
 // another session or account. After a failed check or once it is old, the newer observation wins and is labeled.
 export function pickCodex(live: CapacityWindow[], log: CapacityWindow[], liveFailed = false, now = Date.now()) {
-  if (live.length && !liveFailed && now - live[0]!.observed <= 1800000) return { rows: live, source: "app-server" as const };
+  if (liveCurrent(live, liveFailed, now)) return { rows: live, source: "app-server" as const };
   if (live.length && live[0]!.observed >= (log[0]?.observed ?? 0)) return { rows: live, source: "app-server" as const };
   return log.length ? { rows: log, source: "log" as const } : { rows: [] };
 }
-let claudeFailure: CapacityReport["claudeFailure"];
-let codexFailure: CapacityReport["codexFailure"];
-let codexLive: CapacityWindow[] = [];
-let failed: string[] = [];
-let reports: CapacityWindow[] = [];
-let refresh: Promise<void> | undefined;
-let refreshAvailableAt = 0;
-export async function capacity(update: boolean, readCodex: () => Promise<CodexResult> = codexUsage): Promise<CapacityReport> {
-  if (update && !refresh && Date.now() >= refreshAvailableAt) {
-    refreshAvailableAt = Date.now() + 30000;
-    refresh = Promise.all([
-      claudeUsage(),
-      runUsageCommand("agy", ["usage", "--json"])
-        .then((s) => agyWindows(s, Date.now()))
-        .catch(() => []),
-      readCodex(),
-    ])
-      .then(([claude, agy, codex]) => {
-        claudeFailure = claude.failure;
-        ({ reports, failed } = mergeUsage(reports, [claude.rows, agy]));
-        codexFailure = codex.failure;
-        // A failed check keeps the previous live reading with its original time.
-        if (codex.rows.length) codexLive = codex.rows;
-      })
-      .finally(() => {
-        refresh = undefined;
-      });
-  }
-  // Navigation can start a read while an explicit refresh is still pending.
-  if (refresh) await refresh;
-  let log: CapacityWindow[] = [];
-  try {
-    log = latestCodex();
-  } catch {
-    /* Missing or changing rollout. */
-  }
-  const codex = pickCodex(codexLive, log, codexFailure !== undefined);
-  const windows = [...codex.rows, ...reports];
-  return {
-    ...capacitySources(),
-    refreshAvailableAt,
-    failed,
-    ...(claudeFailure ? { claudeFailure } : {}),
-    ...(codexFailure ? { codexFailure } : {}),
-    ...(codex.source ? { codexSource: codex.source } : {}),
-    windows,
-    unavailable: ["Codex", "Claude Code", "Antigravity"].filter((p) => !windows.some((w) => w.provider === p)),
+type Readers = { claude: () => Promise<ClaudeResult>; agy: () => Promise<CapacityWindow[]>; codex: () => Promise<CodexResult> };
+const localReaders: Readers = {
+  claude: () => claudeUsage(),
+  agy: async () => agyWindows(await runUsageCommand("agy", ["usage", "--json"]), Date.now()),
+  codex: () => codexUsage(),
+};
+// Just under the dashboard's one-minute timer, so timer drift never skips a tab's own next check.
+const automaticGapMs = 55_000;
+export function createCapacity(read: Readers = localReaders, readLog = latestCodex) {
+  let claudeFailure: CapacityReport["claudeFailure"];
+  let codexFailure: CapacityReport["codexFailure"];
+  let checkedAt: number | undefined;
+  let startedAt: number | undefined;
+  const running = new Map<string, Promise<void>>();
+  // The last successful reading per provider, each with its own observed time. A failed check never replaces or redates it.
+  const live = new Map<string, CapacityWindow[]>();
+  const failed = new Set<string>();
+  const settle = (provider: string, rows: CapacityWindow[]) => {
+    if (rows.length) live.set(provider, rows);
+    if (rows.length) failed.delete(provider);
+    else failed.add(provider);
+  };
+  // One check per provider at a time. A provider that already answered is asked again even while a slower one is still busy.
+  const once = (provider: string, start: () => Promise<void>) => {
+    const pending = running.get(provider) ?? start().finally(() => running.delete(provider));
+    running.set(provider, pending);
+    return pending;
+  };
+  // Each provider publishes as soon as it answers, so a slow one never holds back the others.
+  const check = () => Promise.all([
+    once("Claude Code", () => read.claude().catch((): ClaudeResult => ({ rows: [], failure: "command" })).then(({ rows, failure }) => {
+      claudeFailure = failure;
+      settle("Claude Code", rows);
+    })),
+    once("Antigravity", () => read.agy().catch(() => []).then((rows) => settle("Antigravity", rows))),
+    once("Codex", () => read.codex().catch((): CodexResult => ({ rows: [], failure: "command" })).then(({ rows, failure }) => {
+      codexFailure = failure;
+      if (rows.length) live.set("Codex", rows);
+    })),
+  ]).then(() => { checkedAt = Date.now(); });
+
+  /**
+   * `update` checks every provider now, joining any still being asked. An `automatic` one from another tab within the
+   * same minute waits for the check already made instead of repeating it. Without `update`, the last readings return at once.
+   */
+  return async function capacity(update: boolean, automatic = false): Promise<CapacityReport> {
+    if (update) {
+      if (automatic && startedAt !== undefined && Date.now() - startedAt < automaticGapMs) await Promise.all(running.values());
+      else {
+        startedAt = Date.now();
+        await check();
+      }
+    }
+    const codexLive = live.get("Codex") ?? [];
+    let log: CapacityWindow[] = [];
+    // Session logs can only win once the live reading is old or its check failed, so skip them otherwise.
+    if (!liveCurrent(codexLive, codexFailure !== undefined, Date.now())) {
+      try {
+        log = readLog();
+      } catch {
+        /* Missing or changing rollout. */
+      }
+    }
+    const codex = pickCodex(codexLive, log, codexFailure !== undefined);
+    const windows = [...codex.rows, ...(live.get("Claude Code") ?? []), ...(live.get("Antigravity") ?? [])];
+    return {
+      ...capacitySources(),
+      ...(checkedAt ? { checkedAt } : {}),
+      failed: [...failed],
+      ...(claudeFailure ? { claudeFailure } : {}),
+      ...(codexFailure ? { codexFailure } : {}),
+      ...(codex.source ? { codexSource: codex.source } : {}),
+      windows,
+      unavailable: ["Codex", "Claude Code", "Antigravity"].filter((p) => !windows.some((w) => w.provider === p)),
+    };
   };
 }
+export const capacity = createCapacity();

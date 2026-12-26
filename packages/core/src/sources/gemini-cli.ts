@@ -55,12 +55,13 @@ export function scanGeminiCli(options: GeminiCliAdapterOptions): GeminiCliScanRe
   const tmpRoot = path.join(geminiHome, "tmp");
   const warnings: string[] = [];
   const projectRoots = readProjectRegistry(geminiHome, warnings);
-  const files = discoverChatFiles(tmpRoot, warnings).filter((file) => mayOverlapWindow(file, options.scanWindow));
+  const files = discoverChatFiles(tmpRoot, warnings);
   const sessions = new Map<string, GeminiSession>();
   let parseFailureCount = 0;
   let unreadableFileCount = 0;
   let malformedFileCount = 0;
 
+  // A window never skips a file, so counts, warnings and start times are the same for each. Callers narrow the sessions by date.
   for (const file of files) {
     let text: string;
     try {
@@ -289,15 +290,6 @@ function readProjectRegistry(geminiHome: string, warnings: string[]): Map<string
   if (Array.isArray(projects)) for (const item of projects) add(asRecord(item)?.path ?? asRecord(item)?.root, asRecord(item)?.id ?? asRecord(item)?.name);
   else for (const [projectPath, id] of Object.entries(asRecord(projects) ?? {})) add(projectPath, typeof id === "string" ? id : asRecord(id)?.id ?? asRecord(id)?.name);
   return byId;
-}
-
-function mayOverlapWindow(file: string, window: SourceScanWindow | undefined): boolean {
-  if (window?.fromMs === undefined) return true;
-  try {
-    return fs.statSync(file).mtimeMs >= window.fromMs;
-  } catch {
-    return true;
-  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

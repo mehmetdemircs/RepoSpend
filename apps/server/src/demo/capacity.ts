@@ -8,7 +8,7 @@ export function demoCapacity(): CapacityReport {
   const window = (provider: string, pool: string, window: string, remaining: number, minutes: number): CapacityWindow =>
     ({ provider, pool, window, remaining, observed: demoNow - 120000, reset: demoNow + minutes * 60000 });
   return {
-    copilotDetected: true, cursorEnabled: false, failed: [], unavailable: [], refreshAvailableAt: 0,
+    copilotDetected: true, cursorEnabled: false, failed: [], unavailable: [],
     windows: [
       window("Codex", "Account", "5 hours", 14, 42),
       window("Codex", "Account", "Weekly", 38, 3480),

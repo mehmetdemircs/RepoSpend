@@ -135,7 +135,13 @@ export function providerForModel(model: string | undefined): string | undefined 
 
 export function isoFromMs(value: unknown): string | undefined {
   const ms = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
-  return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : undefined;
+  return ms > 0 ? isoFromEpochMs(ms) : undefined;
+}
+
+/** Undefined for times outside the range Date supports, where toISOString would throw and lose the whole scan. */
+export function isoFromEpochMs(ms: number): string | undefined {
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
 export function isoFromString(value: unknown): string | undefined {
@@ -149,6 +155,8 @@ export function nonNegative(value: unknown): number {
   return Number.isFinite(number) && number > 0 ? Math.trunc(number) : 0;
 }
 
+/** Safe to store and show. A JSON parser quotes the text it failed on, which can be part of a prompt. */
 export function errorMessage(error: unknown): string {
+  if (error instanceof SyntaxError) return "invalid_json";
   return error instanceof Error ? error.message : String(error);
 }

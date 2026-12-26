@@ -2,6 +2,40 @@
 
 All notable changes to RepoSpend will be documented in this file.
 
+## 0.4.2
+
+- The static demo links directly from Overview to a sample repository, Cost lab, Capacity and the weekly report. The README uses versioned website images so the npm package no longer needs screenshot PNGs.
+
+- Compressed Codex history (`.jsonl.zst`) is now read. Codex compresses older sessions, so their usage was missing or incomplete. Files are read in pieces, whatever their size, and a session with several copies, even renamed ones, counts once. The most complete copy wins, archived or not and whichever is newer, and keeps the title and details Codex stored. A copy that is damaged never replaces an intact one, even if it seems to hold more, and RepoSpend warns you. Without an intact copy, the readable part still counts and is marked incomplete. This needs Node 22.15 or later in the 22 line, or 23.8 or later. Older versions show a warning that says what to install.
+- Once the page you opened has loaded, RepoSpend prepares Cost lab, including your model comparison, Efficiency and RTK for the same dates and filters, so they open without a wait. Reports you open always go first, including one still being prepared, and changing a filter stops work on the old one. It reads nothing outside your selection except the two weeks that **Weekly changes** compares. Results older than a minute stay visible, with their time, while they update. Unchanged Claude Code transcripts are no longer read again on every scan.
+- **Capacity** is now checked when the dashboard opens and every minute while it's open, whichever page you're on. Before, only the Capacity page checked. It uses your signed-in Codex, Claude Code and Antigravity tools and requests no AI responses. The page shows your last readings at once and lets you refresh at any time, even during an automatic check. There is no 30-second wait. Several open tabs share one automatic check a minute. Each provider updates as soon as it answers and keeps its own **Last read** time, so one failure no longer holds back or redates the others.
+- The **Cost lab** simulator shows results first. Each model you pick is one row with the recorded cost, the estimate, the difference and how many requests were compared. Change or remove it in place, or open its details. The rate choice and pricing details take less room.
+- **Cost lab** opens with a current model you haven't used yet, instead of an old one. A dated or provider-prefixed ID counts as the same model. Search for up to three of the latest models, including GPT-6 Luna, by name. Your own usage is listed most used first, including older models. RepoSpend remembers your comparison. Models you priced yourself are offered too.
+- Claude Code sessions that only ran commands such as `/usage` are labeled **Local commands only** and cost $0. They no longer count as missing usage. Sessions with a prompt, an unfinished command or no recorded usage still do.
+- **Settings → Pricing** can count a model you run yourself, such as one served by Ollama, as $0. The choice covers that provider and model only. Blank or zero rates still mean the price is unknown.
+- Claude Sonnet 4.5 and Sonnet 4 requests above 200K input tokens use the long-context rates Anthropic published for them: $6 input, $0.60 cache reads, $7.50 5-minute and $12 1-hour cache writes, and $22.50 output per million tokens, for the whole request. Smaller requests, Sonnet 4.6 and later, and GitHub Copilot are unchanged.
+- **Last 7, 14 and 30 days** now cover exactly that many dates, today included. They used to include one extra day.
+- CLI commands reject unknown options, invalid dates, unknown sources and unknown export formats with a message and exit code 1. Before, a typo such as `--form` was ignored and the report covered everything. Scripts that pass extra arguments need them removed.
+- Add `repospend --version`, and `--help` on every command. An invalid `REPOSPEND_PORT` explains the problem.
+- `by-day` and `by-hour` list results in time order instead of by cost. `doctor` prints each source warning.
+- One unreadable Claude Code folder no longer hides the projects after it, and an impossible timestamp no longer loses the sessions around it.
+- Smaller models without a published rate, such as `gpt-4.1-mini`, stay unpriced instead of using the larger model's rate.
+- A setting of the wrong type in `~/.repospend/config.json` is ignored with a warning instead of breaking the scan. Saving settings then keeps the original as `config.json.bak`.
+- Data Health says **No sessions** instead of 100% coverage when there is nothing to measure. Models no longer names a best model for cache reuse or reasoning when the value is 0.
+
+- A shorter date range shows the same sessions and Data Health counts whether it was scanned on its own or taken from a longer scan. Copilot and Gemini CLI sessions stored in several files stay whole, a renamed Codex copy is compared with its original first, the Claude service tier is the one used in those dates, a Codex subagent keeps the app that started it, and files too damaged to date are counted by when they were last changed.
+- A complete Codex transcript that was moved to the archive under another name now counts for its session. Archived sessions Codex no longer lists are still left out.
+- A Codex session that switched provider or model is priced turn by turn, also when it recorded only running totals. Cost lab doesn't count those totals as request-level detail.
+- **Cost lab** counts recorded requests and aggregates separately, such as "5 of 5 requests + 2 of 2 aggregates". An aggregate is a model or session total recorded without its separate requests, and it used to count as one request. Costs are unchanged.
+- Counting a local model as $0 no longer removes the cost of turns a hosted provider served.
+- The weekly report counts Claude Code sessions that only ran local commands, without calling their usage missing.
+- Damaged transcript lines are reported by line number only, never with their text, and one unreadable Codex folder no longer hides the others.
+- Leaving a page's dates or filters stops the scan and Git reads nobody is waiting for. A stopped scan no longer leaves private copies of local databases in the temporary folder.
+- **Cost lab** keeps the models you picked, including ones from Value Index that are not in the recommended list. Text under the bars now says what the marker means.
+- The $0 choice for a model you run yourself also replaces a paid rate matched from the model's name, and works however the provider's name is capitalized. **Settings → Pricing** now offers it in that case, also when a hosted provider ran the same model.
+- CLI reports reject `--from` later than `--to` on the same day, and empty filters such as `--repo ""`, which used to report everything.
+- The parse cache keeps one entry per transcript instead of one per change. It is rebuilt once after this update. A Claude Code line over 256 MB is skipped and reported instead of stopping that file.
+
 ## 0.4.1
 
 - Claude Opus 5.6 and Sonnet 5.6 are priced at their published Standard rates, the same as 5.5. The Opus 5.6 fast-mode rate applies only on Anthropic-managed Google Cloud, which local records cannot confirm, so fast turns stay unpriced unless you add that rate in **Settings → Pricing**.

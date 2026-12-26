@@ -1,4 +1,4 @@
-import { addCostCoverage, isPartlyPriced, unpricedTokensOf, type NormalizedUsage, type PricingRequest, type Summary, type UsageGroup } from "@repospend/types";
+import { addCostCoverage, isLocalCommandSession, isPartlyPriced, unpricedTokensOf, type NormalizedUsage, type PricingRequest, type Summary, type UsageGroup } from "@repospend/types";
 import { sessionPricingNotes, sessionWithRequests, timedRequests } from "./filters.js";
 import { defaultPricing, type PricingTable } from "./pricing.js";
 
@@ -64,7 +64,9 @@ export function groupByRepo(sessions: NormalizedUsage[]): UsageGroup[] {
   }));
 }
 
-export function groupByModel(sessions: NormalizedUsage[]): UsageGroup[] {
+export function groupByModel(allSessions: NormalizedUsage[]): UsageGroup[] {
+  // A session that only ran local commands has no model to report as missing.
+  const sessions = allSessions.filter((session) => !isLocalCommandSession(session));
   const groups = new Map<string, UsageGroup>();
   for (const session of sessions) {
     for (const slice of sessionModelSlices(session)) {

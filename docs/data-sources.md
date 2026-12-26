@@ -1,6 +1,6 @@
 # Data Sources
 
-Your local history stays on your computer: usage scans read local files without changing them, and RepoSpend uploads nothing. Capacity is different: it checks only your limits, using your signed-in Codex, Claude Code and Antigravity tools, when you open it, every minute while it stays open and when you refresh. Those tools may contact their providers and update their own local data. RepoSpend sends no prompts or code and requests no AI generation. The exact commands are under [Capacity](#capacity-efficiency-and-rtk). The demo shows simulated limits and runs none of them.
+Your local history stays on your computer: usage scans read local files without changing them, and RepoSpend uploads nothing. Capacity is different: it checks only your limits, using your signed-in Codex, Claude Code and Antigravity tools, when the dashboard opens, every minute while it's open on any page and when you refresh. Those tools may contact their providers and update their own local data. RepoSpend sends no prompts or code and requests no AI generation. The exact commands are under [Capacity](#capacity-efficiency-and-rtk). The demo shows simulated limits and runs none of them.
 
 ## Codex
 
@@ -8,6 +8,20 @@ RepoSpend reads Codex data from:
 
 - `~/.codex/state_5.sqlite`
 - `~/.codex/sessions`
+- `~/.codex/archived_sessions`, only for sessions listed in the database or with a copy in `sessions`
+
+Codex compresses older rollouts to `.jsonl.zst`. RepoSpend streams them with
+Node's built-in Zstandard support (Node 22.15 or later in the 22 line, or 23.8
+or later) and never writes an expanded copy. On older Node versions a warning
+says how many files were skipped and what to install. If the database still
+names the old `.jsonl` path, RepoSpend finds the compressed file by session ID.
+When several files hold the same session, only the most complete intact one counts, with
+the title and details the database stores. That includes archived copies of a
+session still in `sessions`, also under another file name: the session ID inside
+decides. A file that carries a session ID in its name is taken to hold that session.
+Copies are compared before the date range applies. The database can lag behind a transcript, so a session
+counts in a date range when its own records reach it. A damaged compressed file
+never replaces an intact copy, even if more tokens can be read from it, and the skipped file is named in a warning. Without an intact copy, the damage is reported on its session and the file is read again on the next scan.
 
 The Codex adapter opens SQLite in read-only mode and recursively scans session files when the sessions directory exists. Missing files, old schemas, unreadable paths, and missing fields are reported as warnings rather than fatal errors.
 
@@ -27,6 +41,11 @@ RepoSpend scans:
 - `~/.config/claude/projects`
 - `~/Library/Application Support/Claude/local-agent-mode-sessions`
 - `~/.config/Claude/local-agent-mode-sessions`
+
+A session that only ran local commands such as `/usage` made no model request.
+When every command in the transcript finished and nothing else ran, RepoSpend keeps
+the session visible at $0 and leaves it out of missing-usage checks. Any prompt,
+reply, API record, unknown record type or unreadable line keeps it a usage gap.
 
 Claude Code session transcripts are parsed from JSONL files. Useful fields include `sessionId`, `cwd`, `gitBranch`, `timestamp`, `entrypoint`, `message.model`, and `message.usage`. When `message.usage` is present, RepoSpend sums Claude assistant usage records directly. Sessions spanning several days or models are split into day/model segments. Usage records without their own timestamp stay in the split, dated by the nearest earlier record in the transcript. Older transcripts report `cache_creation_input_tokens` without the 5-minute/1-hour split. RepoSpend leaves that remainder unclassified, flags it as `claude_cache_write_ttl_unknown`, and the price table applies its documented default rate. When token counts or model names are absent in a transcript, sessions remain visible with unknown cost.
 
@@ -193,6 +212,19 @@ settings live in `~/.repospend/config.json`. RepoSpend caches parsed session
 summaries under `~/.repospend/cache/` so unchanged large transcripts reload
 faster.
 
+For Codex, each cached JSON file includes session metadata (such as the ID,
+title, working directory, timestamps, source, model and provider), token totals
+and request usage, tool and file activity, compaction statistics, parse errors
+and warnings. It can contain **user prompts and assistant replies** as plain
+text in the timeline (up to 80 entries per rollout, each trimmed to 1,000
+characters). Command issue records include normalized command text (up to
+160 characters), classifications, severity and impact. Up to 12 examples
+also include a reason. These excerpts can contain sensitive text.
+
+For Claude Code the cache holds counts, dates, session and folder
+names and fingerprints. It never holds prompts, commands, tool arguments or
+results. Prompt previews are read from the transcript itself.
+
 The Settings page includes a reset action for RepoSpend-owned files under
 `~/.repospend/`. It does not delete or edit anything under source client paths
 such as `~/.codex`, `~/.claude`, `~/.copilot`, `~/.gemini`, `~/.local/share/opencode`, or Cursor
@@ -200,7 +232,11 @@ storage directories.
 
 ## Capacity, efficiency and RTK
 
-Opening Capacity, each minute it stays open and **Refresh provider usage** start `codex app-server` over stdio, send `initialize`, `initialized` and `account/rateLimits/read`, then close it. No thread or model request is made and RepoSpend never reads Codex credentials. The check has a 12-second limit and a 256 KiB output cap. Windows are labeled by duration, so a weekly-only plan has no short window. If the app server is missing, signed out, slow or unreadable, Capacity names the failure and falls back to the latest quota event in the last 256 KiB of up to 32 recently modified Codex rollouts. That reading keeps its original time and may be an earlier account or an incomplete window. Live and log windows are never mixed. A successful live reading wins while it is current (30 minutes), even if a newer log line appears, because that line can come from another session or account. After a failed check, or once the live reading is older than 30 minutes, the newer of the previous live reading and the latest log event wins. The page names the source. RepoSpend starts `codex` directly without a shell, so on Windows an npm install that only provides a `codex.cmd` shim is reported as unavailable; put `codex.exe` on PATH. The page marks observations older than 30 minutes stale. Expired readings do not reset to 100%. The same checks run the installed Claude Code and Antigravity usage commands. For Claude, RepoSpend skips the check when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL` is set. Otherwise it runs `claude auth status` and continues only for a first-party claude.ai subscription sign-in, then runs `claude --safe-mode --strict-mcp-config --no-session-persistence --settings '{"fastMode":false}' --tools "" -p /usage` with a 30-second limit. `/usage` is Claude Code’s built-in usage command, with tools disabled and no saved session. For Antigravity it runs `agy usage --json` with a 12-second limit. Both start from your home folder without a shell, close standard input and accept at most 128 KiB of output. Overlapping checks share one run, and a 30-second cooldown returns the latest readings without asking again. Other views and the demo never run them. They may contact their providers and update their own local data. RepoSpend keeps results in server memory and never sends prompts, code or transcripts to these commands. The subscription policy is advisory.
+Capacity shows the last readings while a check runs. An automatic check within a minute of the last one, such as from a second tab, returns that check's readings. **Refresh provider usage** always checks at once: it joins providers still being asked and asks the others again. Each provider's reading appears when that provider answers. A failed provider keeps its earlier reading with its original time.
+
+Opening the dashboard, each minute it stays open on any page and **Refresh provider usage** start `codex app-server` over stdio, send `initialize`, `initialized` and `account/rateLimits/read`, then close it. No thread or model request is made and RepoSpend never reads Codex credentials. The check has a 12-second limit and a 256 KiB output cap. Windows are labeled by duration, so a weekly-only plan has no short window. If the app server is missing, signed out, slow or unreadable, Capacity names the failure and falls back to the latest quota event in the last 256 KiB of up to 32 recently modified Codex rollouts. That reading keeps its original time and may be an earlier account or an incomplete window. Live and log windows are never mixed. A successful live reading wins while it is current (30 minutes), even if a newer log line appears, because that line can come from another session or account. After a failed check, or once the live reading is older than 30 minutes, the newer of the previous live reading and the latest log event wins. The page names the source. RepoSpend starts `codex` directly without a shell, so on Windows an npm install that only provides a `codex.cmd` shim is reported as unavailable; put `codex.exe` on PATH. The page marks observations older than 30 minutes stale. Expired readings do not reset to 100%. The same checks run the installed Claude Code and Antigravity usage commands. For Claude, RepoSpend skips the check when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL` is set. Otherwise it runs `claude auth status` and continues only for a first-party claude.ai subscription sign-in, then runs `claude --safe-mode --strict-mcp-config --no-session-persistence --settings '{"fastMode":false}' --tools "" -p /usage` with a 30-second limit. `/usage` is Claude Code’s built-in usage command, with tools disabled and no saved session. For Antigravity it runs `agy usage --json` with a 12-second limit. Both start from your home folder without a shell, close standard input and accept at most 128 KiB of output. Overlapping checks share one run per provider. Command-line reports and the demo never run them. They may contact their providers and update their own local data. RepoSpend keeps results in server memory and never sends prompts, code or transcripts to these commands. The subscription policy is advisory.
+
+Once the open page has its data, the dashboard asks for the Cost lab, Efficiency and RTK reports for the same dates and filters, one at a time. Their scans give way to any page you open, and changing the dates or filters stops the ones no longer needed. The optional global RTK report still runs only when you ask for it.
 
 Efficiency associates recognised Codex and Claude tool events with the following timed request in that transcript, falling back to the final request. Matching read ranges and shell commands use local fingerprints. Files may have changed between reads. Cross-client overlap does not establish redundant work. Compaction and command-failure counts on Codex cover whole matched sessions. Retry totals use distinct Antigravity retry usage after normal deduplication. Other clients may not expose retries. A cache drop is a reason to investigate, never a guaranteed saving.
 
@@ -208,6 +244,6 @@ RTK reads a private SQLite snapshot of the standard local history database. Repo
 
 ## Weekly reports and model benchmarks
 
-Cost lab uses the same filtered analysis records for Weekly changes and Markdown. The two contiguous seven-day windows exclude their lower bounds and include their upper bounds. Date-only end filters use the end of that UTC day. The selected start is ignored. Usage without a request timestamp can fall back to the session start. A session with activity in both windows counts once in each. Dated sessions without usage count separately and contribute no price. The export omits an exclusion count because scans can discard undated sessions before analysis. Counts can include model slices or session aggregates where the client provides less detail. Cache share divides recorded cached input by total input. Driver rows rank by absolute known cost change, with token change as a tie-breaker. Each driver lists its requests per week by pricing status (exact, inherited, custom rate, assumed rate, free, unpriced). Costs with unpriced requests read as a known subtotal, a week with nothing priced reads "Not priced", and a change is shown only when both weeks are complete. The preview lists up to three anonymous groups per dimension. Group numbering is local to one report.
+Cost lab uses the same filtered analysis records for Weekly changes and Markdown. The two contiguous seven-day windows exclude their lower bounds and include their upper bounds. Date-only end filters use the end of that UTC day. The selected start is ignored. Usage without a request timestamp can fall back to the session start. A session with activity in both windows counts once in each. Dated sessions without usage count separately and contribute no price. The export omits an exclusion count because scans can discard undated sessions before analysis. Where the client provides less detail, a model slice or session total counts as an aggregate, apart from recorded requests. Cache share divides recorded cached input by total input. Driver rows rank by absolute known cost change, with token change as a tie-breaker. Each driver lists its requests per week by pricing status (exact, inherited, custom rate, assumed rate, free, unpriced), then its aggregates. Costs with unpriced requests read as a known subtotal, a week with nothing priced reads "Not priced", and a change is shown only when both weeks are complete. The preview lists up to three anonymous groups per dimension. Group numbering is local to one report.
 
 The Value Index uses the 22 December 2026 Artificial Analysis snapshot (Intelligence Index v5.1, 76 configurations across 23 models) from [RepoSpend’s public index](https://repospend.com/value-index#method). Refresh `apps/web/src/value-snapshot.ts` from the matching RepoSpendWeb file, which RepoSpendWeb owns, copy it unchanged, update the date, examples and coverage tests together, and verify scores against the website. The 13 December rows used v5.0.2 and are not directly comparable; their archive, `value-snapshot-2026-12-13.ts`, exists only in RepoSpendWeb. Claude 5.5, 5.6 and Fable rows are the published Default Fallback configurations. Code and Terminal must each reach 30% to rank. Performance uses 45% FrontierCode-AA 2.0, 40% Terminal-Bench 4.1 and 15% AutomationBench-AA. Balanced subtracts five times log2 of USD per Intelligence Index task. Budget subtracts eight times that logarithm. Effort labels come from the benchmark or recorded request. No effort is inferred for an unknown request. The simulator uses local pricing, not benchmark task costs.

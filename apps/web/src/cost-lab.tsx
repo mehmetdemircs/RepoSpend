@@ -1,13 +1,14 @@
-import { apiFetch, demoNow, publicDemo } from "./demo";
-import { ModelPicker } from "./model-picker";
+import { demoNow } from "./demo";
+import { analysisKey, analysisReports, costLabChoiceKey, openingComparison, ReportStatus, settleComparison, useCachedReport, type Comparison } from "./reports";
+import { ModelPicker, provider } from "./model-picker";
 import React from "react";
-import { FlaskConical, GitCommitHorizontal, History, ListChecks, RefreshCw, TriangleAlert } from "lucide-react";
-import type { CacheInsightRow, CostAnalysisResponse, PricingCoverageRow, PricingCoverageStatus, WeeklyDriverRow } from "@repospend/types";
-import { compactNumber, costLabel, count, formatDateTime, money, percent, tokens } from "./format";
+import { ArrowLeftRight, ChevronDown, FlaskConical, GitCommitHorizontal, History, ListChecks, TriangleAlert, X } from "lucide-react";
+import type { CacheInsightRow, CostAnalysisResponse, PricingCoverageRow, PricingCoverageStatus, WeeklyDriverRow, WhatIfResult } from "@repospend/types";
+import { compactNumber, costLabel, count, formatDateTime, hasPricedUsage, money, percent, tokens, unpricedUsage, usageCount, usageNote } from "./format";
 import { ValueIndex } from "./value-index";
 import { cacheShare, coverageText, notComparableReason, periodCost, signedMoney, weekReport, weeklyAdvice, weeklyAdviceIsWarning } from "./week-report";
 import type { AgentActivity } from "@repospend/types";
-import { downloadText, sourceLabel } from "./ui-utils";
+import { downloadText, modelName, sourceLabel } from "./ui-utils";
 import { sessionShortId, truncateText } from "./selectors";
 import type { Session } from "./app-types";
 
@@ -21,7 +22,7 @@ const coverageLabels: Record<PricingCoverageStatus, { label: string; tone: strin
   override: { label: "Custom rate", tone: "neutral", detail: "Priced with a rate you changed or added in Settings." },
   partial: { label: "Assumed rate", tone: "warning", detail: "Priced with an assumption, such as short-context rates when the request size is missing." },
   unknown: { label: "Unpriced", tone: "critical", detail: "No usable rate card or no input and output split, so this usage stays unpriced." },
-  free: { label: "Free", tone: "good", detail: "OpenCode lists this exact model as free on its own provider, so these requests cost $0. Other providers keep their own rates." },
+  free: { label: "Free", tone: "good", detail: "OpenCode lists this exact model as free, or you set a server you run to $0 in Settings. Other providers keep their own rates." },
 };
 
 /** A model row can also hold both priced and unpriced requests; the legend counts those requests separately. */
@@ -42,129 +43,125 @@ export function assumptionText(code: string): string | undefined {
   if (kind === "cache_writes_at_input_rate") return "Cache writes use the plain input rate because this card has no write rate.";
   if (kind === "cache_reads_at_input_rate") return "Cache reads use the plain input rate because this card has no cached rate.";
   if (kind === "inherited_pricing") return `${first} uses the ${second} rate card.`;
-  if (kind === "assumed_short_context_rates") return `Requests without a recorded size use short-context ${first} rates.`;
+  if (kind === "assumed_short_context_rates") return `Usage without a recorded request size uses short-context ${first} rates.`;
   if (kind === "missing_long_context_pricing") return `Long requests use the ${first} base rates because no long-context card is saved.`;
-  if (kind === "historical_pricing_untimed") return "Requests without a recorded date use current rates.";
+  if (kind === "historical_pricing_untimed") return "Usage without a recorded date uses current rates.";
+  if (kind === "local_zero") return `${code.slice("local_zero:".length)} counts as $0 because you run it yourself.`;
   if (kind === "free_model") return `${second} is free on OpenCode.`;
   return code.replaceAll("_", " ");
+}
+
+/** Recorded models, most tokens first. */
+export function rankedModels(rows: Pick<PricingCoverageRow, "model" | "totalTokens">[]): string[] {
+  const totals = new Map<string, number>();
+  for (const row of rows) totals.set(row.model, (totals.get(row.model) ?? 0) + row.totalTokens);
+  return [...totals].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([model]) => model);
 }
 
 /**
  * Local recalculation over the requests RepoSpend already scanned. Nothing here changes the dashboard's
  * stored estimates or pricing settings; switching modes only reprices in memory on the local server.
  */
-export function CostLabPage({ query, refreshKey, onOpenSession, activity, initialSection }: { activity: AgentActivity[]; initialSection: string; query: string; refreshKey: number; onOpenSession: (sessionId: string) => void }) {
+export function CostLabPage({ query, refreshKey, onOpenSession, activity, initialSection }: { activity: AgentActivity[] | null; initialSection: string; query: string; refreshKey: number; onOpenSession: (sessionId: string) => void }) {
   const [pricingMode, setPricingMode] = React.useState<PricingMode>("current");
-  const [targets, setTargets] = React.useState<string[]>(publicDemo ? ["gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon"] : []);
+  // A prepared result already settles the opening comparison, so the first paint is the finished one.
+  const [opening] = React.useState(() => openingComparison(query, refreshKey));
+  const [choice, setChoice] = React.useState(opening.choice);
+  // Settle the opening comparison once so the simulator opens with a result; a user who clears it keeps it empty.
+  const settled = React.useRef(opening.settled);
   const [section, setSection] = React.useState(initialSection);
-  const whatIfTarget = targets[0];
-  const comparisonKey = JSON.stringify(targets.slice(1));
-  const [whatIfFrom, setWhatIfFrom] = React.useState("");
-  const [analysis, setAnalysis] = React.useState<CostAnalysisResponse | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-  const [loading, setLoading] = React.useState(true);
-  // Preselect one target once so the simulator opens with a result; a user who clears it keeps it empty.
-  const autoPicked = React.useRef(targets.length > 0);
+  // Only the user's own choices are saved, so a narrow filter never overwrites them.
+  const choose = (targets: string[], from = choice.from) => {
+    settled.current = true;
+    setChoice({ targets, from });
+    try { localStorage.setItem(costLabChoiceKey, JSON.stringify({ targets, from })); } catch { /* Storage can be disabled. */ }
+  };
 
+  const key = analysisKey(query, pricingMode, choice);
+  const { data, at, busy, error, retry } = useCachedReport(analysisReports, key, refreshKey);
+  // Simulations stay valid for the same requests and rates, whichever other models are being compared.
+  const scope = JSON.stringify([query, pricingMode, choice.from, refreshKey]);
+  const last = React.useRef<{ analysis: CostAnalysisResponse; key: string; scope: string; at: number | undefined }>();
+  // Only a new comparison or rate choice keeps the last result on screen. Other filters or a rescan make it wrong.
+  const requests = React.useRef({ query, refreshKey });
+  if (requests.current.query !== query || requests.current.refreshKey !== refreshKey) {
+    requests.current = { query, refreshKey };
+    last.current = undefined;
+  }
+  if (data) last.current = { analysis: data, key, scope, at };
   React.useEffect(() => {
-    const params = new URLSearchParams(query);
-    if (pricingMode === "historical") params.set("pricing", "historical");
-    if (whatIfTarget) params.set("whatIf", whatIfTarget);
-    for (const target of JSON.parse(comparisonKey) as string[]) params.append("compare",target);
-    if (whatIfTarget && whatIfFrom) params.set("whatIfFrom", whatIfFrom);
-    const controller = new AbortController();
-    setLoading(true);
-    setError(null);
-    apiFetch(`/api/analysis?${params.toString()}`, { signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-        const next = await response.json() as CostAnalysisResponse;
-        if(controller.signal.aborted)return;
-        setAnalysis(next);
-        // A filter change can remove the replayed model or target; drop the stale choice instead of showing zero comparisons.
-        if (whatIfFrom && !next.coverage.rows.some((row) => row.model === whatIfFrom)) setWhatIfFrom("");
-        if (!controller.signal.aborted) setTargets(old => old.filter(t=>next.whatIfModels.includes(t)));
-        if (!autoPicked.current && next.totals.pricedRequests > 0) {
-          autoPicked.current = true;
-          const used = new Set(next.coverage.rows.map((row) => row.model));
-          const pick = next.whatIfModels.find((model) => !used.has(model)) ?? next.whatIfModels[0];
-          if (pick) setTargets(old => old.length ? old : [pick]);
-        }
-      })
-      .catch((fetchError: unknown) => {
-        if (!controller.signal.aborted) setError(fetchError instanceof Error ? fetchError.message : String(fetchError));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [query, pricingMode, whatIfTarget, comparisonKey, whatIfFrom, refreshKey]);
+    if (!data) return;
+    const next = settleComparison(choice, data, !settled.current && hasPricedUsage(data.totals));
+    if (hasPricedUsage(data.totals)) settled.current = true;
+    if (next !== choice) setChoice(next);
+  }, [data]);
 
-  if (error && !analysis) {
-    return (
-      <div className="panel error-state mt-4" role="alert">
+  // Without a result for these requests the tabs, rate choice and picked models stay, but no figure does.
+  const shown = last.current;
+  const analysis = shown?.analysis;
+  const offered = React.useRef<string[]>([]);
+  if (analysis) offered.current = analysis.recommendedModels;
+  const outdated = shown !== undefined && shown.key !== key;
+  // Labels follow the result actually shown, not the toggle, so a failed refresh never relabels old numbers.
+  const modeLabel = (analysis?.pricingMode ?? pricingMode) === "historical" ? "rates in effect on each request's date" : "current rates";
+  const reconciliation = analysis && reconciliationNote(analysis);
+  const pending = <div className="panel empty-panel text-sm text-slate-400">{error ? "Not calculated. Use Retry above." : "Calculating…"}</div>;
+  return (
+    <section className={`cost-lab mt-4 space-y-3 ${outdated && busy ? "cost-lab-loading" : ""}`} aria-busy={busy}>
+      <div className="breakdown-tabs lab-tabs" role="group" aria-label="Cost lab reports">
+        {["Simulator","Value Index","Weekly changes","Cache","Cost per session & commit","Historical rates"].map(name=>
+          <button type="button" key={name} className={section===name?"active":""} aria-pressed={section===name} onClick={()=>setSection(name)}>{name}</button>)}
+      </div>
+      <div className="panel cost-lab-header">
+        <div className="pricing-strip">
+          <p className="pricing-total">
+            <strong>{!analysis ? "—" : costLabel({ estimatedCostUsd: hasPricedUsage(analysis.totals) ? analysis.totals.knownCostUsd : undefined, unpricedTokens: unpricedUsage(analysis.totals) })}</strong>{" "}
+            <span>at {modeLabel}{analysis && unpricedUsage(analysis.totals) ? ` · ${analysis.totals.unpricedAggregates ? "some" : compactNumber(analysis.totals.unpricedRequests)} unpriced` : ""}</span>
+          </p>
+          <div className="breakdown-tabs" role="group" aria-label="Pricing used for this view">
+            <button type="button" className={pricingMode === "current" ? "active" : ""} aria-pressed={pricingMode === "current"} onClick={() => setPricingMode("current")}>Current<span className="rate-word"> rates</span></button>
+            <button type="button" className={pricingMode === "historical" ? "active" : ""} aria-pressed={pricingMode === "historical"} onClick={() => setPricingMode("historical")}>Rates on request date</button>
+          </div>
+          {shown ? !demoNow && <ReportStatus at={shown.at} busy={busy} error={error} retry={retry} /> : !error && <p className="report-status" role="status">Repricing local usage…</p>}
+        </div>
+        <details className="pricing-scope">
+          <summary>Pricing details{reconciliation ? " · differs from the dashboard" : ""}</summary>
+          <p>Your recorded usage, repriced on this computer. API-equivalent estimates, not your bill. The rate choice applies to Cost lab only; the rest of the dashboard uses current rates.{analysis && analysis.totals.pricedAggregates + analysis.totals.unpricedAggregates > 0 && ` ${aggregateMeaning}`}</p>
+          {analysis && <div className="page-summary-panel">
+            <Stat label="Priced requests" value={compactNumber(analysis.totals.pricedRequests)} detail={`${analysis.totals.pricedAggregates ? `+ ${count(analysis.totals.pricedAggregates, "priced aggregate")} ` : ""}in ${count(analysis.totals.sessionCount, "session")}`} />
+            <Stat label="Unpriced requests" value={compactNumber(analysis.totals.unpricedRequests)} detail={unpricedUsage(analysis.totals) ? `${analysis.totals.unpricedAggregates ? `+ ${count(analysis.totals.unpricedAggregates, "unpriced aggregate")}. ` : ""}Left out of every total instead of guessed` : hasPricedUsage(analysis.totals) ? "Everything recorded has a rate" : "No token usage to price"} />
+            <Stat label="Request-level detail" value={percent(shareOf(analysis.granularity.request.totalTokens, analysis.totals.totalTokens))} detail={granularityDetail(analysis)} />
+            <Stat label="Priced tokens" value={percent(analysis.coverage.pricedTokenShare)} detail={`${tokens(analysis.totals.totalTokens)} in this view`} />
+          </div>}
+          {reconciliation}
+        </details>
+      </div>
+      {!shown && error && <div className="panel error-state" role="alert">
         <TriangleAlert className="mt-0.5 h-5 w-5" aria-hidden />
         <div>
           <strong>Unable to run the local cost analysis.</strong>
           <p>{error}</p>
+          <button type="button" className="button mt-2" onClick={retry}>Retry</button>
         </div>
-      </div>
-    );
-  }
-  if (!analysis) return <div className="panel mt-4 p-4 text-sm text-slate-400" aria-live="polite">Repricing local usage…</div>;
-
-  // Labels follow the result actually shown, not the toggle, so a failed refresh never relabels old numbers.
-  const modeLabel = analysis.pricingMode === "historical" ? "rates in effect on each request's date" : "current rates";
-  return (
-    <section className={`cost-lab mt-4 space-y-4 ${loading ? "cost-lab-loading" : ""}`} aria-busy={loading}>
-      <div className="panel cost-lab-header">
-        <div className="panel-heading">
-          <div>
-            <h2>Pricing scope</h2>
-            <p className="text-sm text-slate-400">Your recorded requests, repriced on this computer. API-equivalent estimates, not your bill.</p>
-            <p className="text-xs text-slate-500">This choice applies to Cost lab only. The rest of the dashboard uses current rates.</p>
-          </div>
-          <div className="panel-actions">
-            {loading ? <span className="cost-lab-status"><RefreshCw className="h-3.5 w-3.5" aria-hidden />Updating</span> : null}
-            <div className="breakdown-tabs" role="group" aria-label="Pricing used for this view">
-              <button type="button" className={pricingMode === "current" ? "active" : ""} aria-pressed={pricingMode === "current"} onClick={() => setPricingMode("current")}>Current rates</button>
-              <button type="button" className={pricingMode === "historical" ? "active" : ""} aria-pressed={pricingMode === "historical"} onClick={() => setPricingMode("historical")}>Rates on request date</button>
-            </div>
-          </div>
-        </div>
-        <div className="page-summary-panel p-4">
-          <Stat label={`Cost at ${modeLabel}`} value={costLabel({ estimatedCostUsd: analysis.totals.pricedRequests ? analysis.totals.knownCostUsd : undefined, unpricedTokens: analysis.totals.unpricedRequests })} detail={`${count(analysis.totals.pricedRequests, "priced request")} · ${count(analysis.totals.sessionCount, "session")}`} />
-          <Stat label="Unpriced requests" value={compactNumber(analysis.totals.unpricedRequests)} detail={analysis.totals.unpricedRequests ? "Left out of every total below instead of guessed" : analysis.totals.pricedRequests ? "Everything recorded has a rate" : "No token usage to price"} />
-          <Stat label="Request-level detail" value={percent(shareOf(analysis.granularity.request.totalTokens, analysis.totals.totalTokens))} detail={granularityDetail(analysis)} />
-          <Stat label="Priced tokens" value={percent(analysis.coverage.pricedTokenShare)} detail={`${tokens(analysis.totals.totalTokens)} in this view`} />
-        </div>
-        {error ? (
-          <p className="cost-lab-note mx-4 mb-4" role="alert"><TriangleAlert className="h-4 w-4" aria-hidden />Couldn't refresh the analysis ({error}). Showing the last successful result, priced at {modeLabel}.</p>
-        ) : null}
-        {reconciliationNote(analysis)}
-      </div>
-
-      <div className="breakdown-tabs lab-tabs" role="group" aria-label="Cost lab reports">
-        {["Simulator","Value Index","Weekly changes","Cache","Cost per session & commit","Historical rates"].map(name=>
-          <button key={name} className={section===name?"active":""} aria-pressed={section===name} onClick={()=>setSection(name)}>{name}</button>)}
-      </div>
-      {section==="Weekly changes" ? <WeeklyPanel weekly={analysis.weekly} mode={analysis.pricingMode} pending={loading || !!error}/> :
-       section==="Value Index" ? <ValueIndex activity={activity} cards={loading || error || !analysis.totals.totalTokens ? [] : analysis.whatIfModels}
-         replay={card=>{ setTargets([card]); setSection("Simulator"); }} /> :
-       analysis.totals.totalTokens === 0 ? (
+      </div>}
+      {section==="Weekly changes" ? analysis ? <WeeklyPanel weekly={analysis.weekly} mode={analysis.pricingMode} pending={outdated}/> : pending :
+       section==="Value Index" ? <ValueIndex activity={activity} cards={outdated || !analysis?.totals.totalTokens ? [] : analysis.whatIfModels}
+         replay={card=>{ choose([card]); setSection("Simulator"); }} /> :
+       analysis?.totals.totalTokens === 0 ? (
         <div className="panel empty-panel">
           <div className="font-semibold">No token-bearing usage in this filtered view</div>
           <p className="mt-1 text-sm text-slate-400">Widen the date range or clear filters. Sessions without token data can't be repriced, so they never get an invented cost.</p>
         </div>
       ) : (
         <>
-          {section==="Simulator" && <WhatIfPanel analysis={analysis} targets={targets} setTargets={setTargets} from={whatIfFrom} setFrom={setWhatIfFrom} pending={loading||!!error}/>}
-          {section==="Cache" && <CachePanel cache={analysis.cache} />}
-          {section==="Cost per session & commit" && <div className="cost-lab-grid">
+          {section==="Simulator" && <Simulator analysis={analysis} comparison={choice} choose={choose} offered={offered.current} current={shown?.scope === scope} failed={error !== undefined}/>}
+          {section!=="Simulator" && !analysis && pending}
+          {analysis && section==="Cache" && <CachePanel cache={analysis.cache} />}
+          {analysis && section==="Cost per session & commit" && <div className="cost-lab-grid">
             <TaskPanel tasks={analysis.tasks} onOpenSession={onOpenSession} />
             <CommitPanel commits={analysis.commits} />
           </div>}
-          {section==="Historical rates" && <div className="cost-lab-grid">
+          {analysis && section==="Historical rates" && <div className="cost-lab-grid">
             <HistoricalPanel analysis={analysis} />
             <CoveragePanel coverage={analysis.coverage} />
           </div>}
@@ -174,84 +171,141 @@ export function CostLabPage({ query, refreshKey, onOpenSession, activity, initia
   );
 }
 
-function WhatIfPanel({ analysis, targets, setTargets, from, setFrom, pending }: {
-  analysis: CostAnalysisResponse; targets: string[]; setTargets: (values: string[]) => void;
-  from: string; setFrom: (value: string) => void; pending:boolean;
+const rowId = (model: string) => "sim-" + model.replace(/[^\w-]/g, "-");
+
+/**
+ * The selected models are the result rows, in the order they were picked. `current` is false while the shown analysis covers
+ * other requests or rates. Without an analysis the rows and model list stay, and recorded models wait for the next result.
+ */
+export function Simulator({ analysis, comparison: { targets, from }, choose, offered, current, failed }: {
+  analysis: CostAnalysisResponse | undefined; offered: string[]; comparison: Comparison; choose: (targets: string[], from?: string) => void; current: boolean; failed: boolean;
 }) {
-  const result = pending || analysis.whatIf?.targetModel !== targets[0] ? undefined : analysis.whatIf;
-  const simulations = result ? [result, ...(analysis.comparisons ?? [])] : [];
-  const maximum = Math.max(0,...simulations.flatMap(r=>[r.actualCostUsd,r.simulatedCostUsd]));
-  const usedModels = analysis.coverage.rows.map((row) => row.model).filter((model, index, all) => all.indexOf(model) === index);
-  const delta = result ? result.simulatedCostUsd - result.actualCostUsd : 0;
+  const heading = React.useRef<HTMLHeadingElement>(null);
+  const [changing, setChanging] = React.useState<string>();
+  const [open, setOpen] = React.useState<string[]>([]);
+  const [announcement, announce] = React.useState("");
+  const results = current && analysis ? [analysis.whatIf, ...(analysis.comparisons ?? [])] : [];
+  const rows = targets.map((target) => ({ target, result: results.find((result) => result?.targetModel === target) }));
+  const compared = rows.flatMap(({ result }) => result && isComparable(result) ? [result] : []);
+  // Every bar shares one scale: its own recorded cost is 100%, and the marker sits there on every row.
+  const scale = Math.max(1, ...compared.map((result) => result.actualCostUsd > 0 ? result.simulatedCostUsd / result.actualCostUsd : 0));
+  // Usage unpriced as recorded is left out of every row alike. Anything more is a gap in that model's own rates.
+  const uneven = rows.filter(({ result }) => result).length > 1 && rows.some(({ result }) => result && result.excludedRequests + result.excludedAggregates > (result.baselineCoverage.unknown ?? 0) + (result.baselineCoverage.aggregates?.unknown ?? 0));
+  const available = offered.filter((id) => !targets.includes(id));
+  // Replaced or removed controls hand focus on instead of dropping it to the page.
+  const refocus = React.useRef<string>();
+  React.useEffect(() => {
+    if (refocus.current) document.getElementById(refocus.current)?.focus();
+    refocus.current = undefined;
+  }, [changing, targets]);
+  const set = (next: string[], message: string) => {
+    choose(next);
+    announce(`${message} ${next.length} of 3 selected.`);
+  };
   return (
-    <div className="panel">
-      <div className="panel-heading">
-        <div>
-          <h2 className="cost-lab-title"><FlaskConical className="h-4 w-4" aria-hidden />What-if model simulator</h2>
-          <p className="text-sm text-slate-400">Replays {demoNow ? "sample requests" : "your real requests"} on another rate card, keeping token counts, cache reads and writes, and request size.</p>
+    <div className="panel simulator">
+      <div className="sim-head">
+        <h2 ref={heading} tabIndex={-1} className="cost-lab-title"><FlaskConical className="h-4 w-4" aria-hidden />What would another model cost?</h2>
+        <div className="sim-controls">
+          <ModelPicker label="Your usage" value={from} change={(value)=>choose(targets,value)} options={rankedModels(analysis?.coverage.rows ?? [])} placeholder="All models" order="Most used first" disabled={!analysis}/>
+          <ModelPicker label="Add model" note={`${targets.length} of 3`} value="" change={(id)=>{ if (targets.length === 2) heading.current?.focus(); set([...targets,id], `${modelName(id)} added.`); }} options={available} placeholder={targets.length>=3?"Limit reached":"Search models"} order="Latest models by provider" disabled={targets.length>=3 || !offered.length}/>
         </div>
       </div>
-      <div className="cost-lab-controls p-4">
-        <ModelPicker label="Replay usage from" value={from} change={setFrom} options={usedModels} observed={usedModels} placeholder="All observed models"/>
-        {Array.from({length:Math.min(3,targets.length+1)},(_,i)=>
-          <ModelPicker key={i} label={i===0?"As if it ran on":"Compare model "+(i+1)} value={targets[i]??""}
-            options={analysis.whatIfModels.filter(x=>x===targets[i]||!targets.includes(x))}
-            observed={usedModels} placeholder={i===0?"Choose a model…":"Add another model…"}
-            change={value=>{const next=targets.slice();next[i]=value;setTargets(next.filter(Boolean))}}/>)}
-      </div>
-      {!result ? (
-        <p className="px-4 pb-4 text-sm text-slate-400">{pending?"Comparison unavailable while results are out of date.":"Choose up to three rate cards. This simulation uses no provider credits."}</p>
-      ) : (
-        <div className="px-4 pb-4">
-          <h3 className="font-semibold">API-equivalent estimates</h3>
-          <div className="sim-key"><span>Recorded</span><span>Simulated</span></div>
-          {simulations.map(r=>{
-            const diff = r.simulatedCostUsd-r.actualCostUsd;
-            return <div className="sim-row" key={r.targetModel}>
-              <strong>{r.targetModel}</strong>
-              {r.comparableRequests ? <>
-                <span>{money(r.simulatedCostUsd)} · {signedMoney(diff)} {r.actualCostUsd>0 && "("+percent(Math.abs(diff)/r.actualCostUsd)+(diff<0?" lower":diff>0?" higher":" change")+")"}</span>
-                <div className="sim-bars" aria-hidden><i style={{width:(maximum?100*r.actualCostUsd/maximum:0)+"%"}}/><i style={{width:(maximum?100*r.simulatedCostUsd/maximum:0)+"%"}}/></div>
-                <small>Recorded {money(r.actualCostUsd)} · {count(r.comparableRequests,"request")} compared{r.excludedRequests ? ` · ${r.excludedRequests} left out` : ""}</small>
-              </>:<span>No requests with rates on both sides · {r.excludedRequests} left out</span>}
-              <small>Requests by pricing · recorded {coverageText(r.baselineCoverage)} · simulated {coverageText(r.targetCoverage)}</small>
-              {r.assumptions.some(assumptionText) && <ul className="sim-assumptions">{r.assumptions.map(assumptionText).filter(Boolean).map((text) => <li key={text}>{text}</li>)}</ul>}
-            </div>
-          })}
-          {simulations.some(r=>r.excludedRequests>0)&&<p className="scope-note">Missing prices can change the request set for each target. Compare each estimate with its own recorded baseline.</p>}
-          {result.comparableRequests>0 && <details className="mt-4"><summary className="cursor-pointer">Breakdown for {result.targetModel}</summary>
-          <div className="page-summary-panel">
-            <Stat label="Recorded API-equivalent estimate" value={money(result.actualCostUsd)} detail={count(result.comparableRequests, "comparable request")} />
-            <Stat label={`On ${result.targetModel}`} value={money(result.simulatedCostUsd)} />
-            <Stat label="Difference" value={<span className={deltaClass(delta)}>{signedMoney(delta)}</span>} detail={result.actualCostUsd ? `${delta >= 0 ? "+" : "−"}${percent(Math.abs(delta) / result.actualCostUsd)}` : undefined} />
-            <Stat label="Left out" value={compactNumber(result.excludedRequests)} detail="Requests missing a rate card on either side" />
-          </div>
-          <div className="table-wrap mt-3">
-            <table className="cost-lab-table">
-              <thead>
-                <tr><th>Recorded model</th><th className="numeric">Requests</th><th className="numeric">Tokens</th><th className="numeric">Recorded estimate</th><th className="numeric">Simulated</th><th className="numeric">Change</th></tr>
-              </thead>
-              <tbody>
-                {result.rows.map((row) => (
-                  <tr key={row.model}>
-                    <td className="font-medium">{row.model}</td>
-                    <td className="numeric">{compactNumber(row.requests)}{row.excludedRequests ? <span className="cost-lab-muted"> ({row.excludedRequests} left out)</span> : null}</td>
-                    <td className="numeric">{compactNumber(row.totalTokens)}</td>
-                    {row.requests > row.excludedRequests ? <>
-                      <td className="numeric">{money(row.actualCostUsd)}</td>
-                      <td className="numeric">{money(row.simulatedCostUsd)}</td>
-                      <td className={`numeric ${deltaClass(row.simulatedCostUsd - row.actualCostUsd)}`}>{signedMoney(row.simulatedCostUsd - row.actualCostUsd)}</td>
-                    </> : <td className="numeric" colSpan={3}>Not comparable</td>}
-                  </tr>
-                ))}
+      <p className="sr-only" role="status">{announcement}</p>
+      {!targets.length ? <p className="sim-empty">{offered.length ? "Add up to three models to compare. Nothing is sent to a provider." : failed ? "Not calculated. Use Retry above." : "Calculating…"}</p> : (
+        <table className="sim-table">
+          <caption className="sr-only">Recorded cost and API-equivalent estimate for the usage each model could be compared on</caption>
+          <thead><tr><th scope="col">Model</th><th scope="col" className="numeric">Recorded</th><th scope="col" className="numeric">Estimate</th><th scope="col">Difference from recorded</th><th scope="col" className="numeric">Compared</th><th scope="col"><span className="sr-only">Actions</span></th></tr></thead>
+          {rows.map(({ target, result }) => {
+            const name = modelName(target);
+            const expanded = open.includes(target) && result !== undefined;
+            const detailId = rowId(target) + "-detail";
+            const diff = result ? result.simulatedCostUsd - result.actualCostUsd : 0;
+            return (
+              <tbody className="sim-row" key={target}>
+                <tr>
+                  <th scope="row" className="sim-model">
+                    {changing === target
+                      ? <ModelPicker label={`Change ${name}`} value="" change={(id)=>{ refocus.current = rowId(id) + "-change"; set(targets.map((old)=>old===target?id:old), `${name} changed to ${modelName(id)}.`); }} options={available} placeholder={name} order="Latest models by provider" onClose={(back)=>{ if (back) refocus.current ??= rowId(target) + "-change"; setChanging(undefined); }}/>
+                      : <><span title={target}>{name}</span><small>{provider(target)}</small></>}
+                  </th>
+                  {result && isComparable(result) ? <>
+                    <td className="numeric sim-recorded" data-label="Recorded">{money(result.actualCostUsd)}</td>
+                    <td className="numeric sim-estimate">{money(result.simulatedCostUsd)}</td>
+                    <td className="sim-change">
+                      <span><strong className={deltaClass(diff)}>{signedMoney(diff)}</strong>{result.actualCostUsd > 0 && <small>{percent(Math.abs(diff) / result.actualCostUsd)}{diff < 0 ? " lower" : diff > 0 ? " higher" : " change"}</small>}</span>
+                      {result.actualCostUsd > 0 && <div className="sim-bar" aria-hidden title="The marker is the recorded cost">
+                        <i className={diff > 0 ? "is-higher" : ""} style={{ width: `${100 * result.simulatedCostUsd / result.actualCostUsd / scale}%` }} /><b style={{ left: `${100 / scale}%` }} />
+                      </div>}
+                    </td>
+                  </> : <td className="sim-none" colSpan={3}>{result ? "Not comparable: no usage has a rate on both sides" : failed ? "Not calculated. Use Retry above." : "Calculating…"}</td>}
+                  <td className="numeric sim-compared" data-label="Compared">{result && <>{comparedText(result)}{result.excludedRequests + result.excludedAggregates > 0 ? <small>{usageNote(result.excludedRequests, result.excludedAggregates, "left out")}</small> : null}</>}</td>
+                  <td className="sim-actions">
+                    {result && <button type="button" aria-expanded={expanded} aria-controls={detailId} aria-label={`Details for ${name}`} title="Details" onClick={()=>setOpen(expanded?open.filter((id)=>id!==target):[...open,target])}><ChevronDown size={16} aria-hidden/></button>}
+                    <button type="button" id={rowId(target) + "-change"} aria-label={`Change ${name}`} title="Change model" onClick={()=>setChanging(target)}><ArrowLeftRight size={16} aria-hidden/></button>
+                    <button type="button" aria-label={`Remove ${name}`} title="Remove" onClick={()=>{ set(targets.filter((id)=>id!==target), `${name} removed.`); heading.current?.focus(); }}><X size={16} aria-hidden/></button>
+                  </td>
+                </tr>
+                {expanded && <tr id={detailId} className="sim-detail"><td colSpan={6}><SimulationDetail result={result}/></td></tr>}
               </tbody>
-            </table>
-          </div>
-          </details>}
-          <p className="mt-2 text-xs text-slate-400">Assumes identical token usage. A different model tokenizes and behaves differently, so treat this as a rate comparison, not a forecast.</p>
-        </div>
+            );
+          })}
+        </table>
       )}
+      <p className="sim-note">
+        {uneven && <strong>These rows can cover different usage, so judge each against its own recorded cost. </strong>}
+        {compared.some((result) => result.actualCostUsd > 0) && "The marker on each bar is the recorded cost. "}
+        Replays {demoNow ? "sample usage" : "your recorded usage"} with the same tokens and cache use. API-equivalent estimates, not a forecast.
+      </p>
     </div>
+  );
+}
+
+const aggregateMeaning = "An aggregate is a model or session total recorded without its separate requests.";
+const isComparable = (result: WhatIfResult) => result.comparableRequests + result.comparableAggregates > 0;
+
+/** "5 of 5 requests + 2 of 2 aggregates", naming only what was replayed. */
+function comparedText(result: WhatIfResult): string {
+  const part = (compared: number, excluded: number, noun: string) => `${compactNumber(compared)} of ${count(compared + excluded, noun)}`;
+  const aggregates = result.comparableAggregates + result.excludedAggregates > 0;
+  return [
+    result.comparableRequests + result.excludedRequests > 0 || !aggregates ? part(result.comparableRequests, result.excludedRequests, "request") : "",
+    aggregates ? part(result.comparableAggregates, result.excludedAggregates, "aggregate") : "",
+  ].filter(Boolean).join(" + ");
+}
+
+export function SimulationDetail({ result }: { result: WhatIfResult }) {
+  const aggregates = result.comparableAggregates + result.excludedAggregates > 0;
+  return (
+    <>
+      <ul className="sim-assumptions">
+        <li>{aggregates ? "Usage" : "Requests"} by pricing · recorded {coverageText(result.baselineCoverage)} · estimate {coverageText(result.targetCoverage)}</li>
+        {aggregates && <li>{aggregateMeaning} It is repriced as one total.</li>}
+        {result.excludedRequests + result.excludedAggregates > 0 && <li>{usageCount(result.excludedRequests, result.excludedAggregates)} left out: no rate for the recorded model or for this one.</li>}
+        {result.assumptions.map(assumptionText).filter(Boolean).map((text) => <li key={text}>{text}</li>)}
+      </ul>
+      {isComparable(result) && <table className="sim-breakdown">
+        <caption>By recorded model</caption>
+        <thead>
+          <tr><th scope="col">Recorded model</th><th scope="col" className="numeric">Requests</th>{aggregates && <th scope="col" className="numeric">Aggregates</th>}<th scope="col" className="numeric">Tokens</th><th scope="col" className="numeric">Recorded</th><th scope="col" className="numeric">Estimate</th><th scope="col" className="numeric">Difference</th></tr>
+        </thead>
+        <tbody>
+          {result.rows.map((row) => (
+            <tr key={row.model}>
+              <th scope="row" title={row.model}>{modelName(row.model)}</th>
+              <td className="numeric" data-label="Requests">{compactNumber(row.requests)}{row.excludedRequests ? <span className="cost-lab-muted"> ({row.excludedRequests} left out)</span> : null}</td>
+              {aggregates && <td className="numeric" data-label="Aggregates">{compactNumber(row.aggregates)}{row.excludedAggregates ? <span className="cost-lab-muted"> ({row.excludedAggregates} left out)</span> : null}</td>}
+              <td className="numeric" data-label="Tokens">{compactNumber(row.totalTokens)}</td>
+              {row.requests + row.aggregates > row.excludedRequests + row.excludedAggregates ? <>
+                <td className="numeric" data-label="Recorded">{money(row.actualCostUsd)}</td>
+                <td className="numeric" data-label="Estimate">{money(row.simulatedCostUsd)}</td>
+                <td className={`numeric ${deltaClass(row.simulatedCostUsd - row.actualCostUsd)}`} data-label="Difference">{signedMoney(row.simulatedCostUsd - row.actualCostUsd)}</td>
+              </> : <td className="numeric" colSpan={3}>Not comparable</td>}
+            </tr>
+          ))}
+        </tbody>
+      </table>}
+    </>
   );
 }
 
@@ -294,7 +348,7 @@ function WeeklyPanel({ weekly, mode, pending }: { weekly: CostAnalysisResponse["
           <div className="driver-heading">
             <div>
               <h3 className="font-semibold">Largest cost changes</h3>
-              {rows.length > 0 && <p className="text-sm text-slate-400">Previous → latest, with each week's requests by how they were priced</p>}
+              {rows.length > 0 && <p className="text-sm text-slate-400">Previous → latest, with each week's usage by how it was priced</p>}
             </div>
             <Tabs value={dimension} onChange={setDimension} label="Change driver dimension" options={[["byModel", "Model"], ["byRepo", "Repo"], ["bySource", "Source"]]} />
           </div>
@@ -302,7 +356,7 @@ function WeeklyPanel({ weekly, mode, pending }: { weekly: CostAnalysisResponse["
             {rows.map((row) => <DriverRow key={row.id} row={row} dimension={dimension} maxDelta={maxDelta} />)}
           </ul>
           {rows.some((row) => row.deltaUsd === undefined) ? (
-            <p className="mt-2 text-xs text-slate-400">Not comparable means a driver has unpriced requests or sessions missing usage in either week. Unpriced requests count in tokens but not in cost.</p>
+            <p className="mt-2 text-xs text-slate-400">Not comparable means a driver has unpriced usage or sessions missing usage in either week. Unpriced usage counts in tokens but not in cost.</p>
           ) : null}
         </div>
       )}
@@ -328,7 +382,8 @@ function DriverRow({ row, dimension, maxDelta }: { row: WeeklyDriverRow; dimensi
 export function CachePanel({ cache }: { cache: CostAnalysisResponse["cache"] }) {
   const [dimension, setDimension] = React.useState<CacheDimension>("byModel");
   const totals = cache.totals;
-  const priced = totals.pricedRequests > 0;
+  const priced = hasPricedUsage(totals);
+  const unpriced = unpricedUsage(totals);
   return (
     <div className="panel">
       <div className="panel-heading">
@@ -345,8 +400,8 @@ export function CachePanel({ cache }: { cache: CostAnalysisResponse["cache"] }) 
           <Stat label="Write premium" value={priced ? signedMoney(totals.writePremiumUsd) : "Not priced"} detail={`${tokens(totals.cacheWriteTokens)} written`} />
           <Stat label="Net cache effect" value={priced ? <span className={deltaClass(-totals.netSavingsUsd)}>{money(Math.abs(totals.netSavingsUsd))} {totals.netSavingsUsd >= 0 ? "lower" : "higher"}</span> : "Not priced"} detail="Read discount minus write premium" />
         </div>
-        {totals.unpricedRequests > 0 ? (
-          <p className="cost-lab-note mt-3"><TriangleAlert className="h-4 w-4" aria-hidden />{count(totals.unpricedRequests, "request")} with cache activity {totals.unpricedRequests === 1 ? "has" : "have"} no usable rate and {totals.unpricedRequests === 1 ? "is" : "are"} left out of these amounts.</p>
+        {unpriced > 0 ? (
+          <p className="cost-lab-note mt-3"><TriangleAlert className="h-4 w-4" aria-hidden />{usageCount(totals.unpricedRequests, totals.unpricedAggregates)} with cache activity {unpriced === 1 ? "has" : "have"} no usable rate and {unpriced === 1 ? "is" : "are"} left out of these amounts.</p>
         ) : null}
         {totals.unknownDurationWriteTokens > 0 ? (
           <p className="cost-lab-note mt-3"><TriangleAlert className="h-4 w-4" aria-hidden />{tokens(totals.unknownDurationWriteTokens)} of cache writes have no recorded duration, so they are priced at the model's default write rate rather than an invented split.</p>
@@ -360,8 +415,8 @@ export function CachePanel({ cache }: { cache: CostAnalysisResponse["cache"] }) 
                   <td className="font-medium">{dimension === "bySource" ? sourceLabel(row.id as Session["sourceClient"]) : row.label}</td>
                   <td className="numeric">{compactNumber(row.inputTokens)}</td>
                   <td className="numeric">{cacheShare(row)}</td>
-                  <td className="numeric">{money(row.pricedRequests ? row.readSavingsUsd : undefined)}{row.pricedRequests && row.unpricedRequests ? <div className="cost-lab-muted">{row.unpricedRequests} unpriced</div> : null}</td>
-                  <td className="numeric">{row.pricedRequests ? signedMoney(row.writePremiumUsd) : "Not priced"}</td>
+                  <td className="numeric">{money(hasPricedUsage(row) ? row.readSavingsUsd : undefined)}{hasPricedUsage(row) && unpricedUsage(row) ? <div className="cost-lab-muted">{usageNote(row.unpricedRequests, row.unpricedAggregates, "unpriced")}</div> : null}</td>
+                  <td className="numeric">{hasPricedUsage(row) ? signedMoney(row.writePremiumUsd) : "Not priced"}</td>
                 </tr>
               ))}
             </tbody>
@@ -401,7 +456,7 @@ export function TaskPanel({ tasks, onOpenSession }: { tasks: CostAnalysisRespons
                       </button>
                       <div className="cost-lab-muted">{task.repoName} · {sourceLabel(task.sourceClient)} · {formatDateTime(task.startedAt)} · {count(task.userPromptCount, "prompt")}</div>
                     </td>
-                    <td className="numeric">{costLabel({ estimatedCostUsd: task.costUsd, unpricedTokens: task.unpricedRequests })}{task.unpricedRequests ? <div className="cost-lab-muted">{task.unpricedRequests} unpriced</div> : null}</td>
+                    <td className="numeric">{costLabel({ estimatedCostUsd: task.costUsd, unpricedTokens: unpricedUsage(task) })}{unpricedUsage(task) ? <div className="cost-lab-muted">{usageNote(task.unpricedRequests, task.unpricedAggregates, "unpriced")}</div> : null}</td>
                   </tr>
                 ))}
               </tbody>
@@ -415,6 +470,8 @@ export function TaskPanel({ tasks, onOpenSession }: { tasks: CostAnalysisRespons
 
 export function CommitPanel({ commits }: { commits: CostAnalysisResponse["commits"] }) {
   const total = commits.matchedCostUsd + commits.unmatchedCostUsd;
+  const matched = commits.matchedRequests + commits.matchedAggregates, matchedUnpriced = commits.matchedUnpricedRequests + commits.matchedUnpricedAggregates;
+  const unmatched = commits.unmatchedRequests + commits.unmatchedAggregates, unmatchedUnpriced = commits.unmatchedUnpricedRequests + commits.unmatchedUnpricedAggregates;
   return (
     <div className="panel">
       <div className="panel-heading">
@@ -431,8 +488,8 @@ export function CommitPanel({ commits }: { commits: CostAnalysisResponse["commit
             <div className="page-summary-panel">
               <Stat label="Commits with spend" value={compactNumber(commits.commitsWithSpend)} detail={`of ${count(commits.commitCount, "local commit")}`} />
               <Stat label="Median per commit" value={money(commits.medianCostPerCommitUsd)} />
-              <Stat label="Matched spend" value={spendLabel(commits.matchedCostUsd, commits.matchedRequests, commits.matchedUnpricedRequests)} detail={[total ? `${percent(commits.matchedCostUsd / total)} of priced spend` : "", commits.matchedUnpricedRequests ? `${commits.matchedUnpricedRequests} unpriced` : ""].filter(Boolean).join(" · ")} />
-              <Stat label="Unmatched spend" value={spendLabel(commits.unmatchedCostUsd, commits.unmatchedRequests, commits.unmatchedUnpricedRequests)} detail={count(commits.unmatchedRequests, "request") + (commits.unmatchedUnpricedRequests ? ` · ${commits.unmatchedUnpricedRequests} unpriced` : "")} />
+              <Stat label="Matched spend" value={spendLabel(commits.matchedCostUsd, matched, matchedUnpriced)} detail={[total ? `${percent(commits.matchedCostUsd / total)} of priced spend` : "", matchedUnpriced ? usageNote(commits.matchedUnpricedRequests, commits.matchedUnpricedAggregates, "unpriced") : ""].filter(Boolean).join(" · ")} />
+              <Stat label="Unmatched spend" value={spendLabel(commits.unmatchedCostUsd, unmatched, unmatchedUnpriced)} detail={usageCount(commits.unmatchedRequests, commits.unmatchedAggregates) + (unmatchedUnpriced ? ` · ${usageNote(commits.unmatchedUnpricedRequests, commits.unmatchedUnpricedAggregates, "unpriced")}` : "")} />
             </div>
             {commits.rows.length ? (
               <div className="table-wrap mt-3">
@@ -447,14 +504,14 @@ export function CommitPanel({ commits }: { commits: CostAnalysisResponse["commit
                         </td>
                         <td>{row.repoName}</td>
                         <td className="numeric">{row.sessionCount}</td>
-                        <td className="numeric">{spendLabel(row.knownCostUsd, row.requests, row.unpricedRequests)}{row.unpricedRequests ? <div className="cost-lab-muted">{row.unpricedRequests} unpriced</div> : null}</td>
+                        <td className="numeric">{spendLabel(row.knownCostUsd, row.requests + row.aggregates, unpricedUsage(row))}{unpricedUsage(row) ? <div className="cost-lab-muted">{usageNote(row.unpricedRequests, row.unpricedAggregates, "unpriced")}</div> : null}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            ) : <p className="mt-3 text-sm text-slate-400">{commits.matchedRequests
-              ? `${count(commits.matchedRequests, "request")} matched a commit but can't be priced, so no commit has a known cost.`
+            ) : <p className="mt-3 text-sm text-slate-400">{matched
+              ? `${usageCount(commits.matchedRequests, commits.matchedAggregates)} matched a commit but can't be priced, so no commit has a known cost.`
               : "No commits followed this usage closely enough to attribute spend."}</p>}
             {[`Read ${count(commits.reposRead, "repo")} of ${commits.reposConsidered}.`, ...commits.notes].map((note) => <p className="mt-2 text-xs text-slate-400" key={note}>{note}</p>)}
           </>
@@ -467,7 +524,9 @@ export function CommitPanel({ commits }: { commits: CostAnalysisResponse["commit
 function HistoricalPanel({ analysis }: { analysis: CostAnalysisResponse }) {
   const historical = analysis.historical;
   const delta = historical.historicalCostUsd - historical.currentCostUsd;
-  const historicalLabel = (cost: number) => costLabel({ estimatedCostUsd: historical.comparableRequests ? cost : undefined, unpricedTokens: analysis.totals.unpricedRequests });
+  const { unpricedRequests, unpricedAggregates } = analysis.totals;
+  const comparable = historical.comparableRequests + historical.comparableAggregates > 0;
+  const historicalLabel = (cost: number) => costLabel({ estimatedCostUsd: comparable ? cost : undefined, unpricedTokens: unpricedUsage(analysis.totals) });
   const changed = historical.rows.filter((row) => Math.abs(row.historicalCostUsd - row.currentCostUsd) >= 0.000001);
   return (
     <div className="panel">
@@ -481,7 +540,7 @@ function HistoricalPanel({ analysis }: { analysis: CostAnalysisResponse }) {
         <div className="page-summary-panel">
           <Stat label="At current rates" value={historicalLabel(historical.currentCostUsd)} />
           <Stat label="At rates on request date" value={historicalLabel(historical.historicalCostUsd)} />
-          <Stat label="Difference" value={historical.comparableRequests ? <span className={deltaClass(delta)}>{signedMoney(delta)}</span> : "Not comparable"} detail={count(historical.comparableRequests, "priced request") + (analysis.totals.unpricedRequests ? ` · ${analysis.totals.unpricedRequests} unpriced` : "")} />
+          <Stat label="Difference" value={comparable ? <span className={deltaClass(delta)}>{signedMoney(delta)}</span> : "Not comparable"} detail={usageCount(historical.comparableRequests, historical.comparableAggregates, "priced ") + (unpricedUsage(analysis.totals) ? ` · ${usageNote(unpricedRequests, unpricedAggregates, "unpriced")}` : "")} />
         </div>
         {changed.length ? (
           <div className="table-wrap mt-3">
@@ -500,21 +559,22 @@ function HistoricalPanel({ analysis }: { analysis: CostAnalysisResponse }) {
             </table>
           </div>
         ) : <p className="mt-3 text-sm text-slate-400">No rate changes affect the usage in this view.</p>}
-        {historical.undatedRequests ? <p className="mt-2 text-xs text-slate-400">{count(historical.undatedRequests, "request")} without a recorded date use current rates.</p> : null}
+        {historical.undatedRequests + historical.undatedAggregates > 0 ? <p className="mt-2 text-xs text-slate-400">{usageCount(historical.undatedRequests, historical.undatedAggregates)} without a recorded date use current rates.</p> : null}
       </div>
     </div>
   );
 }
 
-function CoveragePanel({ coverage }: { coverage: CostAnalysisResponse["coverage"] }) {
+export function CoveragePanel({ coverage }: { coverage: CostAnalysisResponse["coverage"] }) {
   const statuses = Object.keys(coverageLabels) as PricingCoverageStatus[];
-  const used = statuses.filter((status) => coverage.byStatus[status].requests > 0);
+  const used = statuses.filter((status) => coverage.byStatus[status].requests + coverage.byStatus[status].aggregates > 0);
+  const aggregates = coverage.rows.some((row) => row.aggregateCount > 0);
   return (
     <div className="panel">
       <div className="panel-heading">
         <div>
           <h2 className="cost-lab-title"><ListChecks className="h-4 w-4" aria-hidden />Pricing coverage</h2>
-          <p className="text-sm text-slate-400">How each request in this view was priced</p>
+          <p className="text-sm text-slate-400">How the usage in this view was priced</p>
         </div>
       </div>
       <div className="p-4">
@@ -522,27 +582,29 @@ function CoveragePanel({ coverage }: { coverage: CostAnalysisResponse["coverage"
           {used.map((status) => (
             <li key={status}>
               <span className={`status-badge badge-${coverageLabels[status].tone}`}>{coverageLabels[status].label}</span>
-              <span>{count(coverage.byStatus[status].requests, "request")} · {percent(shareOf(coverage.byStatus[status].totalTokens, statuses.reduce((sum, key) => sum + coverage.byStatus[key].totalTokens, 0)))} of tokens</span>
+              <span>{usageCount(coverage.byStatus[status].requests, coverage.byStatus[status].aggregates)} · {percent(shareOf(coverage.byStatus[status].totalTokens, statuses.reduce((sum, key) => sum + coverage.byStatus[key].totalTokens, 0)))} of tokens</span>
               <small>{coverageLabels[status].detail}</small>
             </li>
           ))}
         </ul>
         <div className="table-wrap mt-3">
           <table className="cost-lab-table">
-            <thead><tr><th>Model</th><th>Coverage</th><th className="numeric">Requests</th><th className="numeric">Cost</th></tr></thead>
+            <thead><tr><th>Model</th><th>Coverage</th><th className="numeric">Requests</th>{aggregates && <th className="numeric">Aggregates</th>}<th className="numeric">Cost</th></tr></thead>
             <tbody>
               {coverage.rows.map((row) => (
-                <tr key={`${row.billing}:${row.model}`}>
+                <tr key={`${row.billing}:${row.provider ?? ""}:${row.model}`}>
                   <td className="font-medium">
                     {row.model}
+                    {row.provider ? <span className="cost-lab-muted"> · {row.provider}</span> : null}
                     {row.billing === "copilot" ? <span className="cost-lab-muted"> · Copilot rates</span> : null}
                     {row.pricedAs ? <div className="cost-lab-muted">priced as {row.pricedAs}</div> : null}
                   </td>
                   <td><span className={`status-badge badge-${rowLabels[row.status].tone}`} title={rowLabels[row.status].detail}>{rowLabels[row.status].label}</span></td>
                   <td className="numeric">{compactNumber(row.requestCount)}</td>
+                  {aggregates && <td className="numeric">{compactNumber(row.aggregateCount)}</td>}
                   <td className="numeric">
-                    {costLabel({ estimatedCostUsd: row.status === "unknown" ? undefined : row.knownCostUsd, unpricedTokens: row.unpricedRequests })}
-                    {row.status !== "unknown" && row.unpricedRequests ? <div className="cost-lab-muted">{row.unpricedRequests} unpriced</div> : null}
+                    {costLabel({ estimatedCostUsd: row.status === "unknown" ? undefined : row.knownCostUsd, unpricedTokens: unpricedUsage(row) })}
+                    {row.status !== "unknown" && unpricedUsage(row) ? <div className="cost-lab-muted">{usageNote(row.unpricedRequests, row.unpricedAggregates, "unpriced")}</div> : null}
                   </td>
                 </tr>
               ))}
@@ -581,10 +643,10 @@ function reconciliationNote(analysis: CostAnalysisResponse): React.ReactNode {
   // Name only the causes present in this view, most likely first.
   const causes = [
     analysis.pricingMode === "historical" ? "Cost lab uses the rates in effect on each request date while the dashboard uses current rates" : "",
-    analysis.totals.unpricedRequests > 0 ? `the two views can leave out different usage (${count(analysis.totals.unpricedRequests, "request")} unpriced here)` : "",
+    unpricedUsage(analysis.totals) > 0 ? `the two views can leave out different usage (${usageCount(analysis.totals.unpricedRequests, analysis.totals.unpricedAggregates)} unpriced here)` : "",
     analysis.granularity.session.sessions > 0 ? `Cost lab estimates ${count(analysis.granularity.session.sessions, "session")} from totals because request details are missing` : "",
   ].filter(Boolean);
-  return <p className="cost-lab-note mx-4 mb-4"><TriangleAlert className="h-4 w-4" aria-hidden />Cost lab shows {money(analysis.totals.knownCostUsd)} here; the dashboard shows {money(dashboard)}. {causes.length ? `${causes.join("; ")}.` : "Request-level repricing rounds differently from session totals."}</p>;
+  return <p className="cost-lab-note mt-3"><TriangleAlert className="h-4 w-4" aria-hidden />Cost lab shows {money(analysis.totals.knownCostUsd)} here; the dashboard shows {money(dashboard)}. {causes.length ? `${causes.join("; ")}.` : "Request-level repricing rounds differently from session totals."}</p>;
 }
 
 function granularityDetail(analysis: CostAnalysisResponse): string {
@@ -597,9 +659,9 @@ function shareOf(part: number, total: number): number {
   return total ? part / total : 0;
 }
 
-/** Commit spend: unknown only when every request is unpriced, so free requests keep their known $0. */
-export function spendLabel(costUsd: number, requests: number, unpricedRequests: number): string {
-  return costLabel({ estimatedCostUsd: requests > 0 && requests === unpricedRequests ? undefined : costUsd, unpricedTokens: unpricedRequests });
+/** Commit spend: unknown only when all of its usage is unpriced, so free requests keep their known $0. */
+export function spendLabel(costUsd: number, units: number, unpriced: number): string {
+  return costLabel({ estimatedCostUsd: units > 0 && units === unpriced ? undefined : costUsd, unpricedTokens: unpriced });
 }
 
 /** Spend going up reads as attention, going down as good. */

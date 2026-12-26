@@ -29,6 +29,13 @@ describe("Copilot adapter", () => {
     }
   });
 
+  it("keeps the usage of a span whose time is out of range", () => {
+    const copilotHome = makeTempDir();
+    fs.mkdirSync(path.join(copilotHome, "otel"));
+    fs.writeFileSync(path.join(copilotHome, "otel", "broken-clock.jsonl"), JSON.stringify({ type: "span", traceId: "t", spanId: "s", name: "chat gpt-4.1", endTime: [9e15, 0], attributes: { "gen_ai.operation.name": "chat", "gen_ai.response.model": "gpt-4.1", "gen_ai.usage.input_tokens": 10_000, "gen_ai.usage.output_tokens": 20 } }));
+    expect(scanCopilot({ copilotHome, codeUserRoots: [], pricing: defaultPricing }).sessions.map((session) => session.totalTokens)).toEqual([10_020]);
+  });
+
   it("reports an unpriced auxiliary event model in a mixed-model conversation", () => {
     const copilotHome = makeTempDir();
     fs.mkdirSync(path.join(copilotHome, "otel"));

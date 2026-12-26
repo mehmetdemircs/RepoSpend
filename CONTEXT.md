@@ -2,9 +2,10 @@
 
 RepoSpend is a local-first AI coding usage dashboard. The product promise is repo-first visibility: show which Git repositories, sessions, models, command patterns, and days are consuming local AI coding tokens.
 
-## Current Release
+## Current Version
 
-- Version: `0.4.1` (local candidate)
+- Version: `0.4.2`
+- Version 0.4.2 adds compressed Codex history, reports prepared ahead for the selected dates and filters, Capacity checks every minute on every page, and stricter CLI options.
 - Version 0.4.1 adds Claude Opus 5.6 and Sonnet 5.6 rates, known subtotals with their gaps, pricing coverage in weekly reports and What-if, a daily rate check, and the December 22, 2026 Value Index.
 - Version 0.4.0 adds weekly Markdown reports, session evidence, an offline Value Index in Cost lab and first-run recovery.
 - Gemini CLI, Antigravity, and OpenCode sources, what-if simulator, cache insights, task/commit spend, weekly change drivers, optional historical pricing, and GPT-6.3 Astra pricing released December 12, 2026
@@ -27,8 +28,8 @@ The local demo runs with `npx repospend demo`. A separate static build uses the 
 - **Sessions**: searchable, paginated session inventory. Rows open focused `/sessions/:sessionId` detail pages.
 - **Models** groups usage by model.
 - **Cost lab** compares API estimates by session, commit and model.
-- **Capacity**: account quota observations, resets and subscription-only guidance.
-- **Diagnostics** groups Command failures, RTK and Data quality. Existing report links still open directly. Overview shows account-wide weekly capacity without requesting new provider readings.
+- **Capacity**: account quota observations, resets and subscription-only guidance. Checked when the dashboard opens and every minute on any page.
+- **Diagnostics** groups Command failures, RTK and Data quality. Existing report links still open directly. Overview shows the same account-wide weekly readings as Capacity.
 - **Efficiency**: effort, repeated reads, tool output, cache changes and retries.
   - **RTK**: token savings from the local `rtk` command proxy when available.
 - **Settings**: pricing assumptions, display settings, data sources, token counting, and privacy notes.
@@ -45,6 +46,9 @@ The local demo runs with `npx repospend demo`. A separate static build uses the 
 - **Pricing Request**: One normalized request (model, input, cached input, cache writes by TTL, output, reasoning, timestamp). Kept in memory for repricing; never returned by the local API.
 - **Pricing Coverage**: How an estimate was priced: exact card, inherited card, user override, partial (priced with an assumption, such as short-context rates for an unknown request size), free (an exact provider-listed free model, such as OpenCode Zen free models), or unknown.
 - **What-if Simulation**: Actual recorded requests repriced with another model's card, request by request, keeping long-context tiers. A local estimate, not a forecast.
+- **Local Commands Only**: A Claude Code session whose transcript holds finished local commands and no model request. Visible, $0, and never a usage gap.
+- **Local $0 Rate**: A choice the user makes for one provider and model they run themselves. Never inferred from blank or zero rates.
+- **Aggregate**: A model slice or whole session recorded without its separate requests. It is priced as one total and counted apart from recorded requests, never as one.
 - **Known Subtotal**: The API-equivalent cost of the priced requests in a session, group or view that also has unpriced ones. Shown as "Known $X" with the missing tokens or requests beside it; `unpricedTokens` carries the gap.
 - **Historical Pricing**: Optional repricing with the rates that were effective at each request's date. Current rates are the default and follow published dated changes from their start date.
 - **Change Driver**: The model, repo, or source contributing most to a week-over-week change in spend.

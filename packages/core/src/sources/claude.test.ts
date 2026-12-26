@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultPricing } from "../pricing.js";
 import { scanClaude } from "./claude.js";
 
@@ -14,6 +14,83 @@ afterEach(() => {
 });
 
 describe("Claude Code adapter", () => {
+  it("caches no prompt, title, command, argument, tool result or damaged text, and still reports previews and signals", () => {
+    const original = process.env.REPOSPEND_HOME;
+    const repospendHome = process.env.REPOSPEND_HOME = makeTempDir();
+    try {
+      const claudeHome = makeTempDir();
+      const project = path.join(claudeHome, "projects", "private");
+      fs.mkdirSync(project, { recursive: true });
+      const at = (n: number) => `2026-12-15T10:0${n}:00Z`;
+      const call = (id: string, name: string, input: unknown) => ({ type: "tool_use", id, name, input });
+      const command = call("t1", "Bash", { command: "curl -H 'Authorization: SENTINEL-token' https://example.invalid", description: "SENTINEL" });
+      const records = [
+        { type: "ai-title", aiTitle: "SENTINEL title é" },
+        { type: "user", uuid: "u1", timestamp: at(0), cwd: "/tmp/fictional", message: { role: "user", content: "SENTINEL prompt é" } },
+        { type: "assistant", uuid: "u2", timestamp: at(1), requestId: "r1", effort: "SENTINEL", message: { id: "m1", role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "SENTINEL reply" }, command, call("t2", "Read", { file_path: "/tmp/SENTINEL/.env" }), call("t3", "Bash", { command: "cat SENTINEL.txt" }), call("t4", "Write", { file_path: "a", content: "SENTINEL" })], usage: { input_tokens: 1000, output_tokens: 10, note: "SENTINEL", cache_creation: { note: "SENTINEL" } } } },
+        { type: "user", uuid: "u3", timestamp: at(2), toolUseResult: { stderr: "SENTINEL" }, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", is_error: true, content: `SENTINEL ${"x".repeat(40_000)}` }] } },
+        { type: "assistant", uuid: "u4", timestamp: at(3), requestId: "r2", effort: "high", message: { id: "m2", role: "assistant", model: "claude-opus-5-6", content: [{ ...command, id: "t5" }], usage: { input_tokens: 1000, output_tokens: 10 } } },
+      ];
+      fs.writeFileSync(path.join(project, "one.jsonl"), `${records.map((record) => JSON.stringify(record)).join("\r\n")}\nSENTINEL not json\n["SENTINEL"]\n`);
+      const scan = () => scanClaude({ claudeHome, pricing: defaultPricing }).sessions;
+      const first = scan();
+      const dir = path.join(repospendHome, "cache", "parse-v3", "claude-session");
+      const files = fs.readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".json"));
+      expect(files).toHaveLength(1);
+      expect(fs.readFileSync(path.join(dir, files[0]!), "utf8")).not.toMatch(/SENTINEL|Authorization|curl|\.env/);
+      expect(scan()).toEqual(first);
+
+      const [session] = first;
+      expect(session).toMatchObject({ title: "SENTINEL title é", parseStatus: "partial", parseErrors: ["jsonl_line_6:invalid_json", "jsonl_line_7:not_a_record"] });
+      expect(session!.promptTimeline?.map((item) => item.text)).toEqual(["SENTINEL prompt é", "SENTINEL reply"]);
+      const [one, two] = session!.pricingRequests!.map((request) => request.signals!);
+      expect(one).toMatchObject({ opaqueCalls: 0, large: 0, errors: 0 });
+      expect([one!.commands.length, one!.reads.length]).toEqual([1, 2]);
+      expect(one!.effort).toBeUndefined();
+      // The repeated command keeps its fingerprint.
+      expect(two).toMatchObject({ commands: one!.commands, large: 1, errors: 1, effort: "high" });
+    } finally {
+      if (original === undefined) delete process.env.REPOSPEND_HOME;
+      else process.env.REPOSPEND_HOME = original;
+    }
+  });
+
+  it("reads an unchanged transcript once, rereads a grown one and keeps results and deduplication identical", () => {
+    const original = process.env.REPOSPEND_HOME;
+    const repospendHome = process.env.REPOSPEND_HOME = makeTempDir();
+    try {
+      const claudeHome = makeTempDir();
+      const project = path.join(claudeHome, "projects", "cached");
+      fs.mkdirSync(project, { recursive: true });
+      const row = (id: string, output: number) => `${JSON.stringify({ type: "assistant", timestamp: "2026-12-15T10:00:00Z", requestId: id, uuid: `${id}-${output}`, message: { id, model: "claude-opus-5-6", content: [{ type: "tool_use", id: `t-${id}`, name: "Bash", input: { command: "pnpm test" } }], usage: { input_tokens: 1000, output_tokens: output } } })}\n`;
+      const large = JSON.stringify({ type: "user", timestamp: "2026-12-15T10:01:00Z", uuid: "u", message: { content: [{ type: "tool_result", tool_use_id: "t-a", content: "é".repeat(700_000) }] } });
+      // "b" was copied into a second transcript with a later, larger count.
+      fs.writeFileSync(path.join(project, "one.jsonl"), `${row("a", 10)}${large}\n${row("b", 20)}`);
+      fs.writeFileSync(path.join(project, "two.jsonl"), `${row("b", 50)}{damaged\n${row("c", 30)}`);
+      const scan = () => scanClaude({ claudeHome, pricing: defaultPricing }).sessions;
+      const first = scan();
+      expect(first.reduce((sum, session) => sum + session.outputTokens, 0)).toBe(90);
+      expect(first.some((session) => session.pricingRequests?.some((request) => request.signals?.large === 1))).toBe(true);
+      expect(first.find((session) => session.sourcePath.endsWith("two.jsonl"))!.parseErrors?.[0]).toMatch(/^jsonl_line_2:/);
+
+      // Whole-file reads use 1 MB buffers; previews read single lines.
+      const read = vi.spyOn(fs, "readSync");
+      const transcriptsRead = () => read.mock.calls.filter((call) => (call as unknown[]).length === 2).length;
+      expect(scan()).toEqual(first);
+      expect(transcriptsRead()).toBe(0);
+      fs.appendFileSync(path.join(project, "two.jsonl"), row("d", 5));
+      expect(scan().reduce((sum, session) => sum + session.outputTokens, 0)).toBe(95);
+      // One read for the content, one that finds the end.
+      expect(transcriptsRead()).toBe(2);
+      read.mockRestore();
+      const entries = fs.readdirSync(path.join(repospendHome, "cache", "parse-v3", "claude-session"), { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".json"));
+      expect(entries).toHaveLength(2);
+    } finally {
+      if (original === undefined) delete process.env.REPOSPEND_HOME;
+      else process.env.REPOSPEND_HOME = original;
+    }
+  });
+
   it("gives distinct detail links to transcripts with the same session ID", () => {
     const claudeHome = makeTempDir();
     const project = path.join(claudeHome, "projects", "shared");
@@ -520,6 +597,23 @@ describe("Claude Code adapter", () => {
     expect(result.sessions).toHaveLength(1);
     expect(result.sessions[0]?.parseStatus).toBe("failed");
     expect(result.stats.malformedFileCount).toBe(1);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("keeps other projects when one folder cannot be read", () => {
+    const claudeHome = makeTempDir();
+    const projects = path.join(claudeHome, "projects");
+    const locked = path.join(projects, "-tmp-a-locked");
+    fs.mkdirSync(locked, { recursive: true });
+    fs.mkdirSync(path.join(projects, "-tmp-b-open"));
+    fs.writeFileSync(path.join(projects, "-tmp-b-open", "s.jsonl"), JSON.stringify({ type: "assistant", sessionId: "s", requestId: "r", message: { id: "m", model: "claude-opus-5-5", usage: { input_tokens: 100, output_tokens: 1 } } }));
+    fs.chmodSync(locked, 0);
+    try {
+      const result = scanClaude({ claudeHome, pricing: defaultPricing });
+      expect(result.sessions.map((session) => session.totalTokens)).toEqual([101]);
+      expect(result.source.warnings.join()).toContain(locked);
+    } finally {
+      fs.chmodSync(locked, 0o700);
+    }
   });
 
   it("marks missing token counts as unknown cost", () => {

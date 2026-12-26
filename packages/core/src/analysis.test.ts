@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { NormalizedUsage, PricingRequest } from "@repospend/types";
-import { buildCostAnalysis, buildDashboardSnapshot, calculateRequestCosts, defaultPricing, filterUsage, scanCopilot, sessionAnalysisItems } from "./index.js";
+import { buildCostAnalysis, buildDashboardSnapshot, calculateRequestCosts, defaultPricing, latestModels, filterUsage, scanCopilot, sessionAnalysisItems } from "./index.js";
 
 const now = new Date("2026-12-12T00:00:00.000Z");
 
@@ -66,6 +66,13 @@ describe("cost analysis", () => {
     expect(analysis.comparisons?.every(r=>r.actualCostUsd===analysis.whatIf?.actualCostUsd)).toBe(true);
     expect(analysis.whatIfModels).toContain("gpt-6.2-astra");
     expect(analysis.whatIfModels).not.toContain("gpt-6.2-astra-long-context");
+  });
+
+  it("recommends the latest models and the user's own cards, never older bundled ones", () => {
+    const rate = { inputPerMillion: 1, outputPerMillion: 2 };
+    const { recommendedModels } = buildCostAnalysis({ sessions: [usage()], pricing: { ...defaultPricing, "my-model": rate, "gpt-5.4": rate }, now });
+    expect(recommendedModels.slice(0, latestModels.length)).toEqual(latestModels);
+    expect(recommendedModels.slice(latestModels.length)).toEqual(["gpt-5.4", "my-model"]);
   });
 
   it("ignores what-if targets that are not rate cards", () => {
@@ -175,6 +182,18 @@ describe("cost analysis", () => {
     expect(weekly.byRepo).toHaveLength(1);
   });
 
+  it("counts sessions with only local commands in their week without calling their usage missing or priced", () => {
+    const local = usage({ sourceClient: "claude", totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, reasoningTokens: 0, estimatedCostUsd: 0, warnings: ["claude_local_commands_only"] });
+    const priced = usage({ pricingRequests: [request({ inputTokens: 125 })] });
+    const before = usage({ startedAt: "2026-12-05T00:00:00.000Z", pricingRequests: [request({ inputTokens: 100, timestamp: "2026-12-05T00:00:00.000Z" })] });
+    const run = (...extra: NormalizedUsage[]) => buildCostAnalysis({ sessions: [priced, before, ...extra], pricing: defaultPricing, now }).weekly;
+    const plain = run();
+    const weekly = run(local, { ...local }, { ...local, startedAt: "2026-12-05T00:00:00.000Z" }, { ...local, startedAt: undefined }, { ...local, startedAt: "2026-11-28T00:00:00.000Z" });
+    expect(weekly).toEqual({ ...plain, current: { ...plain.current, sessionCount: 3 }, previous: { ...plain.previous, sessionCount: 2 } });
+    expect(weekly.current.missingUsageSessions).toBe(0);
+    expect(weekly.deltaUsd).toBeDefined();
+  });
+
   it("keeps token-only sessions as unpriced usage in both weeks", () => {
     const tokenOnly = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, reasoningOutputTokens: 0, estimatedCostUsd: undefined };
     const priced = (day: string) => usage({ startedAt: day, pricingRequests: [request({ timestamp: day, inputTokens: 100_000, requestInputTokens: 100_000 })] });
@@ -183,18 +202,53 @@ describe("cost analysis", () => {
     expect(run().weekly.deltaUsd).toBe(0);
 
     const both = run(usage({ ...tokenOnly, startedAt: thisWeek, totalTokens: 5_000 }), usage({ ...tokenOnly, startedAt: lastWeek, totalTokens: 7_000 }));
-    expect(both.weekly.current).toMatchObject({ totalTokens: 105_000, pricedRequests: 1, unpricedRequests: 1, missingUsageSessions: 0, sessionCount: 2, coverage: { exact: 1, unknown: 1 } });
-    expect(both.weekly.previous).toMatchObject({ totalTokens: 107_000, pricedRequests: 1, unpricedRequests: 1, missingUsageSessions: 0, sessionCount: 2 });
+    expect(both.weekly.current).toMatchObject({ totalTokens: 105_000, pricedRequests: 1, unpricedRequests: 0, unpricedAggregates: 1, missingUsageSessions: 0, sessionCount: 2, coverage: { exact: 1, aggregates: { unknown: 1 } } });
+    expect(both.weekly.previous).toMatchObject({ totalTokens: 107_000, pricedRequests: 1, unpricedRequests: 0, unpricedAggregates: 1, missingUsageSessions: 0, sessionCount: 2 });
     for (const week of ["2026-12-10T10:00:00.000Z", "2026-12-03T10:00:00.000Z"]) {
       const { weekly } = run(usage({ ...tokenOnly, startedAt: week, totalTokens: 5_000 }));
       expect([weekly, ...weekly.byRepo, ...weekly.byModel, ...weekly.bySource].map((row) => row.deltaUsd)).toEqual([undefined, undefined, undefined, undefined]);
     }
-    expect(both.totals).toMatchObject({ totalTokens: 212_000, knownCostUsd: 1.6, unpricedRequests: 2 });
+    expect(both.totals).toMatchObject({ totalTokens: 212_000, knownCostUsd: 1.6, unpricedRequests: 0, unpricedAggregates: 2 });
     expect(both.tasks).toMatchObject({ pricedTaskCount: 2, unpricedTaskCount: 2 });
     // Usage without a split is neither simulated nor read as a 0% cache hit rate, and adds no pricing assumptions.
-    expect(both.whatIf).toMatchObject({ comparableRequests: 2, excludedRequests: 2, assumptions: ["same_token_counts"] });
+    expect(both.whatIf).toMatchObject({ comparableRequests: 2, excludedRequests: 0, excludedAggregates: 2, assumptions: ["same_token_counts"] });
     expect(both.historical.undatedRequests).toBe(0);
     expect(both.cache.totals).toMatchObject({ pricedRequests: 2, unpricedRequests: 0 });
+  });
+
+  it("counts recorded requests apart from aggregates in every result and keeps the costs", () => {
+    const at = "2026-12-10T10:00:00.000Z";
+    const recorded = usage({ id: "recorded", repoRoot: "/r", pricingRequests: Array.from({ length: 5 }, () => request({ timestamp: at, inputTokens: 100_000, requestInputTokens: 100_000 })) });
+    const share = (model: string) => request({ model, timestamp: undefined, inputTokens: 100_000, requestInputTokens: 100_000, aggregate: true });
+    const shares = usage({ id: "shares", repoRoot: "/r", startedAt: at, pricingRequests: [share("gpt-6.2-astra"), share("no-card")] });
+    const commits = { byRepo: new Map([["/r", [{ sha: "a".repeat(40), committedAtMs: Date.parse("2026-12-10T11:00:00.000Z"), subject: "first" }]]]), reposConsidered: 1, reposSkipped: 0 };
+    const run = (sessions: NormalizedUsage[]) => buildCostAnalysis({ sessions, pricing: defaultPricing, whatIf: { targetModel: "gpt-6.3-astra" }, commits, now });
+
+    const mixed = run([recorded, shares]);
+    const known = 4.8;
+    expect(mixed.totals).toMatchObject({ knownCostUsd: known, pricedRequests: 5, pricedAggregates: 1, unpricedRequests: 0, unpricedAggregates: 1 });
+    expect(mixed.whatIf).toMatchObject({ actualCostUsd: known, comparableRequests: 5, comparableAggregates: 1, excludedRequests: 0, excludedAggregates: 1, baselineCoverage: { exact: 5, aggregates: { exact: 1, unknown: 1 } } });
+    expect(mixed.whatIf?.rows).toMatchObject([{ model: "gpt-6.2-astra", requests: 5, aggregates: 1, excludedAggregates: 0 }, { model: "no-card", requests: 0, aggregates: 1, excludedAggregates: 1 }]);
+    expect(mixed.coverage.rows).toMatchObject([{ requestCount: 5, aggregateCount: 1, unpricedAggregates: 0 }, { requestCount: 0, aggregateCount: 1, unpricedRequests: 0, unpricedAggregates: 1 }]);
+    expect(mixed.coverage.byStatus.exact).toMatchObject({ requests: 5, aggregates: 1 });
+    expect(mixed.coverage.pricedTokenShare).toBeCloseTo(6 / 7, 6);
+    expect(mixed.historical).toMatchObject({ comparableRequests: 5, comparableAggregates: 1, undatedRequests: 0, undatedAggregates: 1 });
+    expect(mixed.cache.totals).toMatchObject({ pricedRequests: 5, pricedAggregates: 1 });
+    expect(mixed.weekly.current).toMatchObject({ knownCostUsd: known, pricedRequests: 5, pricedAggregates: 1, unpricedAggregates: 1 });
+    expect(mixed.tasks).toMatchObject({ pricedTaskCount: 1, partialTaskCount: 1 });
+    expect(mixed.commits).toMatchObject({ matchedCostUsd: known, matchedRequests: 5, matchedAggregates: 2, matchedUnpricedRequests: 0, matchedUnpricedAggregates: 1, medianCostPerCommitUsd: undefined });
+    expect(mixed.commits.rows[0]).toMatchObject({ knownCostUsd: known, requests: 5, aggregates: 2, unpricedAggregates: 1, totalTokens: 700_000, sessionCount: 2 });
+
+    // Usage with no recorded request at all is still priced, simulated and compared by week.
+    const week = (startedAt: string) => usage({ id: startedAt, repoRoot: "/r", startedAt, inputTokens: 100_000, totalTokens: 100_000 });
+    const pure = run([week(at), week("2026-12-03T10:00:00.000Z")]);
+    expect(pure.totals).toMatchObject({ pricedRequests: 0, pricedAggregates: 2, unpricedAggregates: 0 });
+    expect(pure.totals.knownCostUsd).toBeGreaterThan(0);
+    expect(pure.whatIf).toMatchObject({ comparableRequests: 0, comparableAggregates: 2, actualCostUsd: pure.totals.knownCostUsd });
+    expect(pure.whatIf!.simulatedCostUsd).toBeGreaterThan(0);
+    expect(pure.weekly.deltaUsd).toBe(0);
+    expect(pure.weekly.byModel[0]?.deltaUsd).toBe(0);
+    expect(pure.commits).toMatchObject({ commitsWithSpend: 1, matchedRequests: 0, matchedAggregates: 1 });
   });
 
   it("withholds driver changes when a week has sessions missing usage", () => {
@@ -302,9 +356,9 @@ describe("review regressions", () => {
       expect(sessions[0]?.estimatedCostUsd).toBeUndefined();
 
       const analysis = buildCostAnalysis({ sessions, pricing, whatIf: { targetModel: "gpt-5-mini" }, commits: { byRepo: new Map([[sessions[0]?.repoRoot ?? "", [{ sha: "c".repeat(40), committedAtMs: Date.parse("2026-05-24T18:00:00Z"), subject: "x" }]]]), reposConsidered: 1, reposSkipped: 0 }, now });
-      expect(analysis.totals).toMatchObject({ knownCostUsd: 0, pricedRequests: 0, unpricedRequests: 1 });
-      expect(analysis.whatIf).toMatchObject({ comparableRequests: 0, excludedRequests: 1 });
-      expect(analysis.coverage.rows[0]).toMatchObject({ status: "unknown", unpricedRequests: 1 });
+      expect(analysis.totals).toMatchObject({ knownCostUsd: 0, pricedRequests: 0, unpricedRequests: 0, unpricedAggregates: 1 });
+      expect(analysis.whatIf).toMatchObject({ comparableRequests: 0, excludedRequests: 0, excludedAggregates: 1 });
+      expect(analysis.coverage.rows[0]).toMatchObject({ status: "unknown", unpricedRequests: 0, unpricedAggregates: 1 });
       expect(analysis.tasks.unpricedTaskCount).toBe(1);
       // #11: a commit whose attributed requests are all unpriced is not "spend".
       expect(analysis.commits).toMatchObject({ commitsWithSpend: 0, medianCostPerCommitUsd: undefined, rows: [] });

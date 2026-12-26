@@ -1,6 +1,6 @@
 import React from "react";
 import { CircleDollarSign, FolderGit2, Info, Terminal, TriangleAlert } from "lucide-react";
-import { addCostCoverage, isCopilotAliasModel, isPartlyPriced, isUsableModelPricing, normalizePricingModelId, OPENCODE_FREE_MODELS, resolvePricingForModel, unpricedTokensOf, versionedFallbackModel, type CostGap } from "@repospend/types";
+import { addCostCoverage, isCopilotAliasModel, isLocalCommandSession, isPartlyPriced, isUsableModelPricing, normalizePricingModelId, OPENCODE_FREE_MODELS, resolvePricingForModel, separateProvider, unpricedTokensOf, versionedFallbackModel, type CostGap } from "@repospend/types";
 import type {
   AgentFrictionRepo,
   ApiData,
@@ -551,6 +551,7 @@ export function sessionBadges(session: Session): string[] {
   if (session.estimatedCostUsd === undefined && session.totalTokens > 0) badges.push("Unknown pricing");
   if (isPartlyPriced(session)) badges.push("Partial pricing");
   if (session.warnings.includes("claude_synthetic_zero_usage")) badges.push("Synthetic usage marker");
+  if (isLocalCommandSession(session)) badges.push("Local commands only");
   if (session.warnings.includes("missing_token_breakdown")) badges.push("Unknown tokens");
   return [...new Set(badges)].filter((badge) => badge && badge !== "Unknown");
 }
@@ -564,6 +565,7 @@ export function readableWarning(warning: string): string {
   if (normalized === "repo_unverified_no_git_root") return "Repo/folder grouping is unverified because no Git root was detected.";
   if (normalized === "copilot_missing_cwd") return "GitHub Copilot did not include a local workspace path, so the session is grouped under Unknown repo/folder.";
   if (normalized === "claude_synthetic_zero_usage") return "Claude only persisted a synthetic zero-usage marker for this session, so the real model and token counts are unavailable locally.";
+  if (normalized === "claude_local_commands_only") return "This session only ran Claude Code commands such as /usage. It made no model request, so it has no tokens and costs $0.";
   if (normalized === "claude_session_split_by_activity_day") return "Claude activity crossed day or model boundaries, so RepoSpend split it for more accurate daily totals.";
   if (normalized === "unknown_pricing" || normalized === "unknown_cost") return "Some usage cannot be priced because token splits or pricing coverage are missing. Known costs leave it out.";
   if (normalized === "missing_token_breakdown") return "Some sessions are missing detailed token breakdowns.";
@@ -573,10 +575,12 @@ export function readableWarning(warning: string): string {
   if (normalized === "high-token no-edit") return "A high-token session had no detected file edits.";
   if (normalized === "duplicate_or_stale_token_snapshots_skipped") return "Duplicate or stale token snapshots were skipped while counting tokens.";
   if (normalized.startsWith("free_model:")) return `${warning.split(":").slice(2).join(":")} is a free OpenCode model, so its OpenCode requests cost $0.`;
+  if (normalized.startsWith("local_zero:")) return `You set ${warning.slice("local_zero:".length)} to $0 in Settings, so those requests cost $0.`;
   if (normalized.startsWith("inherited_pricing:")) {
     const [, model, rateModel] = warning.split(":");
     return `${model} uses the ${rateModel} rate card.`;
   }
+  if (normalized.startsWith("codex_damaged_copy_skipped:")) return `A compressed copy of this session is damaged, so RepoSpend read another copy. The newest activity may be missing. Damaged file: ${warning.slice("codex_damaged_copy_skipped:".length)}`;
   if (normalized === "codex_cumulative_checkpoint_without_request_detail") return "Codex recorded cumulative usage without matching request details. Totals include only the requests that could be identified.";
   if (normalized === "token_direct_usage_ignored_after_cumulative_snapshot") return "Direct token usage was ignored after a cumulative snapshot to avoid double counting.";
   if (normalized.startsWith("invalid_token_snapshots")) return "Invalid token snapshots were skipped while counting tokens.";
@@ -608,6 +612,12 @@ export function pricingEditModel(model: string, draft: Record<string, ModelPrici
   if (Object.hasOwn(draft, normalized)) return normalized;
   const inheritsHaiku = /^claude-haiku-5-5(?:$|[-.@[])/.test(normalized) || versionedFallbackModel(normalized, Object.keys(draft)) === "claude-haiku-5-5";
   return !normalized.includes("fast-mode") && !normalized.includes("-long-context") && inheritsHaiku ? "claude-haiku-5-5" : model;
+}
+
+/** The first rule for a card is the direct API's; GitHub Copilot can use the same card from a lower size. */
+export function longContextCardLabel(model: string, contextRules: PricingContextRule[] = []): string {
+  const threshold = contextRules.find((rule) => rule.longContextModel === model)?.thresholdInputTokens;
+  return threshold ? `Rate card for requests above ${threshold / 1000}K input tokens` : "Rate card for long requests";
 }
 
 export function pricingRowNote(row: PricingRow, draft: Record<string, ModelPricing>, defaults?: Record<string, ModelPricing>, contextRules?: PricingContextRule[]): string | undefined {
@@ -700,7 +710,7 @@ export function pricingProvider(model: string): Exclude<PricingProviderFilter, "
   const normalized = model.toLowerCase();
   if (normalized.includes("claude")) return "claude";
   if (normalized.includes("gemini")) return "google";
-  if (isCopilotAliasModel(normalized)) return "copilot";
+  if (isCopilotAliasModel(normalized) || normalized.startsWith("mai-code-")) return "copilot";
   if (normalized.startsWith("gpt-") || normalized.startsWith("o1") || normalized.startsWith("o3") || normalized.startsWith("o4") || normalized.startsWith("codex") || normalized.includes("openai")) return "openai";
   return "custom";
 }
@@ -717,6 +727,41 @@ export function freeModelsFromWarnings(warnings: string[]): string[] {
 /** A model with no rate that the scan priced as an OpenCode free model and never left unpriced. */
 export function pricingFree(row: PricingRow, warningModels: string[], freeModels: string[]): boolean {
   return pricingMissing(row) && OPENCODE_FREE_MODELS.includes(row.model) && freeModels.includes(row.model) && !warningModels.includes(row.model);
+}
+
+/** Provider/model rows the user set to $0 and the scan applied (`local_zero:<provider>/<model>`). */
+export function localZeroKeysFromWarnings(warnings: string[]): string[] {
+  return [...new Set(warnings.filter((warning) => warning.startsWith("local_zero:")).map((warning) => warning.slice("local_zero:".length)))];
+}
+
+const LOCAL_PROVIDERS = new Set(["ollama", "lmstudio", "lm-studio", "llama.cpp", "llamacpp", "llama-cpp", "llama-server", "llamafile", "vllm", "sglang", "localai", "mlx", "mlx-lm", "koboldcpp", "jan", "gpt4all"]);
+
+/** Servers people run themselves. Any other provider may bill for usage, so Settings never suggests $0 for it. */
+export function isLocalProvider(provider: string): boolean {
+  return LOCAL_PROVIDERS.has(provider);
+}
+
+/** How often the scan used a pricing row, without a number when the scan has none for it. */
+export function pricingRowUsage(model: string, used: ReadonlySet<string>, models: Pick<UsageGroup, "id" | "sessionCount">[], sessions: Pick<Session, "warnings">[]): string {
+  const key = model.toLowerCase();
+  const sessionCount = models.find((group) => group.id === model)?.sessionCount
+    ?? (key.includes("/") ? sessions.filter((session) => session.warnings.includes(`local_zero:${key}`)).length : 0);
+  if (sessionCount) return `${count(sessionCount, "session")} in current scan`;
+  if (used.has(model)) return "Used in current scan";
+  const provider = separateProvider(key.slice(0, Math.max(0, key.indexOf("/"))));
+  return provider ? `Applies to ${provider} requests only` : "Unused in current scan";
+}
+
+/** Separate providers, such as a local server, that ran a model without a rate, or at a rate that came from the model name. */
+export function zeroRateProviders(sessions: Session[]): Map<string, string[]> {
+  const providers = new Map<string, string[]>();
+  for (const session of sessions) for (const slice of session.modelUsage ?? []) {
+    const found = [...(slice.unpricedProviders ?? []), ...(slice.pricedProviders ?? [])];
+    if (!slice.model || !found.length) continue;
+    const model = slice.model.toLowerCase();
+    providers.set(model, [...new Set([...(providers.get(model) ?? []), ...found])]);
+  }
+  return providers;
 }
 
 export function compactModelLabel(model: string): string {
@@ -796,7 +841,7 @@ export function tokenStats(data: ApiData): TokenStats {
     confidenceLabel: confidenceLabel(topConfidence),
     tokenSnapshots,
     sessionsWithTokenData,
-    sessionsMissingTokenData: Math.max(data.scan.rawSessionCount - sessionsWithTokenData, 0),
+    sessionsMissingTokenData: Math.max(data.scan.rawSessionCount - sessionsWithTokenData - data.sessions.filter(isLocalCommandSession).length, 0),
     methodCounts,
     confidenceCounts,
   };
@@ -827,7 +872,7 @@ export function usageBySource(data: ApiData): BreakdownRow[] {
     };
     row.sessionCount += 1;
     row.totalTokens += session.totalTokens;
-    row.missingTokenSessions += session.totalTokens > 0 ? 0 : 1;
+    row.missingTokenSessions += session.totalTokens > 0 || isLocalCommandSession(session) ? 0 : 1;
     addCostCoverage(row, session);
     rows.set(session.sourceClient, row);
   }
@@ -855,7 +900,7 @@ export function groupSessionsForBreakdown(sessions: Session[], keyFn: (session: 
     };
     row.sessionCount += 1;
     row.totalTokens += session.totalTokens;
-    row.missingTokenSessions += session.totalTokens > 0 ? 0 : 1;
+    row.missingTokenSessions += session.totalTokens > 0 || isLocalCommandSession(session) ? 0 : 1;
     addCostCoverage(row, session);
     rows.set(id, row);
   }
@@ -1300,6 +1345,6 @@ export function sessionConcernSignals(session: Session): string[] {
   if (session.parseStatus && session.parseStatus !== "ok") items.push("Parser reported issues; token, cost and activity counts may be incomplete. Details are in Metadata.");
   if (session.detectedSurface === "unknown") items.push("Surface could not be detected from local logs.");
   if (session.repoName.toLowerCase().includes("unknown") || session.warnings.includes("repo_unverified_no_git_root")) items.push("Repo/folder grouping is unverified because no Git root was detected.");
-  if ((session.tokenSnapshotCount ?? 0) === 0 && session.totalTokens === 0) items.push("No token checkpoints were available.");
+  if ((session.tokenSnapshotCount ?? 0) === 0 && session.totalTokens === 0 && !isLocalCommandSession(session)) items.push("No token checkpoints were available.");
   return items;
 }

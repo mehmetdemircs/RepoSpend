@@ -22,9 +22,9 @@ import type {
   WhatIfResult,
   WhatIfRow,
 } from "@repospend/types";
-import { hasTokenSplit, isPartlyPriced, isUsableModelPricing, requestTokens, resolvePricingForModel } from "@repospend/types";
+import { hasTokenSplit, isLocalCommandSession, isPartlyPriced, isUsableModelPricing, providerPricingKey, requestTokens, resolvePricingForModel, separateProvider } from "@repospend/types";
 import { timedRequests, timestamp } from "./filters.js";
-import { calculateRequestCosts, currentPricing, type PricingTable, type RequestCostOptions } from "./pricing.js";
+import { isBundledRow, latestModels, calculateRequestCosts, currentPricing, type PricingTable, type RequestCostOptions } from "./pricing.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
@@ -89,6 +89,10 @@ export function buildCostAnalysis(input: CostAnalysisInput): CostAnalysisRespons
     .filter(([model, row]) => !model.endsWith("-long-context") && isUsableModelPricing(row))
     .map(([model]) => model)
     .sort();
+  const recommendedModels = [
+    ...latestModels.filter((model) => whatIfModels.includes(model)),
+    ...whatIfModels.filter((model) => !latestModels.includes(model) && !isBundledRow(model, pricing[model])),
+  ];
 
   return {
     generatedAt: now.toISOString(),
@@ -109,9 +113,10 @@ export function buildCostAnalysis(input: CostAnalysisInput): CostAnalysisRespons
           .slice(0, 2).map(id => simulateWhatIf(items, priced, pricing, mode, now, id, input.whatIf?.replayModels ?? []))
       : [],
     whatIfModels,
+    recommendedModels,
     cache: cacheInsights(items, costs, pricing, mode, now),
     weekly: weeklyChange(input.weeklySessions ?? input.sessions, weeklyItems, weeklyPriced, input.weekEndMs ?? now.getTime()),
-    tasks: taskCosts(input.sessions, items, costs),
+    tasks: taskCosts(input.sessions.filter((session) => !isLocalCommandSession(session)), items, costs),
     commits: attributeCommits(items, costs, input.commits),
   };
 }
@@ -128,7 +133,7 @@ export function sessionAnalysisItems(session: NormalizedUsage): AnalysisItem[] {
       request: withSource(request),
       session,
       timeMs: timestamp(request.timestamp) ?? sessionTime,
-      granularity: "request",
+      granularity: request.aggregate ? "model_slice" : "request",
       totalTokens: requestTokens(request),
       priceable: true,
     }));
@@ -149,9 +154,10 @@ export function sessionAnalysisItems(session: NormalizedUsage): AnalysisItem[] {
   return items.flatMap((item) => hasTokenSplit(item.request) ? [item] : item.totalTokens > 0 ? [{ ...item, priceable: false }] : []);
 }
 
-function usageRequest(usage: Pick<PricingRequest, "model" | "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningTokens" | "cacheCreationInputTokens" | "cacheCreationInputTokens5m" | "cacheCreationInputTokens1h" | "cacheCreationInputTokens30m" | "cacheCreationInputTokens12h">): PricingRequest {
+function usageRequest(usage: Pick<PricingRequest, "model" | "provider" | "inputTokens" | "cachedInputTokens" | "outputTokens" | "reasoningTokens" | "cacheCreationInputTokens" | "cacheCreationInputTokens5m" | "cacheCreationInputTokens1h" | "cacheCreationInputTokens30m" | "cacheCreationInputTokens12h">): PricingRequest {
   return {
     model: usage.model,
+    provider: usage.provider,
     inputTokens: usage.inputTokens,
     cachedInputTokens: usage.cachedInputTokens,
     outputTokens: usage.outputTokens,
@@ -177,21 +183,31 @@ function priceItems(items: AnalysisItem[], pricing: PricingTable, mode: Analysis
   };
 }
 
-function countCoverage(counts: CoverageCounts, status: PricingCoverageStatus | undefined): void {
+/** A model slice or whole session holds an unknown number of requests, so it is never counted as one. */
+function isAggregate(item: AnalysisItem): boolean {
+  return item.granularity !== "request";
+}
+
+function countCoverage(counts: CoverageCounts, status: PricingCoverageStatus | undefined, item: AnalysisItem): void {
   const key = status ?? "unknown";
-  counts[key] = (counts[key] ?? 0) + 1;
+  const target = isAggregate(item) ? (counts.aggregates ??= {}) : counts;
+  target[key] = (target[key] ?? 0) + 1;
+}
+
+function hasUnpriced(counts: CoverageCounts): boolean {
+  return Boolean(counts.unknown || counts.aggregates?.unknown);
 }
 
 function emptyCost(): AnalysisCost {
-  return { knownCostUsd: 0, pricedRequests: 0, unpricedRequests: 0, totalTokens: 0 };
+  return { knownCostUsd: 0, pricedRequests: 0, pricedAggregates: 0, unpricedRequests: 0, unpricedAggregates: 0, totalTokens: 0 };
 }
 
 function addCost(target: AnalysisCost, item: AnalysisItem, cost: number | undefined): void {
   target.totalTokens += item.totalTokens;
-  if (cost === undefined) target.unpricedRequests += 1;
+  if (cost === undefined) target[isAggregate(item) ? "unpricedAggregates" : "unpricedRequests"] += 1;
   else {
     target.knownCostUsd += cost;
-    target.pricedRequests += 1;
+    target[isAggregate(item) ? "pricedAggregates" : "pricedRequests"] += 1;
   }
 }
 
@@ -226,21 +242,27 @@ function modelKey(model: string | undefined): string {
 function pricingCoverage(items: AnalysisItem[], priced: PricedItems, pricing: PricingTable): PricingCoverageReport {
   const rows = new Map<string, PricingCoverageRow>();
   const rowStatuses = new Map<string, Set<PricingCoverageStatus>>();
-  const byStatus = Object.fromEntries((["exact", "inherited", "override", "partial", "unknown", "free"] as const).map((status) => [status, { models: 0, requests: 0, totalTokens: 0 }])) as PricingCoverageReport["byStatus"];
+  const byStatus = Object.fromEntries((["exact", "inherited", "override", "partial", "unknown", "free"] as const).map((status) => [status, { models: 0, requests: 0, aggregates: 0, totalTokens: 0 }])) as PricingCoverageReport["byStatus"];
   items.forEach((item, index) => {
     const model = modelKey(item.request.model);
     const billing = item.request.sourceClient === "copilot" ? "copilot" : "direct";
-    const key = `${billing}:${model}`;
+    // The same model on a local server and on a paid provider are different prices, so they get their own rows.
+    const provider = separateProvider(item.request.provider);
+    const key = `${billing}:${provider ?? ""}:${model}`;
     let row = rows.get(key);
     if (!row) {
       const resolution = item.request.model ? resolvePricingForModel(item.request.model, pricing) : undefined;
       row = {
         model,
+        ...(provider ? { provider } : {}),
         billing,
         status: "exact",
-        pricedAs: billing === "direct" && resolution?.inherited ? resolution.sourceModel : undefined,
+        // The provider's own row, including a local $0 choice, replaces any card the model name would inherit.
+        pricedAs: billing === "direct" && resolution?.inherited && !pricing[providerPricingKey(provider, item.request.model) ?? ""] ? resolution.sourceModel : undefined,
         requestCount: 0,
+        aggregateCount: 0,
         unpricedRequests: 0,
+        unpricedAggregates: 0,
         totalTokens: 0,
         knownCostUsd: 0,
       };
@@ -249,11 +271,11 @@ function pricingCoverage(items: AnalysisItem[], priced: PricedItems, pricing: Pr
     }
     const requestStatus = priced.coverage[index] ?? "unknown";
     rowStatuses.get(key)?.add(requestStatus);
-    if (priced.costs[index] === undefined) row.unpricedRequests += 1;
-    row.requestCount += 1;
+    if (priced.costs[index] === undefined) row[isAggregate(item) ? "unpricedAggregates" : "unpricedRequests"] += 1;
+    row[isAggregate(item) ? "aggregateCount" : "requestCount"] += 1;
     row.totalTokens += item.totalTokens;
     row.knownCostUsd += priced.costs[index] ?? 0;
-    byStatus[requestStatus].requests += 1;
+    byStatus[requestStatus][isAggregate(item) ? "aggregates" : "requests"] += 1;
     byStatus[requestStatus].totalTokens += item.totalTokens;
   });
   for (const [key, row] of rows) {
@@ -277,22 +299,21 @@ function rowCoverageStatus(statuses: Set<PricingCoverageStatus>): PricingCoverag
 }
 
 function historicalComparison(items: AnalysisItem[], currentCosts: Array<number | undefined>, historicalCosts: Array<number | undefined>): HistoricalPricingComparison {
-  const rows = new Map<string, { model: string; requests: number; currentCostUsd: number; historicalCostUsd: number }>();
+  const rows = new Map<string, HistoricalPricingComparison["rows"][number]>();
   let currentCostUsd = 0;
   let historicalCostUsd = 0;
-  let comparableRequests = 0;
-  let undatedRequests = 0;
+  const counts = { comparableRequests: 0, comparableAggregates: 0, undatedRequests: 0, undatedAggregates: 0 };
   items.forEach((item, index) => {
     const current = currentCosts[index];
     const historical = historicalCosts[index];
-    if (item.request.timestamp === undefined && historical !== undefined) undatedRequests += 1;
+    if (item.request.timestamp === undefined && historical !== undefined) counts[isAggregate(item) ? "undatedAggregates" : "undatedRequests"] += 1;
     if (current === undefined || historical === undefined) return;
-    comparableRequests += 1;
+    counts[isAggregate(item) ? "comparableAggregates" : "comparableRequests"] += 1;
     currentCostUsd += current;
     historicalCostUsd += historical;
     const model = modelKey(item.request.model);
-    const row = rows.get(model) ?? { model, requests: 0, currentCostUsd: 0, historicalCostUsd: 0 };
-    row.requests += 1;
+    const row = rows.get(model) ?? { model, requests: 0, aggregates: 0, currentCostUsd: 0, historicalCostUsd: 0 };
+    row[isAggregate(item) ? "aggregates" : "requests"] += 1;
     row.currentCostUsd += current;
     row.historicalCostUsd += historical;
     rows.set(model, row);
@@ -300,8 +321,7 @@ function historicalComparison(items: AnalysisItem[], currentCosts: Array<number 
   return {
     currentCostUsd: round(currentCostUsd),
     historicalCostUsd: round(historicalCostUsd),
-    comparableRequests,
-    undatedRequests,
+    ...counts,
     rows: [...rows.values()]
       .map((row) => ({ ...row, currentCostUsd: round(row.currentCostUsd), historicalCostUsd: round(row.historicalCostUsd) }))
       .sort((a, b) => Math.abs(b.historicalCostUsd - b.currentCostUsd) - Math.abs(a.historicalCostUsd - a.currentCostUsd) || b.currentCostUsd - a.currentCostUsd),
@@ -312,32 +332,32 @@ function simulateWhatIf(items: AnalysisItem[], priced: PricedItems, pricing: Pri
   const replaySet = new Set(replayModels);
   const replayed = items.flatMap((item, index) => (replaySet.size === 0 || replaySet.has(modelKey(item.request.model)) ? [{ item, index }] : []));
   // Token counts, cache shape, and whole-request size are kept, so long-context thresholds still apply to the target card.
-  const simulated = priceItems(replayed.map(({ item }) => item), pricing, mode, now, (request) => ({ ...request, model: targetModel }), { replay: true });
+  const simulated = priceItems(replayed.map(({ item }) => item), pricing, mode, now, (request) => ({ ...request, model: targetModel, provider: undefined }), { replay: true });
   const baselineCoverage: CoverageCounts = {};
   const targetCoverage: CoverageCounts = {};
   const rows = new Map<string, WhatIfRow>();
   let actualCostUsd = 0;
   let simulatedCostUsd = 0;
-  let comparableRequests = 0;
-  let excludedRequests = 0;
+  const counts = { comparableRequests: 0, comparableAggregates: 0, excludedRequests: 0, excludedAggregates: 0 };
   replayed.forEach(({ item, index }, position) => {
     const model = modelKey(item.request.model);
-    const row = rows.get(model) ?? { model, requests: 0, totalTokens: 0, actualCostUsd: 0, simulatedCostUsd: 0, excludedRequests: 0 };
-    row.requests += 1;
+    const row = rows.get(model) ?? { model, requests: 0, aggregates: 0, totalTokens: 0, actualCostUsd: 0, simulatedCostUsd: 0, excludedRequests: 0, excludedAggregates: 0 };
+    row[isAggregate(item) ? "aggregates" : "requests"] += 1;
     row.totalTokens += item.totalTokens;
     const actual = priced.costs[index];
     const next = simulated.costs[position];
-    countCoverage(baselineCoverage, priced.coverage[index]);
-    countCoverage(targetCoverage, simulated.coverage[position]);
+    countCoverage(baselineCoverage, priced.coverage[index], item);
+    countCoverage(targetCoverage, simulated.coverage[position], item);
     if (actual === undefined || next === undefined) {
-      row.excludedRequests += 1;
-      excludedRequests += 1;
+      const excluded = isAggregate(item) ? "excludedAggregates" : "excludedRequests";
+      row[excluded] += 1;
+      counts[excluded] += 1;
     } else {
       row.actualCostUsd += actual;
       row.simulatedCostUsd += next;
       actualCostUsd += actual;
       simulatedCostUsd += next;
-      comparableRequests += 1;
+      counts[isAggregate(item) ? "comparableAggregates" : "comparableRequests"] += 1;
     }
     rows.set(model, row);
   });
@@ -347,8 +367,7 @@ function simulateWhatIf(items: AnalysisItem[], priced: PricedItems, pricing: Pri
     targetPriced: isUsableModelPricing(resolvePricingForModel(targetModel, pricing).pricing),
     actualCostUsd: round(actualCostUsd),
     simulatedCostUsd: round(simulatedCostUsd),
-    comparableRequests,
-    excludedRequests,
+    ...counts,
     baselineCoverage,
     targetCoverage,
     rows: [...rows.values()]
@@ -401,8 +420,8 @@ function cacheInsights(items: AnalysisItem[], costs: Array<number | undefined>, 
       row.unknownDurationWriteTokens += writes.unknownDuration;
       row.readSavingsUsd += readSavings;
       row.writePremiumUsd += writePremium;
-      if (actual !== undefined) row.pricedRequests += 1;
-      else if (item.request.cachedInputTokens > 0 || writes.total > 0) row.unpricedRequests += 1;
+      if (actual !== undefined) row[isAggregate(item) ? "pricedAggregates" : "pricedRequests"] += 1;
+      else if (item.request.cachedInputTokens > 0 || writes.total > 0) row[isAggregate(item) ? "unpricedAggregates" : "unpricedRequests"] += 1;
     }
   });
   const finish = (row: CacheInsightRow): CacheInsightRow => ({
@@ -417,7 +436,7 @@ function cacheInsights(items: AnalysisItem[], costs: Array<number | undefined>, 
 }
 
 function emptyCacheRow(id: string, label: string): CacheInsightRow {
-  return { id, label, inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, unknownDurationWriteTokens: 0, hitRate: 0, readSavingsUsd: 0, writePremiumUsd: 0, netSavingsUsd: 0, pricedRequests: 0, unpricedRequests: 0 };
+  return { id, label, inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, unknownDurationWriteTokens: 0, hitRate: 0, readSavingsUsd: 0, writePremiumUsd: 0, netSavingsUsd: 0, pricedRequests: 0, pricedAggregates: 0, unpricedRequests: 0, unpricedAggregates: 0 };
 }
 
 function cacheRow(rows: Map<string, CacheInsightRow>, id: string, label: string): CacheInsightRow {
@@ -439,10 +458,10 @@ function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], priced
     return { ...cost, sessionCount: sessions.size, knownCostUsd: round(cost.knownCostUsd) };
   }
   const dimensions = { byModel: new Map<string, WeeklyDriverRow>(), byRepo: new Map<string, WeeklyDriverRow>(), bySource: new Map<string, WeeklyDriverRow>() };
-  let undatedRequests = 0;
+  const undated = { undatedRequests: 0, undatedAggregates: 0 };
   items.forEach((item, index) => {
     if (item.timeMs === undefined) {
-      undatedRequests += 1;
+      undated[isAggregate(item) ? "undatedAggregates" : "undatedRequests"] += 1;
       return;
     }
     const inCurrent = item.timeMs > currentStart && item.timeMs <= weekEndMs;
@@ -452,7 +471,7 @@ function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], priced
     const status = priced.coverage[index];
     const period = inCurrent ? current : previous;
     addCost(period, item, cost);
-    countCoverage(period.coverage, status);
+    countCoverage(period.coverage, status, item);
     period.sessions.add(item.session);
     period.inputTokens += item.request.inputTokens;
     period.cachedInputTokens += item.request.cachedInputTokens;
@@ -464,7 +483,7 @@ function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], priced
     ];
     for (const [rows, id, label] of keys) {
       const row = rows.get(id) ?? { id, label, currentCostUsd: 0, previousCostUsd: 0, deltaUsd: undefined, currentTokens: 0, previousTokens: 0, currentCoverage: {}, previousCoverage: {}, currentMissingUsageSessions: 0, previousMissingUsageSessions: 0 };
-      countCoverage(inCurrent ? row.currentCoverage : row.previousCoverage, status);
+      countCoverage(inCurrent ? row.currentCoverage : row.previousCoverage, status, item);
       if (inCurrent) {
         row.currentCostUsd += cost ?? 0;
         row.currentTokens += item.totalTokens;
@@ -477,6 +496,7 @@ function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], priced
   });
   // A visible transcript can carry a start date but no token-bearing units.
   // Count it once without inventing a priced request or billing it at zero.
+  // One confirmed to hold only local commands is complete: it adds a session and no gap.
   for (const session of sessions) {
     if (current.sessions.has(session) || previous.sessions.has(session) || session.totalTokens > 0) continue;
     const start = timestamp(session.startedAt);
@@ -484,6 +504,7 @@ function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], priced
     const inCurrent = start > currentStart;
     const period = inCurrent ? current : previous;
     period.sessions.add(session);
+    if (isLocalCommandSession(session)) continue;
     period.missingUsageSessions++;
     // Only drivers with recorded activity have a change to withhold; a missing model marks no model row.
     for (const row of [dimensions.byRepo.get(session.repoRoot), dimensions.bySource.get(session.sourceClient), session.model ? dimensions.byModel.get(session.model) : undefined]) {
@@ -493,7 +514,7 @@ function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], priced
   const tokenChange = (row: WeeklyDriverRow) => Math.abs(row.currentTokens - row.previousTokens);
   const drivers = (rows: Map<string, WeeklyDriverRow>) => {
     const all = [...rows.values()].map((row): WeeklyDriverRow => {
-      const comparable = !row.currentCoverage.unknown && !row.previousCoverage.unknown && !row.currentMissingUsageSessions && !row.previousMissingUsageSessions;
+      const comparable = !hasUnpriced(row.currentCoverage) && !hasUnpriced(row.previousCoverage) && !row.currentMissingUsageSessions && !row.previousMissingUsageSessions;
       return { ...row, currentCostUsd: round(row.currentCostUsd), previousCostUsd: round(row.previousCostUsd), deltaUsd: comparable ? round(row.currentCostUsd - row.previousCostUsd) : undefined };
     });
     // Rows without a comparable change have no rank, so they follow the ranked ones and keep up to 3 of the 8 places.
@@ -501,14 +522,14 @@ function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], priced
     const incomplete = all.filter((row) => row.deltaUsd === undefined).sort((a, b) => tokenChange(b) - tokenChange(a));
     return [...ranked.slice(0, 8 - Math.min(incomplete.length, 3)), ...incomplete].slice(0, 8);
   };
-  const complete = [current, previous].every((period) => period.pricedRequests > 0 && !period.unpricedRequests && !period.missingUsageSessions);
+  const complete = [current, previous].every((period) => period.pricedRequests + period.pricedAggregates > 0 && !hasUnpriced(period.coverage) && !period.missingUsageSessions);
   return {
     currentWeek: { from: new Date(currentStart).toISOString(), to: new Date(weekEndMs).toISOString() },
     previousWeek: { from: new Date(previousStart).toISOString(), to: new Date(currentStart).toISOString() },
     current: totals(current),
     previous: totals(previous),
     deltaUsd: complete ? round(current.knownCostUsd - previous.knownCostUsd) : undefined,
-    undatedRequests,
+    ...undated,
     byModel: drivers(dimensions.byModel),
     byRepo: drivers(dimensions.byRepo),
     bySource: drivers(dimensions.bySource),
@@ -517,15 +538,10 @@ function weeklyChange(sessions: NormalizedUsage[], items: AnalysisItem[], priced
 
 function taskCosts(sessions: NormalizedUsage[], items: AnalysisItem[], costs: Array<number | undefined>): TaskCostSummary {
   // Different transcripts can share an upstream ID. Each normalized row owns its own costs.
-  const bySession = new Map<NormalizedUsage, { cost: number; priced: number; unpriced: number }>();
+  const bySession = new Map<NormalizedUsage, AnalysisCost>();
   items.forEach((item, index) => {
-    const entry = bySession.get(item.session) ?? { cost: 0, priced: 0, unpriced: 0 };
-    const cost = costs[index];
-    if (cost === undefined) entry.unpriced += 1;
-    else {
-      entry.cost += cost;
-      entry.priced += 1;
-    }
+    const entry = bySession.get(item.session) ?? emptyCost();
+    addCost(entry, item, costs[index]);
     bySession.set(item.session, entry);
   });
   const rows: TaskCostRow[] = sessions.map((session) => {
@@ -537,8 +553,9 @@ function taskCosts(sessions: NormalizedUsage[], items: AnalysisItem[], costs: Ar
       sourceClient: session.sourceClient,
       model: session.model,
       startedAt: session.startedAt,
-      costUsd: entry?.priced ? round(entry.cost) : undefined,
-      unpricedRequests: entry?.unpriced ?? 0,
+      costUsd: entry && entry.pricedRequests + entry.pricedAggregates > 0 ? round(entry.knownCostUsd) : undefined,
+      unpricedRequests: entry?.unpricedRequests ?? 0,
+      unpricedAggregates: entry?.unpricedAggregates ?? 0,
       totalTokens: session.totalTokens,
       userPromptCount: session.userPromptCount,
       fileEditCount: session.fileEditCount,
@@ -546,7 +563,7 @@ function taskCosts(sessions: NormalizedUsage[], items: AnalysisItem[], costs: Ar
   });
   const known = rows.filter((row): row is TaskCostRow & { costUsd: number } => row.costUsd !== undefined);
   // Averages use complete tasks only; a subtotal would pull them down.
-  const priced = known.filter((row) => !row.unpricedRequests);
+  const priced = known.filter((row) => !row.unpricedRequests && !row.unpricedAggregates);
   const values = priced.map((row) => row.costUsd).sort((a, b) => a - b);
   const total = values.reduce((sum, value) => sum + value, 0);
   const prompts = priced.reduce((sum, row) => sum + row.userPromptCount, 0);
@@ -565,6 +582,14 @@ function taskCosts(sessions: NormalizedUsage[], items: AnalysisItem[], costs: Ar
   };
 }
 
+function matchedSpend(cost: AnalysisCost) {
+  return { matchedCostUsd: round(cost.knownCostUsd), matchedRequests: cost.pricedRequests + cost.unpricedRequests, matchedAggregates: cost.pricedAggregates + cost.unpricedAggregates, matchedUnpricedRequests: cost.unpricedRequests, matchedUnpricedAggregates: cost.unpricedAggregates };
+}
+
+function unmatchedSpend(cost: AnalysisCost) {
+  return { unmatchedCostUsd: round(cost.knownCostUsd), unmatchedRequests: cost.pricedRequests + cost.unpricedRequests, unmatchedAggregates: cost.pricedAggregates + cost.unpricedAggregates, unmatchedUnpricedRequests: cost.unpricedRequests, unmatchedUnpricedAggregates: cost.unpricedAggregates };
+}
+
 /**
  * Estimated attribution: each priced unit goes to the first local commit in the same repo at or after its time,
  * within the window. Everything else stays unmatched rather than being spread across commits.
@@ -579,35 +604,26 @@ function attributeCommits(items: AnalysisItem[], costs: Array<number | undefined
     reposSkipped: input?.reposSkipped ?? 0,
     commitCount: 0,
     commitsWithSpend: 0,
-    matchedCostUsd: 0,
-    matchedRequests: 0,
-    matchedUnpricedRequests: 0,
-    unmatchedCostUsd: 0,
-    unmatchedRequests: 0,
-    unmatchedUnpricedRequests: 0,
+    ...matchedSpend(emptyCost()),
+    ...unmatchedSpend(emptyCost()),
     medianCostPerCommitUsd: undefined,
     rows: [],
     notes: [],
   };
-  const allUnmatched = { unmatchedCostUsd: round(costs.reduce<number>((sum, cost) => sum + (cost ?? 0), 0)), unmatchedRequests: items.length, unmatchedUnpricedRequests: costs.filter((cost) => cost === undefined).length };
+  const allUnmatched = unmatchedSpend(costTotals(items, costs));
   if (!input) return { ...base, ...allUnmatched };
   if (input.reposConsidered === 0) return { ...base, status: "no_repos", ...allUnmatched };
   const windowMs = windowHours * 60 * 60 * 1000;
   const sortedByRepo = new Map([...input.byRepo].map(([repo, commits]) => [repo, [...commits].sort((a, b) => a.committedAtMs - b.committedAtMs)]));
-  const rows = new Map<string, CommitSpendRow & { sessions: Set<NormalizedUsage> }>();
-  let matched = 0;
-  let unmatched = 0;
-  let unmatchedRequests = 0;
-  let matchedUnpricedRequests = 0;
-  let unmatchedUnpricedRequests = 0;
+  const rows = new Map<string, Pick<CommitSpendRow, "repoName" | "sha" | "subject" | "committedAt"> & { spend: AnalysisCost; sessions: Set<NormalizedUsage> }>();
+  const matched = emptyCost();
+  const unmatched = emptyCost();
   items.forEach((item, index) => {
     const cost = costs[index];
     const commits = sortedByRepo.get(item.session.repoRoot);
     const commit = commits && item.timeMs !== undefined ? nextCommit(commits, item.timeMs) : undefined;
     if (!commit || item.timeMs === undefined || commit.committedAtMs - item.timeMs > windowMs) {
-      unmatchedRequests += 1;
-      if (cost === undefined) unmatchedUnpricedRequests += 1;
-      else unmatched += cost;
+      addCost(unmatched, item, cost);
       return;
     }
     const key = `${item.session.repoRoot}\u0000${commit.sha}`;
@@ -616,41 +632,35 @@ function attributeCommits(items: AnalysisItem[], costs: Array<number | undefined
       sha: commit.sha.slice(0, 12),
       subject: commit.subject,
       committedAt: new Date(commit.committedAtMs).toISOString(),
-      knownCostUsd: 0,
-      requests: 0,
-      unpricedRequests: 0,
-      totalTokens: 0,
-      sessionCount: 0,
+      spend: emptyCost(),
       sessions: new Set<NormalizedUsage>(),
     };
-    row.requests += 1;
-    row.totalTokens += item.totalTokens;
-    if (cost === undefined) {
-      row.unpricedRequests += 1;
-      matchedUnpricedRequests += 1;
-    } else {
-      row.knownCostUsd += cost;
-      matched += cost;
-    }
+    addCost(row.spend, item, cost);
+    addCost(matched, item, cost);
     row.sessions.add(item.session);
     rows.set(key, row);
   });
   // Commits whose attributed requests are all unpriced have no known spend; keep them out of spend counts. The median uses fully priced commits only.
   const spendRows = [...rows.values()]
-    .filter((row) => row.requests > row.unpricedRequests)
-    .map(({ sessions, ...row }) => ({ ...row, sessionCount: sessions.size, knownCostUsd: round(row.knownCostUsd) }));
+    .filter(({ spend }) => spend.pricedRequests + spend.pricedAggregates > 0)
+    .map(({ sessions, spend, ...row }) => ({
+      ...row,
+      sessionCount: sessions.size,
+      knownCostUsd: round(spend.knownCostUsd),
+      requests: spend.pricedRequests + spend.unpricedRequests,
+      aggregates: spend.pricedAggregates + spend.unpricedAggregates,
+      unpricedRequests: spend.unpricedRequests,
+      unpricedAggregates: spend.unpricedAggregates,
+      totalTokens: spend.totalTokens,
+    }));
   return {
     ...base,
     status: "ok",
     commitCount: [...sortedByRepo.values()].reduce((sum, commits) => sum + commits.length, 0),
     commitsWithSpend: spendRows.length,
-    matchedCostUsd: round(matched),
-    matchedRequests: items.length - unmatchedRequests,
-    matchedUnpricedRequests,
-    unmatchedCostUsd: round(unmatched),
-    unmatchedRequests,
-    unmatchedUnpricedRequests,
-    medianCostPerCommitUsd: quantile(spendRows.filter((row) => !row.unpricedRequests).map((row) => row.knownCostUsd).sort((a, b) => a - b), 0.5),
+    ...matchedSpend(matched),
+    ...unmatchedSpend(unmatched),
+    medianCostPerCommitUsd: quantile(spendRows.filter((row) => !row.unpricedRequests && !row.unpricedAggregates).map((row) => row.knownCostUsd).sort((a, b) => a - b), 0.5),
     rows: spendRows.sort((a, b) => b.knownCostUsd - a.knownCostUsd).slice(0, 25),
     notes: input.reposSkipped ? [`${input.reposSkipped} repo${input.reposSkipped === 1 ? "" : "s"} could not be read with git; their spend stays unmatched.`] : [],
   };

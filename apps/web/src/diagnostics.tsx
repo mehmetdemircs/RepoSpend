@@ -1,29 +1,10 @@
-import { demoNow, apiFetch } from "./demo";
+import { demoNow } from "./demo";
 import React from "react";
 import { ExternalLink } from "lucide-react";
-import type { CapacityReport, CapacityWindow, EfficiencyResponse, Reduction, ReductionReport } from "@repospend/types";
-import { compactNumber, costLabel, count, money } from "./format";
-import { createReportCache } from "./report-cache";
-
-function useReport<T>(url?: string) {
-  const [data, setData] = React.useState<T | null>();
-  const [error, setError] = React.useState(false);
-  React.useEffect(() => {
-    if (!url) return;
-    const controller = new AbortController();
-    apiFetch(url, { signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw Error();
-        const result = await response.json();
-        if (!controller.signal.aborted) setData(result);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setError(true);
-      });
-    return () => controller.abort();
-  }, [url]);
-  return { data, error, setData };
-}
+import type { CapacityReport, CapacityWindow, Reduction } from "@repospend/types";
+import { compactNumber, costLabel, count, hasPricedUsage, money, unpricedUsage, usageCount } from "./format";
+import { capacityStore, useCapacity } from "./capacity-store";
+import { efficiencyKey, efficiencyReports, ReportStatus, rtkKey, rtkReports, rtkUnreadable, useCachedReport } from "./reports";
 
 function Message({ error = false, children }: { error?: boolean; children?: React.ReactNode }) {
   return (
@@ -189,11 +170,10 @@ export function capacityHeadline(data: CapacityReport, now: number) {
 }
 
 export function CapacityStrip({ onOpen }: { onOpen: () => void }) {
-  const { data, error } = useReport<CapacityReport>("/api/capacity");
+  const { report: data, busy, failed, unreadable: error } = useCapacity();
   const clock = useClock();
   const now = demoNow ?? clock;
   if (data === null && !error) return null;
-  // This strip only reads saved readings; provider checks run on the Capacity page.
   return (
     <section className="panel capacity-strip" aria-label="Weekly capacity">
       <span>
@@ -201,26 +181,29 @@ export function CapacityStrip({ onOpen }: { onOpen: () => void }) {
         <button type="button" className="text-button" onClick={onOpen}>
           {demoNow ? "Sample account" : "Account-wide"} · View all{"\u00a0"}→
         </button>
+        {!demoNow && <small>Checked every minute</small>}
       </span>
       {providers.map((provider) => {
         const w = primary(data?.windows ?? [], provider).find((w) => w.window === "Weekly");
-        const known = w && current(w, now) && !providerFailed(data, provider);
+        const unanswered = failed || providerFailed(data, provider);
+        const known = w && current(w, now) && !unanswered;
         return (
           <span key={provider}>
             <span>{provider === "Antigravity" ? "Antigravity · Gemini" : provider}</span>
             <strong className={known ? "" : "is-muted"}>
               {known
                 ? Number(w.remaining.toFixed(1)) + "% left"
-                : error
-                  ? "Unavailable"
-                  : data === undefined
-                    ? "Loading…"
-                    : providerFailed(data, provider)
-                      ? "Check failed"
-                      : w
-                        ? <button type="button" className="text-button" onClick={onOpen} aria-label={`${provider} reading expired. Refresh on Capacity`}>Expired · Refresh on Capacity</button>
-                        : <button type="button" className="text-button" onClick={onOpen} aria-label={`Check ${provider} on Capacity`}>Check on Capacity</button>}
+                : unanswered
+                  ? <button type="button" className="text-button" onClick={onOpen} aria-label={`${provider} check failed. See why on Capacity`}>Check failed</button>
+                  : busy
+                    ? "Checking…"
+                    : error
+                      ? "Unavailable"
+                      : data === undefined
+                        ? "Loading…"
+                        : w ? "Expired" : "No reading"}
             </strong>
+            {w && !demoNow && <small>Read {observedLabel(w.observed)}</small>}
             {known && <progress aria-label={provider + " weekly remaining"} max={100} value={w.remaining} />}
           </span>
         );
@@ -267,47 +250,14 @@ function UsageLink({ href, label }: { href: string; label: string }) {
 }
 
 export function Capacity() {
-  // Local visits skip the plain read: the refresh below returns the same report, so no stale GET can land after it.
-  const { data: loaded, error, setData } = useReport<CapacityReport>(demoNow ? "/api/capacity" : undefined);
-  const clock = useClock(1000);
+  // Readings and checks are shared by every page, so opening this one never starts over.
+  const { report: loaded, busy, refreshing, failed, unreadable: error } = useCapacity();
+  const clock = useClock();
   const now = demoNow ?? clock;
-  const [busy, setBusy] = React.useState(false);
-  const [failed, setFailed] = React.useState(false);
-  const pending = React.useRef<AbortController>();
-  const refresh = React.useCallback(async () => {
-    if (pending.current) return;
-    const controller = (pending.current = new AbortController());
-    setBusy(true);
-    setFailed(false);
-    try {
-      const res = await apiFetch("/api/capacity", { method: "POST", headers: { "X-RepoSpend-Refresh": "usage" }, signal: controller.signal });
-      if (!res.ok) throw Error();
-      const report = await res.json();
-      if (!controller.signal.aborted) setData(report);
-    } catch {
-      if (!controller.signal.aborted) setFailed(true);
-    } finally {
-      if (pending.current === controller) {
-        pending.current = undefined;
-        setBusy(false);
-      }
-    }
-  }, [setData]);
-  React.useEffect(() => {
-    if (demoNow) return;
-    void refresh();
-    const timer = setInterval(refresh, 60000);
-    return () => {
-      clearInterval(timer);
-      pending.current?.abort();
-      pending.current = undefined;
-    };
-  }, [refresh]);
   if (demoNow && (error || !loaded))
     return <Message error={error}>{loaded === null ? "Capacity is unavailable in demo mode." : undefined}</Message>;
   // Local visits show controls and the provider disclosure while the first check runs.
-  const data: CapacityReport = loaded ?? { copilotDetected: false, cursorEnabled: false, refreshAvailableAt: 0, failed: [], windows: [], unavailable: [] };
-  const wait = Math.max(0, Math.ceil((data.refreshAvailableAt - now) / 1000));
+  const data: CapacityReport = loaded ?? { copilotDetected: false, cursorEnabled: false, failed: [], windows: [], unavailable: [] };
   // Lead with the tightest current allowance in any pool; after a failed refresh it comes from the previous readings.
   const headline = capacityHeadline(data, now);
   const { tightest, readCount } = headline;
@@ -327,16 +277,17 @@ export function Capacity() {
               {failed ? "Previous reading · refresh failed" : next ? `Next reset · ${next.label} in ${resetLabel(next.reset, now)}` : "Reset time not recorded"}
             </p>
           ) : null}
+          {!demoNow && data.checkedAt && <p className="capacity-banner-detail">Last check finished {observedLabel(data.checkedAt)}</p>}
         </div>
-        {demoNow ? <strong>Simulated limits</strong> : <button className="button active-button capacity-refresh" type="button" disabled={busy || wait > 0} onClick={refresh}>
-          {busy ? "Checking…" : wait ? `Refresh available in ${wait}s` : "Refresh provider usage"}
+        {demoNow ? <strong>Simulated limits</strong> : <button className="button active-button capacity-refresh" type="button" disabled={refreshing} onClick={() => void capacityStore.check()}>
+          {refreshing ? "Checking…" : "Refresh provider usage"}
         </button>}
       </section>
       <p className="scope-note">
-        {demoNow ? "Simulated limits for a sample account. No real tools or accounts are checked. Reset times are frozen at the end of the demo week." : <>Subscription only · Account-wide, so filters don’t apply. We check your subscription limits when you open this page, every minute while it’s open
-        and when you refresh. Your signed-in tools may contact their providers. No AI responses are requested. Your prompts and code stay on your computer.</>}
+        {demoNow ? "Simulated limits for a sample account. No real tools or accounts are checked. Reset times are frozen at the end of the demo week." : <>Subscription only · Account-wide, so filters don’t apply. RepoSpend checks your subscription limits when the dashboard opens, every minute while
+        it’s open on any page and when you refresh. Your signed-in tools may contact their providers. No AI responses are requested. Your prompts and code stay on your computer.</>}
       </p>
-      {failed && <p role="alert" className="panel notice-warning">{loaded ? "Refresh failed. Showing previous observations." : "Refresh failed. Use Refresh provider usage to retry."}</p>}
+      {failed && <p role="alert" className="panel notice-warning">{data.windows.length ? "Refresh failed. Showing previous observations." : "Refresh failed. Use Refresh provider usage to retry."}</p>}
       <div className="panel quota-list">
         {providers.map((provider) => {
           const rows = primary(data.windows, provider);
@@ -350,13 +301,7 @@ export function Capacity() {
                 {provider === "Antigravity" && <small>Gemini models</small>}
                 {observed && (
                   <small>
-                    Observed{" "}
-                    {new Date(observed).toLocaleString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      hour: "numeric",
-                      minute: "2-digit",
-                    })}
+                    Last read {observedLabel(observed)}
                   </small>
                 )}
                 {!demoNow && provider === "Codex" && data.codexSource && (
@@ -379,7 +324,7 @@ export function Capacity() {
                 )}
               </div>
               {!rows.length?<div className="quota-empty"><strong>No account reading</strong>
-                <small>{providerFailed(data, provider) ? "Fix the issue above, then refresh" : "Refresh provider usage to check limits"}</small></div>:["short", "weekly"].map((kind) => {
+                <small>{providerFailed(data, provider) ? "Fix the issue above, then refresh" : busy ? "Checking now" : "Refresh provider usage to check limits"}</small></div>:["short", "weekly"].map((kind) => {
                 const list = rows.filter((w) => (w.window === "Weekly") === (kind === "weekly"));
                 return (
                   <div key={kind}>
@@ -420,62 +365,12 @@ export function Capacity() {
         <p className="scope-note">
           After 30 minutes or a reset, the current balance becomes unknown until the next refresh. A successful Codex app server
           reading is kept for 30 minutes. After a failed check, Codex shows the newer of that reading and the latest local session
-          log at its original time; a log may belong to another sign-in. All
-          providers reuse readings for 30 seconds. A check may also update the signed-in tools’ own local data. See Settings → Subscriptions for policy
+          log at its original time; a log may belong to another sign-in. While the dashboard is open on any page, RepoSpend checks every minute. You can also refresh at any time, including during an automatic check. If
+          one provider fails, it keeps its last reading and time while the others update. A check may also update the signed-in tools’ own local data. See Settings → Subscriptions for policy
           details.
         </p>
       </details>
     </div>
-  );
-}
-const efficiencyReports = createReportCache<EfficiencyResponse | null>(async (url) => {
-  const response = await apiFetch(url);
-  if (!response.ok) throw Error(String(response.status));
-  return response.json();
-});
-
-/** Shows the last result for this exact scope at once and refreshes it in place when it is over a minute old. */
-function useCachedReport<T>(cache: ReturnType<typeof createReportCache<T>>, url: string, generation: unknown) {
-  type State = { url: string; generation: unknown; data: T | undefined; at: number | undefined; busy: boolean; error: boolean };
-  const fromCache = (): State => {
-    const hit = cache.read(url, generation);
-    return { url, generation, data: hit?.data, at: hit?.at, busy: !hit || hit.stale, error: false };
-  };
-  const [stored, setState] = React.useState(fromCache);
-  // State from another scope or generation is ignored during render, so its numbers never paint for this one.
-  const state = stored.url === url && stored.generation === generation ? stored : fromCache();
-  const [attempt, retry] = React.useReducer((n: number) => n + 1, 0);
-  React.useEffect(() => {
-    const hit = cache.read(url, generation);
-    setState({ url, generation, data: hit?.data, at: hit?.at, busy: !hit || hit.stale, error: false });
-    if (hit && !hit.stale) return;
-    let live = true;
-    cache.load(url, generation).then(
-      (data) => live && setState({ url, generation, data, at: Date.now(), busy: false, error: false }),
-      () => live && setState((current) => ({ ...current, busy: false, error: true })),
-    );
-    return () => {
-      live = false;
-    };
-  }, [cache, url, generation, attempt]);
-  return { data: state.data, at: state.at, busy: state.busy, error: state.error, retry };
-}
-
-function ReportStatus({ at, busy, error, retry }: { at?: number | undefined; busy: boolean; error: boolean; retry: () => void }) {
-  const time = at ? new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "";
-  return (
-    <p className={"report-status" + (error ? " is-error" : "")} role="status">
-      {error ? (
-        <>
-          Couldn’t update · showing results from {time}.{" "}
-          <button type="button" className="text-button" onClick={retry}>Retry</button>
-        </>
-      ) : busy ? (
-        <>Updating · showing results from {time}</>
-      ) : (
-        <>Updated {time}</>
-      )}
-    </p>
   );
 }
 
@@ -518,7 +413,7 @@ function EfficiencyLoading() {
 }
 
 export function Efficiency({ query, generation, onOpenSession }: { query: string; generation: unknown; onOpenSession: (id: string) => void }) {
-  const { data, at, busy, error, retry } = useCachedReport(efficiencyReports, "/api/efficiency?" + query, generation);
+  const { data, at, busy, error, retry } = useCachedReport(efficiencyReports, efficiencyKey(query), generation);
   if (data === undefined)
     return error ? (
       <p className="panel mt-4 p-4 text-sm" role="alert">
@@ -619,11 +514,11 @@ export function Efficiency({ query, generation, onOpenSession }: { query: string
             ["Read tokens", compactNumber(c.cachedInputTokens)],
             ["Write tokens", compactNumber(c.cacheWriteTokens)],
             ["Read share", c.inputTokens ? (c.hitRate * 100).toFixed(1) + "%" : "—"],
-            ["Net cache-read discount (API-equivalent)", data.totals.pricedRequests ? costLabel({ estimatedCostUsd: c.netSavingsUsd, unpricedTokens: data.totals.unpricedRequests }) : data.totals.unpricedRequests ? "Not priced" : "—"],
+            ["Net cache-read discount (API-equivalent)", hasPricedUsage(data.totals) ? costLabel({ estimatedCostUsd: c.netSavingsUsd, unpricedTokens: unpricedUsage(data.totals) }) : unpricedUsage(data.totals) ? "Not priced" : "—"],
           ]}
         />
         <p className="report-note">
-          Estimated difference between cache-read and full input rates, less cache-write premiums, for priced usage only · {count(data.totals.unpricedRequests, "unpriced unit")}. It is an API-equivalent estimate, not savings on your bill. See Cost lab for rate assumptions.
+          Estimated difference between cache-read and full input rates, less cache-write premiums, for priced usage only · {usageCount(data.totals.unpricedRequests, data.totals.unpricedAggregates, "unpriced ")}. It is an API-equivalent estimate, not savings on your bill. See Cost lab for rate assumptions.
         </p>
       </Section>
       <Section
@@ -745,27 +640,38 @@ function RtkMissingHistory({ onRefresh }: { onRefresh?: (() => void) | undefined
 
 export function Reductions({
   query,
+  generation,
   unavailable,
   onRepo,
   onRefresh,
 }: {
   query: string;
+  generation: unknown;
   unavailable: React.ReactNode;
   onRepo: (repo: string) => void;
   onRefresh?: () => void;
 }) {
-  const { data, error } = useReport<ReductionReport | {status:"missing"|"not-detected"|"unreadable"}>("/api/rtk?" + query);
-  if (error || data === undefined) return <Message error={error} />;
+  const { data, at, busy, error, retry } = useCachedReport(rtkReports, rtkKey(query), generation);
+  // "No history" has no figures to keep, so a failure replaces it.
+  if (data === undefined || (error && data && "status" in data))
+    return error ? (
+      <p className="panel mt-4 p-4 text-sm" role="alert">
+        {error === rtkUnreadable ? error : "Could not read this report."}{" "}
+        <button type="button" className="text-button" onClick={retry}>Retry</button>
+      </p>
+    ) : <Message />;
   if (!data) return <Message>RTK history is unavailable in this demo.</Message>;
   if ("status" in data) {
-    if (data.status==="unreadable") return <Message>RTK history could not be read. Check file access and database compatibility.</Message>;
     if (data.status==="missing") return <RtkMissingHistory onRefresh={onRefresh} />;
     return <><Message>RTK history is missing and the CLI was not detected on the server path.</Message>{unavailable}</>;
   }
   const t = data.total;
   return (
     <div className="mt-4 grid gap-4">
-      <p className="scope-note">Filtered RTK history · date and repository only. Agent attribution depends on available evidence.</p>
+      <div className="report-head">
+        {!demoNow && <ReportStatus at={at} busy={busy} error={error} retry={retry} />}
+        <p className="scope-note">Filtered RTK history · date and repository only. Agent attribution depends on available evidence.</p>
+      </div>
       <label className="text-sm">
         Filter all tables by repository{" "}
         <select className="button max-w-full" value="" onChange={(event) => onRepo(event.target.value)}>

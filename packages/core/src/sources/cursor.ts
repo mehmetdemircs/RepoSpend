@@ -6,6 +6,8 @@ import { withSqliteSnapshot } from "./sqlite-snapshot.js";
 import type { NormalizedUsage, PromptTimelineItem, RepoSpendConfig, SourceStatus } from "@repospend/types";
 import { calculateRequestCosts, type PricingTable } from "../pricing.js";
 import { resolveRepoInfo } from "../repo.js";
+import { countParseIssues } from "./parse-issues.js";
+import { errorMessage, isoFromEpochMs } from "./request-session.js";
 import type { SourceScanWindow } from "./index.js";
 
 const parserVersion = "cursor-v1";
@@ -108,15 +110,13 @@ interface CursorDiscovery {
 export function scanCursor(options: CursorAdapterOptions): CursorScanResult {
   const cursorHome = options.cursorHome ?? path.join(os.homedir(), ".cursor");
   const discovery = discoverCursorFiles(cursorHome, Boolean(options.cursorHome));
-  const jsonlFiles = discovery.jsonlFiles.filter((filePath) => fileMayOverlapScanWindow(filePath, options.scanWindow));
-  const databaseFiles = discovery.databaseFiles.filter((filePath) => fileMayOverlapScanWindow(filePath, options.scanWindow));
+  // A window never skips a file, so counts and warnings are the same for each. Callers narrow the sessions by date.
+  const { jsonlFiles, databaseFiles } = discovery;
   const jsonlCandidates = jsonlFiles.map((filePath) => cursorJsonlToCandidate(filePath, cursorHome));
   const databaseCandidates = databaseFiles.flatMap((filePath) => cursorDatabaseToCandidates(filePath, cursorHome, discovery.warnings));
   const candidates = dedupeCandidates([...jsonlCandidates, ...databaseCandidates]);
   const sessions = candidates.map((candidate, index) => candidateToUsage(candidate, index, options));
-  const parseFailureCount = sessions.filter((session) => session.parseStatus === "failed" || (session.parseErrors?.length ?? 0) > 0).length;
-  const unreadableFileCount = sessions.filter((session) => session.parseErrors?.some((error) => error.startsWith("unable_to_read_"))).length;
-  const malformedFileCount = sessions.filter((session) => session.parseErrors?.some((error) => error.startsWith("jsonl_line_") || error.startsWith("sqlite_json_parse:"))).length;
+  const parseIssues = { malformedFileCount: 0, ...countParseIssues("cursor", sessions)! };
 
   if (!fs.existsSync(cursorHome)) {
     discovery.warnings.push(`Cursor home directory not found at ${cursorHome}`);
@@ -129,7 +129,7 @@ export function scanCursor(options: CursorAdapterOptions): CursorScanResult {
     source: {
       id: "cursor",
       label: "Cursor",
-      available: discovery.jsonlFiles.length > 0 || discovery.databaseFiles.length > 0,
+      available: jsonlFiles.length > 0 || databaseFiles.length > 0,
       paths: unique([cursorHome, discovery.projectsPath, discovery.statePath, discovery.workspaceStoragePath, ...discovery.roots]),
       warnings: discovery.warnings,
     },
@@ -150,9 +150,7 @@ export function scanCursor(options: CursorAdapterOptions): CursorScanResult {
       databaseFileCount: databaseFiles.length,
       skippedFileCount: discovery.skippedFileCount,
       sessionsImported: sessions.length,
-      parseFailureCount,
-      unreadableFileCount,
-      malformedFileCount,
+      ...parseIssues,
       lastScannedAt: new Date().toISOString(),
     },
   };
@@ -287,19 +285,6 @@ function cursorJsonlSort(a: string, b: string): number {
   const aTranscript = a.includes(`${path.sep}agent-transcripts${path.sep}`) ? 0 : 1;
   const bTranscript = b.includes(`${path.sep}agent-transcripts${path.sep}`) ? 0 : 1;
   return aTranscript - bTranscript || a.localeCompare(b);
-}
-
-function fileMayOverlapScanWindow(filePath: string, scanWindow: SourceScanWindow | undefined): boolean {
-  if (!scanWindow?.fromMs && !scanWindow?.toMs) return true;
-  const inferredTimestamp = timestampMs(inferDateFromCursorPath(filePath));
-  if (scanWindow.fromMs !== undefined && inferredTimestamp !== undefined && inferredTimestamp < scanWindow.fromMs) return false;
-  if (scanWindow.toMs !== undefined && inferredTimestamp !== undefined && inferredTimestamp > scanWindow.toMs) return false;
-  if (scanWindow.fromMs === undefined) return true;
-  try {
-    return fs.statSync(filePath).mtimeMs >= scanWindow.fromMs;
-  } catch {
-    return true;
-  }
 }
 
 function cursorJsonlToCandidate(filePath: string, cursorHome: string): CursorSessionCandidate {
@@ -750,12 +735,6 @@ function inferDateFromCursorPath(filePath: string): string | undefined {
   return undefined;
 }
 
-function timestampMs(value: string | undefined): number | undefined {
-  if (!value) return undefined;
-  const timestamp = new Date(value).getTime();
-  return Number.isFinite(timestamp) ? timestamp : undefined;
-}
-
 function fileModifiedDate(filePath: string): string | undefined {
   try {
     return fs.statSync(filePath).mtime.toISOString();
@@ -976,7 +955,7 @@ function numberValue(value: unknown): number | undefined {
 }
 
 function dateValue(value: unknown): string | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return new Date(value < 10_000_000_000 ? value * 1000 : value).toISOString();
+  if (typeof value === "number") return isoFromEpochMs(value < 10_000_000_000 ? value * 1000 : value);
   if (typeof value !== "string") return undefined;
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
@@ -1007,8 +986,4 @@ function roundCurrency(value: number): number {
 
 function unique(values: string[]): string[] {
   return [...new Set(values.filter(Boolean))];
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

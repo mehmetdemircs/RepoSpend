@@ -1,4 +1,5 @@
 import type { CommandCategory, CommandIssueClassification, CommandIssueImpact, CommandIssueSample, CommandIssueSeverity } from "@repospend/types";
+import { isoFromEpochMs } from "./request-session.js";
 
 export interface CommandIssue {
   command: string;
@@ -29,14 +30,27 @@ export interface AgentFrictionAnalysis {
 }
 
 export function analyzeAgentFriction(records: unknown[], totalTokens: number): AgentFrictionAnalysis {
+  const analyzer = frictionAnalyzer();
+  for (const record of records) analyzer.add(record);
+  return analyzer.finish(totalTokens);
+}
+
+/** Incremental form. A tool call is logged before its output, so one pass resolves the command. */
+export function frictionAnalyzer(): { add: (record: unknown, raw?: string) => void; finish: (totalTokens: number) => AgentFrictionAnalysis } {
   const analysis = emptyAgentFrictionAnalysis();
-  const messages: AgentMessage[] = [];
-  const toolCallsById = indexToolCallsById(records);
-  for (const record of records) {
-    applyActionMetadata(analysis, record, messages, toolCallsById);
-  }
-  finalizeCommandIssues(analysis, totalTokens);
-  return analysis;
+  const messages: SeenMessages = new Map();
+  const calls = new Map<string, string>();
+  const sessionCommands = new Map<string, string>();
+  return {
+    add: (record, raw) => {
+      indexToolCall(record, calls, sessionCommands);
+      applyActionMetadata(analysis, record, messages, calls, raw);
+    },
+    finish: (totalTokens) => {
+      finalizeCommandIssues(analysis, totalTokens);
+      return analysis;
+    },
+  };
 }
 
 function emptyAgentFrictionAnalysis(): AgentFrictionAnalysis {
@@ -61,9 +75,11 @@ function emptyAgentFrictionAnalysis(): AgentFrictionAnalysis {
   };
 }
 
+/** Times of each message already counted, by role and text. */
+type SeenMessages = Map<string, Array<number | undefined>>;
 type AgentMessage = { role: "user" | "assistant"; text: string; timestamp?: string | undefined };
 
-function applyActionMetadata(analysis: AgentFrictionAnalysis, record: unknown, messages: AgentMessage[], toolCallsById: Map<string, string>): void {
+function applyActionMetadata(analysis: AgentFrictionAnalysis, record: unknown, messages: SeenMessages, toolCallsById: Map<string, string>, raw = JSON.stringify(record)): void {
   if (!record || typeof record !== "object") return;
   const object = record as Record<string, unknown>;
   const payload = firstObject(object.payload) ?? object;
@@ -72,7 +88,7 @@ function applyActionMetadata(analysis: AgentFrictionAnalysis, record: unknown, m
   const messageRole: AgentMessage["role"] | undefined = payload.type === "user_message" || role === "user" ? "user" : payload.type === "agent_message" || role === "assistant" ? "assistant" : undefined;
   if (messageRole) applyMessageCount(analysis, messages, messageRole, payload, object);
 
-  const text = JSON.stringify(record).toLowerCase();
+  const text = raw.toLowerCase();
   const isTool = type?.includes("tool") || type?.includes("function_call") || text.includes("\"tool_call\"") || text.includes("\"function_call\"");
   if (isTool) analysis.toolCallCount += 1;
   const isNonZeroCommand = hasNonZeroCommandExit(record);
@@ -82,27 +98,22 @@ function applyActionMetadata(analysis: AgentFrictionAnalysis, record: unknown, m
   if (/\b(apply_patch|write_file|edit|patch|created|deleted)\b/.test(text)) analysis.fileEditCount += 1;
 }
 
-function indexToolCallsById(records: unknown[]): Map<string, string> {
-  const calls = new Map<string, string>();
-  const sessionCommands = new Map<string, string>();
-  for (const record of records) {
-    if (!record || typeof record !== "object") continue;
-    const object = record as Record<string, unknown>;
-    const payload = firstObject(object.payload) ?? object;
-    const type = `${stringValue(object.type) ?? ""} ${stringValue(payload.type) ?? ""}`.toLowerCase();
-    const callId = stringValue(payload.call_id ?? object.call_id ?? payload.callId ?? object.callId);
-    if (type.includes("function_call_output") || type.includes("custom_tool_call_output") || type.includes("tool_result")) {
-      const output = stringValue(payload.output ?? object.output);
-      const sessionId = output?.match(/\bProcess running with session ID\s+(\d+)\b/i)?.[1];
-      const command = callId ? calls.get(callId) : undefined;
-      if (sessionId && command) sessionCommands.set(sessionId, command);
-      continue;
-    }
-    if (!type.includes("function_call") && !type.includes("custom_tool_call") && !type.includes("tool_call")) continue;
-    const command = toolCallCommandText(payload, sessionCommands) ?? toolCallCommandText(object, sessionCommands);
-    if (callId && command) calls.set(callId, command);
+function indexToolCall(record: unknown, calls: Map<string, string>, sessionCommands: Map<string, string>): void {
+  if (!record || typeof record !== "object") return;
+  const object = record as Record<string, unknown>;
+  const payload = firstObject(object.payload) ?? object;
+  const type = `${stringValue(object.type) ?? ""} ${stringValue(payload.type) ?? ""}`.toLowerCase();
+  const callId = stringValue(payload.call_id ?? object.call_id ?? payload.callId ?? object.callId);
+  if (type.includes("function_call_output") || type.includes("custom_tool_call_output") || type.includes("tool_result")) {
+    const output = stringValue(payload.output ?? object.output);
+    const sessionId = output?.match(/\bProcess running with session ID\s+(\d+)\b/i)?.[1];
+    const command = callId ? calls.get(callId) : undefined;
+    if (sessionId && command) sessionCommands.set(sessionId, command);
+    return;
   }
-  return calls;
+  if (!type.includes("function_call") && !type.includes("custom_tool_call") && !type.includes("tool_call")) return;
+  const command = toolCallCommandText(payload, sessionCommands) ?? toolCallCommandText(object, sessionCommands);
+  if (callId && command) calls.set(callId, command);
 }
 
 function commandTextForToolOutput(record: unknown, toolCallsById: Map<string, string>): string | undefined {
@@ -360,7 +371,7 @@ function idValue(value: unknown): string | undefined {
   return undefined;
 }
 
-function applyMessageCount(analysis: AgentFrictionAnalysis, messages: AgentMessage[], role: AgentMessage["role"], payload: Record<string, unknown>, object: Record<string, unknown>): void {
+function applyMessageCount(analysis: AgentFrictionAnalysis, messages: SeenMessages, role: AgentMessage["role"], payload: Record<string, unknown>, object: Record<string, unknown>): void {
   const message = extractMessageText(payload) ?? extractMessageText(object);
   if (!message) return;
   const item = {
@@ -368,8 +379,7 @@ function applyMessageCount(analysis: AgentFrictionAnalysis, messages: AgentMessa
     text: compactText(message),
     timestamp: dateValue(payload.timestamp) ?? dateValue(object.timestamp) ?? dateValue(payload.created_at) ?? dateValue(object.created_at),
   };
-  if (!item.text || isCodexStartupContext(item.text) || hasNearbyDuplicateMessage(messages, item)) return;
-  messages.push(item);
+  if (!item.text || isCodexStartupContext(item.text) || !rememberMessage(messages, item)) return;
   if (role === "user") analysis.userPromptCount += 1;
   if (role === "assistant") analysis.assistantMessageCount += 1;
 }
@@ -403,21 +413,23 @@ function isCodexStartupContext(text: string): boolean {
   return text.includes("<environment_context>") && (text.includes("# AGENTS.md instructions") || text.includes("<INSTRUCTIONS>"));
 }
 
-function hasNearbyDuplicateMessage(items: AgentMessage[], item: AgentMessage): boolean {
-  return items.some((existing) => {
-    if (existing.role !== item.role || existing.text !== item.text) return false;
-    if (!existing.timestamp || !item.timestamp) return true;
-    const existingTime = new Date(existing.timestamp).getTime();
-    const itemTime = new Date(item.timestamp).getTime();
-    if (!Number.isFinite(existingTime) || !Number.isFinite(itemTime)) return false;
-    return Math.abs(existingTime - itemTime) <= 5_000;
-  });
+/** False when the same message was already counted within five seconds, or without a time to compare. */
+function rememberMessage(messages: SeenMessages, item: AgentMessage): boolean {
+  const key = `${item.role}:${item.text}`;
+  const time = item.timestamp ? new Date(item.timestamp).getTime() : undefined;
+  const times = messages.get(key);
+  if (!times) {
+    messages.set(key, [time]);
+    return true;
+  }
+  if (times.some((existing) => existing === undefined || time === undefined || Math.abs(existing - time) <= 5_000)) return false;
+  times.push(time);
+  return true;
 }
 
 function dateValue(value: unknown): string | undefined {
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) return undefined;
-    return new Date(value > 10_000_000_000 ? value : value * 1000).toISOString();
+    return isoFromEpochMs(value > 10_000_000_000 ? value : value * 1000);
   }
   if (typeof value === "string") {
     const date = new Date(value);

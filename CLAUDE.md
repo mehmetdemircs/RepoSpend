@@ -90,6 +90,8 @@ RepoSpend captures Codex CLI usage from `~/.codex/`. The Codex **Desktop app** s
 - Do not invent token splits or costs when local data is incomplete.
 - Claude Code sessions with missing token data should remain visible with unknown cost. The same holds for Gemini CLI, Antigravity, and OpenCode sessions.
 - Open SQLite sources (Codex state, Antigravity, OpenCode, Cursor) read-only without creating journal, WAL, or shm sidecars; reuse the helper in `packages/core/src/sources/sqlite-snapshot.ts`.
+- Codex compresses older rollouts to `.jsonl.zst`. Stream them; never load a whole transcript as one string or array.
+- `claude_local_commands_only` needs a finished output for every command and no other record type. `api-request-route` is neutral: Claude Code writes it when a session opens, before any request. When unsure, leave the session a usage gap.
 - Fill `pricingRequests` when a source records request-level usage. It stays in memory for Cost lab repricing; the API and exports must never return it.
 - Source-specific token rules: OpenCode `tokens.input` excludes cache reads/writes (add them into input); Gemini CLI `tokens.input` already includes cached tokens; Antigravity cache reads can exceed input and are additive.
 - Two token-accounting rules are load-bearing — see the **Pre-Commit Sanity Check** above for the full reasoning and file references:

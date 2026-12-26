@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createReportCache, newestSnapshot } from "./report-cache";
+import { createReportCache, newestSnapshot, type PreparedRequest } from "./report-cache";
 import { withRepoSessions } from "./ui-utils";
 import type { Session } from "./app-types";
 
@@ -50,6 +50,53 @@ describe("report cache", () => {
     await cache.load("c", 0);
     expect(cache.read("a", 0)).toBeUndefined();
     expect(cache.read("c", 0)?.data).toBe("c");
+  });
+});
+
+describe("preparing reports ahead", () => {
+  const held = () => {
+    const calls: Array<{ key: string; signal: AbortSignal; prepared: PreparedRequest | undefined; finish: (value: string) => void }> = [];
+    const cache = createReportCache((key: string, signal: AbortSignal, prepared?: PreparedRequest) => new Promise<string>((resolve, reject) => {
+      calls.push({ key, signal, prepared, finish: resolve });
+      signal.addEventListener("abort", () => reject(signal.reason));
+    }));
+    return { cache, calls };
+  };
+
+  it("lets a page join the request in flight", async () => {
+    const { cache, calls } = held();
+    const prepared = cache.load("q", 0, true);
+    const promote = calls[0]!.prepared!.opened = vi.fn();
+    // Another preparation is not a page.
+    void cache.load("q", 0, true);
+    expect(promote).not.toHaveBeenCalled();
+    const opened = cache.load("q", 0);
+    void cache.load("q", 0);
+    expect(calls).toHaveLength(1);
+    expect(promote).toHaveBeenCalledTimes(1);
+    calls[0]!.finish("report");
+    expect(await opened).toBe("report");
+    expect(await prepared).toBe("report");
+    expect(cache.read("q", 0)?.stale).toBe(false);
+  });
+
+  it("stops prepared and opened requests for a scope the user left and keeps its last good result", async () => {
+    const { cache, calls } = held();
+    const first = cache.load("q", 0);
+    calls[0]!.finish("old");
+    await first;
+    const left = [cache.load("q", 0, true), cache.load("r", 0)];
+    cache.abandon();
+    for (const request of left) await expect(request).rejects.toBeDefined();
+    expect(cache.read("q", 0)?.data).toBe("old");
+    // Opening it straight away starts a new request instead of joining the dropped one.
+    const opened = cache.load("q", 0);
+    calls[3]!.finish("new");
+    expect(await opened).toBe("new");
+    // A new scan generation stops them too.
+    const late = cache.load("r", 0);
+    cache.read("r", 1);
+    await expect(late).rejects.toBeDefined();
   });
 });
 

@@ -8,31 +8,37 @@ Which project drove this week's token spike? Compare Codex, Claude Code, GitHub 
 npx repospend
 ```
 
-Requires **Node.js 22.12+** on macOS, Linux or Windows. No RepoSpend account, API key or global installation required. Your browser opens a local dashboard, usually at [localhost:2005](http://localhost:2005).
+Use **Node.js 24** on macOS, Linux or Windows. The CLI supports Node.js 22.12+ with built-in SQLite. Your browser opens a local dashboard, usually at [localhost:2005](http://localhost:2005). No RepoSpend account, API key or global install required.
 
-Explore [agent usage](https://demo.repospend.com/agents), [simulated limits](https://demo.repospend.com/capacity) or [Cost lab](https://demo.repospend.com/cost-lab) in the browser. Run `npx repospend demo` for the same sample workspace on your machine.
+**Local scans and provider checks** work separately. Usage scans read local files. Capacity can ask signed-in tools to contact their providers for account limits. From v0.4.2, this happens on dashboard open and every minute on any page. **Refresh provider usage** checks immediately. Use **Refresh local scan** on Overview to pick up new session logs.
+
+Version 0.4.2 also reads compressed Codex history (`.jsonl.zst`). That requires Node.js 22.15+ on the 22 line or 23.8+. Earlier supported versions warn and skip compressed files.
+
+**Try it with fictional data** · [Trace a repository](https://demo.repospend.com/repos/demo/middle-earth/one-ring-infra) · [Compare rates in Cost lab](https://demo.repospend.com/cost-lab) · [Check simulated resets](https://demo.repospend.com/capacity) · [Preview the weekly report](https://repospend.com/screenshots/v0.4.2/weekly-report.png)
+
+Run `npx repospend demo` for the sample workspace locally. Both demos use simulated limits and skip provider checks.
 
 [Website](https://repospend.com/) · [Walk through a repo](https://repospend.com/guides/track-ai-cost-by-repo) · [Token cost calculator](https://repospend.com/calculator) · [npm](https://www.npmjs.com/package/repospend) · [Release notes](CHANGELOG.md)
 
-[![RepoSpend showing token usage, estimated cost and top Git repositories in a fictional workspace](docs/screenshots/dashboard-overview.png)](https://demo.repospend.com/)
+[![RepoSpend showing token usage, estimated cost and top Git repositories in a fictional workspace](https://repospend.com/screenshots/v0.4.2/dashboard-overview.png)](https://demo.repospend.com/)
 
 **How to read the numbers** — Tokens come from local records. Dollar amounts estimate the same work at API rates. Subscription limits come from separate account readings. RepoSpend cannot tell you what a subscription provider will charge.
 
 ## Follow a spike from repository to session
 
 1. In **Overview**, compare the selected dates with the previous period. Split usage by agent and open a repository.
-2. In the fictional `one-ring-infra` example, one GPT-6.3 Astra session accounts for **$47.17 of $75.15** in estimated cost across three sessions.
+2. In the fictional `one-ring-infra` example, [one GPT-6.3 Astra session](https://demo.repospend.com/sessions/lotr-session-001) accounts for **$47.17 of $75.15** in estimated cost across three sessions.
 3. Open **Diagnostics → Command failures**. A test shard failed repeatedly. Check the session timeline before attributing any of its cost to retries.
 4. In **Cost lab**, search for up to three models and compare the same recorded requests at their rates. Check excluded requests and coverage before drawing conclusions.
 
-![Three fictional sessions in one-ring-infra with their share of the repository estimate](docs/screenshots/repo-detail.png)
+![Three fictional sessions in one-ring-infra with their share of the repository estimate](https://repospend.com/screenshots/v0.4.2/repo-detail.png)
 
 ## Review your week
 
 1. In **Overview**, open **Weekly report**. Cost lab compares the seven days ending at the selected end time with the preceding seven days. It keeps source, app, repository and model filters and ignores the start date. A week including today can still be incomplete.
 2. Switch between **Repo**, **Model** and **Source**. Compare the largest changes in known cost with token volume and cached input share. A change in workload or missing rates can change the estimate. To inspect the sessions, apply the same dates in Overview and expand **Review affected sessions** under Needs Attention.
 3. Select **Preview weekly report** and check the figures before downloading Markdown. Only the report omits all group names, paths, session IDs, prompts and commands. Exact dates and totals may still be sensitive. The separate full JSON and CSV exports contain local details.
-4. Open **Cost lab → Value Index**. Explore the 22 December 2026 [benchmark snapshot](https://repospend.com/value-index#method), filter by effort and try a model with a matching rate card. This reuses the simulator's source selection, replacing its targets. A rate replay keeps recorded token counts. It cannot predict how another effort would change output, quality, latency or your bill.
+4. Open [Cost lab → Value Index](https://repospend.com/screenshots/v0.4.2/value-index.png). Explore the 22 December 2026 [benchmark snapshot](https://repospend.com/value-index#method), filter by effort and try a model with a matching rate card. This reuses the simulator's source selection, replacing its targets. A rate replay keeps recorded token counts. It cannot predict how another effort would change output, quality, latency or your bill.
 
 **Nothing showing?** Clear filters and show all dates. Run `node --version` and `npx repospend doctor` to check your setup. Keep diagnostics private. To explore without local history, run `npx repospend demo`.
 
@@ -42,16 +48,16 @@ Explore [agent usage](https://demo.repospend.com/agents), [simulated limits](htt
 
 | Question | Where to start |
 | --- | --- |
-| Which client used the most tokens? | [Agents](docs/screenshots/agents.png) ranks coding clients by tokens, sessions or estimated cost. Inspect recorded effort and top projects. |
-| Which model changed my usage? | [Models](docs/screenshots/models-view.png) compares three models and shows trends across up to 30 active UTC days. |
-| Did the same work repeat? | Efficiency highlights repeated reads, large tool outputs, possible cache gaps and distinct Antigravity retries. |
-| How much quota is left? | Capacity shows account-wide readings and reset times when available. Its subscription-only check is advisory. |
-| Would another model cost less? | [Cost lab](docs/screenshots/cost-lab.png) reprices the same token counts. Actual output, quality and retry rates can change. |
+| Which client used the most tokens? | [Agents](https://repospend.com/screenshots/v0.4.2/agents.png) ranks coding clients by tokens, sessions or estimated cost. Inspect recorded effort and top projects. |
+| Which model changed my usage? | [Models](https://repospend.com/screenshots/v0.4.2/models-view.png) compares three models and shows trends across up to 30 active UTC days. |
+| Did the same work repeat? | [Efficiency](https://repospend.com/screenshots/v0.4.2/efficiency.png) highlights repeated reads, large tool outputs, possible cache gaps and distinct Antigravity retries. |
+| How much quota is left? | [Capacity](https://repospend.com/screenshots/v0.4.2/capacity.png) shows account-wide readings and reset times when available. Its subscription-only check is advisory. |
+| Would another model cost less? | [Cost lab](https://repospend.com/screenshots/v0.4.2/cost-lab.png) reprices the same token counts. Actual output, quality and retry rates can change. |
 | Did RTK reduce command output? | Diagnostics separates oversized outputs and recoveries from eligible savings. Agent attribution is inferred. |
 
-[See the same seven days split by coding agent](docs/screenshots/usage-by-agent.png). Press `/` to search filtered results. Saved views keep filters, including selected repository paths, in the local browser. Remove views in the same panel.
+[See the same seven days split by coding agent](https://repospend.com/screenshots/v0.4.2/usage-by-agent.png). Press `/` to search filtered results. Saved views keep filters, including selected repository paths, in the local browser. Remove views in the same panel.
 
-[Repositories](docs/screenshots/repos-view.png) · [Sessions](docs/screenshots/sessions-view.png) · [Session detail](docs/screenshots/session-detail.png) · [Command failures](docs/screenshots/agent-friction.png) · [Animated tour](https://repospend.com/screenshots/overview-sessions-tour.gif)
+[Repositories](https://repospend.com/screenshots/v0.4.2/repos-view.png) · [Sessions](https://repospend.com/screenshots/v0.4.2/sessions-view.png) · [Session detail](https://repospend.com/screenshots/v0.4.2/session-detail.png) · [Command failures](https://repospend.com/screenshots/v0.4.2/agent-friction.png) · [Mobile Overview](https://repospend.com/screenshots/v0.4.2/mobile.png) · [Animated tour](https://repospend.com/screenshots/v0.4.2/overview-sessions-tour.gif)
 
 ## Supported Tools
 
@@ -80,8 +86,6 @@ To reconcile totals, match the date range, time zone, sources and pricing mode f
 
 ## Terminal commands
 
-**[▶ Try the interactive demo](https://demo.repospend.com/)** · Seven days of fictional activity. No installation or login.
-
 ```bash
 npx repospend scan
 npx repospend doctor
@@ -99,7 +103,7 @@ Set `REPOSPEND_NO_OPEN=1` to print the dashboard address without opening a brows
 ## Privacy
 
 - Your local history stays on your computer. RepoSpend runs on localhost with no telemetry, login or cloud sync, and never uploads prompts, code or usage. Scans read source logs and SQLite databases without changing them. RepoSpend keeps its own settings, pricing overrides and parse cache under `~/.repospend`.
-- Capacity checks only your limits, using your signed-in Codex, Claude Code and Antigravity tools: when you open it, every minute while it stays open and when you press **Refresh provider usage**. Those tools may contact their providers and update their own local data. RepoSpend sends no prompts or code and requests no AI generation. See the [exact commands and Codex fallback](docs/data-sources.md#capacity-efficiency-and-rtk).
+- Capacity uses your signed-in Codex, Claude Code and Antigravity tools to read account limits. In v0.4.2, multiple tabs share automatic checks and you can refresh manually even during a background check. Those tools may contact their providers and update their own local data. RepoSpend sends no prompts or code and requests no AI generation. See the [exact commands and Codex fallback](docs/data-sources.md#capacity-efficiency-and-rtk).
 - The commit estimate reads local Git history, including commit subjects and times, without contacting remotes.
 - The demo uses fictional activity and simulated limits. It never checks your tools or accounts.
 

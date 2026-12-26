@@ -47,7 +47,8 @@ function gitRepo(root, name, home, committedAt) {
   write(path.join(dir, "README.md"), `# ${name}\n`);
   const env = { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(home, ".e2e-gitconfig-none"), GIT_AUTHOR_NAME: "E2E Fixture", GIT_AUTHOR_EMAIL: "e2e@example.invalid", GIT_COMMITTER_NAME: "E2E Fixture", GIT_COMMITTER_EMAIL: "e2e@example.invalid", GIT_AUTHOR_DATE: iso(committedAt), GIT_COMMITTER_DATE: iso(committedAt) };
   for (const args of [["init", "-q", "-b", "main"], ["add", "README.md"], ["-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", `e2e: ${name} fixture commit`]]) {
-    const result = spawnSync("git", ["-C", dir, ...args], { env, encoding: "utf8" });
+    // Git's automatic maintenance outlives the commit and would touch the fixture while it is being compared.
+    const result = spawnSync("git", ["-C", dir, "-c", "maintenance.auto=false", "-c", "gc.auto=0", ...args], { env, encoding: "utf8" });
     assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
   }
   return dir;

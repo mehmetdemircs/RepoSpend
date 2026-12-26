@@ -5,7 +5,7 @@ import { DatabaseSync as Database } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { defaultPricing } from "../pricing.js";
 import { scanCodex } from "./codex.js";
-import { buildCostAnalysis } from "../analysis.js";
+import { buildCostAnalysis, buildEfficiency } from "../analysis.js";
 import { toCsv, toJson } from "../aggregate.js";
 import { buildDashboardSnapshot } from "../dashboard.js";
 import { filterUsage } from "../filters.js";
@@ -46,6 +46,61 @@ describe("Codex adapter", () => {
 
     expect(result.sessions).toEqual([]);
     expect(result.source.warnings.some((warning) => warning.includes("Unable to read Codex sessions"))).toBe(true);
+  });
+
+  it("prices each turn with the provider that served it, so a local $0 rate never covers hosted requests", () => {
+    const pricing = { ...defaultPricing, "ollama/gpt-5-mini": { inputPerMillion: 0, outputPerMillion: 0, localZero: true as const } };
+    const usage = (n: number) => ({ input_tokens: 1000 * n, cached_input_tokens: 0, output_tokens: 100 * n, total_tokens: 1100 * n });
+    const at = (minute: number) => `2026-12-15T10:0${minute}:00.000Z`;
+    const meta = (id: string, provider: string) => ({ type: "session_meta", timestamp: at(0), payload: { id, cwd: "/tmp/fictional", model_provider: provider } });
+    const model = { type: "turn_context", timestamp: at(0), payload: { model: "gpt-5-mini" } };
+    const scan = (rows: object[], options = pricing) => {
+      const codexHome = makeTempDir();
+      fs.mkdirSync(path.join(codexHome, "sessions"));
+      fs.writeFileSync(path.join(codexHome, "sessions", "s.jsonl"), rows.map((row) => JSON.stringify(row)).join("\n"));
+      const first = scanCodex({ codexHome, pricing: options }).sessions[0]!;
+      // The second scan reads the parse cache.
+      expect(scanCodex({ codexHome, pricing: options }).sessions[0]).toEqual(first);
+      return first;
+    };
+    const turn = (minute: number, total?: number) => ({ type: "event_msg", timestamp: at(minute), payload: { type: "token_count", info: total ? { total_token_usage: usage(total) } : { last_token_usage: usage(1) } } });
+    const hosted = scan([meta("s", "openai"), model, turn(1)]).estimatedCostUsd!;
+    expect(hosted).toBeGreaterThan(0);
+
+    const settings = { type: "event_msg", timestamp: at(2), payload: { type: "thread_settings_applied", thread_settings: { model: "gpt-5-mini", model_provider_id: "openai" } } };
+    for (const change of [meta("s", "openai"), { ...model, payload: { ...model.payload, model_provider: "openai" } }, settings]) {
+      for (const turns of [[turn(1), change, turn(3)], [turn(1, 1), change, turn(3, 2)]]) {
+        const session = scan([meta("s", "ollama"), model, ...turns]);
+        expect(session.pricingRequests?.map((request) => request.provider)).toEqual(["ollama", "openai"]);
+        expect(session).toMatchObject({ totalTokens: 2200, estimatedCostUsd: hosted, unpricedTokens: undefined });
+        expect(session.modelUsage).toEqual([expect.objectContaining({ requestCount: 2, estimatedCostUsd: hosted })]);
+        const report = buildCostAnalysis({ sessions: [session], pricing, now: new Date("2026-12-16T00:00:00.000Z") });
+        expect(report.totals.knownCostUsd).toBeCloseTo(hosted, 6);
+      }
+    }
+    // The settings change can switch the model with the provider, with no turn_context after it.
+    const sol = scan([meta("s", "openai"), { ...model, payload: { model: "gpt-6.2-sol" } }, turn(1)]).estimatedCostUsd!;
+    expect(sol).not.toBe(hosted);
+    const both = { ...settings, payload: { ...settings.payload, thread_settings: { model: "gpt-6.2-sol", model_provider_id: "openai" } } };
+    for (const [turns, detail] of [[[turn(1), both, turn(3)], "request"], [[turn(1, 1), both, turn(3, 2)], "model_slice"]] as const) {
+      const session = scan([meta("s", "ollama"), model, ...turns]);
+      expect(session.modelUsage?.map((slice) => [slice.model, slice.totalTokens, slice.estimatedCostUsd])).toEqual([["gpt-5-mini", 1100, 0], ["gpt-6.2-sol", 1100, sol]]);
+      expect(session.estimatedCostUsd).toBe(sol);
+      const report = buildCostAnalysis({ sessions: [session], pricing, now: new Date("2026-12-16T00:00:00.000Z") });
+      expect(report.totals.knownCostUsd).toBeCloseTo(sol, 6);
+      // Running totals are no request detail: priced by share, but never counted as requests.
+      const none = { sessions: 0, totalTokens: 0 };
+      expect(report.granularity).toEqual({ request: none, model_slice: none, session: none, [detail]: { sessions: 1, totalTokens: 2200 } });
+      const requests = detail === "request" ? 2 : 0;
+      expect(report.totals).toMatchObject({ pricedRequests: requests, pricedAggregates: 2 - requests });
+      expect(buildEfficiency([session], pricing).efficiency.efforts.reduce((sum, row) => sum + row.requests, 0)).toBe(requests);
+      const snapshot = buildDashboardSnapshot({ sessions: [session], sources: [], sourceStats: [], pricing, filters: {} });
+      expect((snapshot.agentActivity ?? []).flatMap((agent) => agent.efforts).reduce((sum, row) => sum + row.requests, 0)).toBe(requests);
+      expect(snapshot.summary.estimatedCostUsd).toBe(sol);
+      expect(filterUsage([session], { model: ["gpt-6.2-sol"] }, pricing)[0]).toMatchObject({ totalTokens: 1100, estimatedCostUsd: sol });
+    }
+    // A fork repeats its parent's details, which do not change who served the fork.
+    expect(scan([meta("s", "ollama"), meta("parent", "openai"), model, turn(1)]).pricingRequests?.map((request) => request.provider)).toEqual(["ollama"]);
   });
 
   it("uses scan window upper bounds for Codex thread rows with known creation dates", () => {

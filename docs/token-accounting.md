@@ -108,7 +108,7 @@ When checking RepoSpend against `ccusage`, Tokscale, or another local usage tool
 - Treat large cost differences as real discrepancies.
 - Treat token total differences as suspicious only after accounting for cache semantics, reasoning semantics, date filters, and cumulative Codex checkpoints.
 
-For Codex, RepoSpend prefers per-turn `last_token_usage` deltas and skips stale duplicate snapshots when available. This avoids under-counting sessions that compacted and avoids over-counting rebroadcast cumulative checkpoints.
+For Codex, RepoSpend prefers per-turn `last_token_usage` deltas and skips stale duplicate snapshots when available. This avoids under-counting sessions that compacted and avoids over-counting rebroadcast cumulative checkpoints. Each turn keeps the model and provider active when it was logged. When a session has only cumulative totals and changed provider or model, the final total is divided by how much it grew under each. These shares are priced separately but are not requests: Cost lab counts them as aggregates, apart from recorded requests, and Efficiency leaves them out.
 
 Codex sessions can switch models mid-session. Per-turn and direct usage records
 each keep the model that was active for that request in the session's
@@ -180,6 +180,13 @@ don't account for every session token), RepoSpend doesn't guess. The session
 start time decides for the whole session, and sessions with no start time are
 left out of date-filtered views. Days and hours use UTC, matching the date
 filters.
+
+## Sessions Without Model Requests
+
+Claude Code sessions confirmed to contain only local commands have zero tokens
+and a known $0 cost. They stay in session counts but not in missing-usage counts,
+coverage, cost per session or model totals. The weekly report counts them in the
+week they started, on the same terms.
 
 ## Untimed Events
 

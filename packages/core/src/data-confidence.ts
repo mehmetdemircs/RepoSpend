@@ -1,4 +1,4 @@
-import { isPartlyPriced, type DataConfidenceIssue, type DataConfidenceReport, type DashboardSourceStats, type NormalizedUsage, type ScanOverview, type SourceStatus } from "@repospend/types";
+import { isLocalCommandSession, isPartlyPriced, type DataConfidenceIssue, type DataConfidenceReport, type DashboardSourceStats, type NormalizedUsage, type ScanOverview, type SourceStatus } from "@repospend/types";
 
 export interface DataConfidenceInput {
   sources: SourceStatus[];
@@ -12,7 +12,8 @@ export function buildDataConfidence(input: DataConfidenceInput): DataConfidenceR
   const availableSources = input.sources.filter((source) => source.available);
   const importedSessions = input.sourceStats.reduce((sum, source) => sum + (source.sessionsImported ?? 0), 0);
   const tokenDataSessions = sessions.filter((session) => session.totalTokens > 0);
-  const missingTokenSessions = sessions.filter((session) => session.totalTokens === 0 || session.warnings.includes("missing_token_breakdown"));
+  const modelSessions = sessions.filter((session) => !isLocalCommandSession(session));
+  const missingTokenSessions = modelSessions.filter((session) => session.totalTokens === 0 || session.warnings.includes("missing_token_breakdown"));
   const partlyPricedSessions = tokenDataSessions.filter(isPartlyPriced);
   const pricedTokenSessions = tokenDataSessions.filter((session) => session.estimatedCostUsd !== undefined && !isPartlyPriced(session));
   const unpricedTokenSessions = tokenDataSessions.filter((session) => session.estimatedCostUsd === undefined);
@@ -25,9 +26,9 @@ export function buildDataConfidence(input: DataConfidenceInput): DataConfidenceR
     input.sourceStats.reduce((sum, source) => sum + (source.parseFailureCount ?? 0), 0),
   );
   const sourceWarningCount = input.sources.reduce((sum, source) => sum + source.warnings.length, 0);
-  const tokenDataPct = ratio(tokenDataSessions.length, sessions.length);
-  const pricingCoveragePct = tokenDataSessions.length > 0 ? ratio(pricedTokenSessions.length, tokenDataSessions.length) : sessions.length > 0 ? 0 : 1;
-  const highConfidenceTokenPct = tokenDataSessions.length > 0 ? ratio(highConfidenceTokenSessions.length, tokenDataSessions.length) : sessions.length > 0 ? 0 : 1;
+  const tokenDataPct = ratio(tokenDataSessions.length, modelSessions.length);
+  const pricingCoveragePct = tokenDataSessions.length > 0 ? ratio(pricedTokenSessions.length, tokenDataSessions.length) : modelSessions.length > 0 ? 0 : 1;
+  const highConfidenceTokenPct = tokenDataSessions.length > 0 ? ratio(highConfidenceTokenSessions.length, tokenDataSessions.length) : modelSessions.length > 0 ? 0 : 1;
   const verifiedRepoPct = ratio(verifiedRepoSessions.length, sessions.length);
   const parseHealthPct = parseIssueCount === 0 ? 1 : 1 - ratio(parseIssueCount, Math.max(input.scan.rawSessionCount ?? sessions.length, sessions.length, 1));
   const rawScore = Math.round(100 * (
@@ -40,6 +41,7 @@ export function buildDataConfidence(input: DataConfidenceInput): DataConfidenceR
   const score = emptyDataScore(availableSources.length, importedSessions) ?? rawScore;
   const issues = dataConfidenceIssues({
     sessions,
+    modelSessions,
     availableSources,
     importedSessions,
     tokenDataSessions,
@@ -78,6 +80,7 @@ export function buildDataConfidence(input: DataConfidenceInput): DataConfidenceR
 
 function dataConfidenceIssues({
   sessions,
+  modelSessions,
   availableSources,
   importedSessions,
   tokenDataSessions,
@@ -90,6 +93,7 @@ function dataConfidenceIssues({
   sourceWarningCount,
 }: {
   sessions: NormalizedUsage[];
+  modelSessions: NormalizedUsage[];
   availableSources: SourceStatus[];
   importedSessions: number;
   tokenDataSessions: NormalizedUsage[];
@@ -121,13 +125,13 @@ function dataConfidenceIssues({
     });
   }
 
-  if (tokenDataSessions.length === 0 && sessions.length > 0) {
+  if (tokenDataSessions.length === 0 && modelSessions.length > 0) {
     issues.push({
       id: "no-token-data",
       title: "No token-bearing sessions",
       detail: "Sessions were imported, but local files did not include token counts that RepoSpend can price or roll up.",
       tone: "critical",
-      affectedSessionIds: sessions.map((session) => session.id),
+      affectedSessionIds: modelSessions.map((session) => session.id),
     });
   } else if (missingTokenSessions.length > 0) {
     issues.push({

@@ -13,7 +13,7 @@ it("rounds quota countdowns up and never promises capacity after a reset", () =>
 });
 
 it("treats a failed Codex check as failed in the strip, summary and balances, like other providers", () => {
-  const base = { copilotDetected: false, cursorEnabled: false, refreshAvailableAt: 0, failed: [], windows: [], unavailable: [] };
+  const base = { copilotDetected: false, cursorEnabled: false, failed: [], windows: [], unavailable: [] };
   expect(providerFailed({ ...base, codexFailure: "auth", codexSource: "log" }, "Codex")).toBe(true);
   expect(providerFailed({ ...base, codexFailure: "timeout", codexSource: "app-server" }, "Codex")).toBe(true);
   expect(providerFailed({ ...base, codexSource: "app-server" }, "Codex")).toBe(false);
@@ -25,7 +25,7 @@ it("treats a failed Codex check as failed in the strip, summary and balances, li
 const now = Date.parse("2026-12-18T12:00:00Z");
 const win = (provider: string, pool: string, window: string, remaining: number, resetMins: number, ageMins = 1): CapacityWindow =>
   ({ provider, pool, window, remaining, observed: now - ageMins * 60000, reset: now + resetMins * 60000 });
-const report = { copilotDetected: false, cursorEnabled: false, refreshAvailableAt: 0, failed: [], unavailable: [] };
+const report = { copilotDetected: false, cursorEnabled: false, failed: [], unavailable: [] };
 
 it("leads Capacity with the tightest current pool and names the pool when a provider has several", () => {
   const data = {

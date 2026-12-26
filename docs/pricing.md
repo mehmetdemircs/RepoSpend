@@ -17,6 +17,19 @@ Dated snapshots and provider-prefixed IDs resolve to these cards. Source: [Claud
 
 **Opus 5.6 fast mode.** The published $8 input / $40 output rate applies only on Anthropic-managed Google Cloud. Local transcripts do not show where a request ran, so RepoSpend never assigns it: fast turns stay unpriced and the session shows a known subtotal. The rates are bundled as the reference card `claude-opus-5-6-fast-mode-google-cloud`. If your fast turns ran there, add `claude-opus-5-6-fast-mode` in Settings with those rates.
 
+**Sonnet 4.5 and Sonnet 4 above 200K.** Anthropic priced Sonnet 4.5 and Sonnet 4 requests with more than 200,000 input tokens at a legacy long-context rate, for the whole request. Cache reads and writes count toward the 200,000.
+
+| Sonnet 4.5 or 4 request | Input | Cache reads | 5-minute writes | 1-hour writes | Output |
+|---|---|---|---|---|---|
+| Up to 200K input | $3 | $0.30 | $3.75 | $6 | $15 |
+| Above 200K input (`claude-sonnet-4-5-long-context`) | $6 | $0.60 | $7.50 | $12 | $22.50 |
+
+- Applies to `claude-sonnet-4-5` and `claude-sonnet-4`, their dated snapshots and provider-prefixed IDs. Both use the one long-context card. Each request is judged by its own size, never by the session total. Usage without request sizes stays at the lower rate and is flagged.
+- Does not apply to GitHub Copilot, which published no such tier, or to Sonnet 4.6 and later, which cost the same at every size.
+- These are global rates. Regional endpoints cost 10% more, and local records do not show the endpoint, so RepoSpend never adds that.
+- Both models are retired from the Claude API, so `pricing-data.json` marks them `historicalOnly`: they price recorded usage, and the website calculator does not offer them.
+- Sources, checked December 26, 2026: the current Claude pricing page no longer lists this tier, so the rates come from its [January 13, 2026 archive](https://web.archive.org/web/20260113151612/https://platform.claude.com/docs/en/about-claude/pricing). [Google Cloud partner pricing](https://cloud.google.com/model-garden/partner-models/pricing) lists regional Sonnet 4.5 rates at exactly 1.1 times these. Google starts its long rate at 200,000 tokens rather than above it; RepoSpend follows Anthropic.
+
 **Dated changes.** Current rates pick up published dated changes to bundled rows on their start date (UTC), without an update. The next one is the January 12, 2027 Gemini 4 cache-write charge on the direct API; GitHub Copilot requests are excluded. Historical pricing goes by each request's date instead, so usage before January 12 stays free of that charge. Rows you saved never switch. A clock set before the review date uses the reviewed rates.
 
 **Overdue reviews.** Settings and `repospend doctor` show a notice when the installed rates were reviewed more than 45 days ago or a promotion recheck is due. The notice is worked out offline.
@@ -26,6 +39,14 @@ Dated snapshots and provider-prefixed IDs resolve to these cards. Source: [Claud
 ### Gemini Helium
 
 `gemini-helium` uses the Gemini API Standard card: $1.50 input, $0.075 cached input and $7.50 output (including thinking) per 1M tokens, with a unified 1,048,576-token window (65,536 output tokens by default, up to the full window). Antigravity records it as `gemini-4-helium`, often with `-low`, `-medium`, `-high` or `-xhigh` effort suffixes; those IDs price exactly on the same card, and Settings edits go to `gemini-helium`. Near matches such as `gemini-helium-lite` stay unknown. The caching guide lists a 4,096-token minimum but no explicit caching, and the January 12, 2027 paid cache-write change names Gemini 4 models only, so RepoSpend assumes no cache-write rate and no dated change for Helium. Recheck both pages if Google clarifies. The pricing drift check now also reads unnumbered Google IDs; Decision, Embedding, Omni, Robotics ER, Nano Banana and Live models are treated as non-coding.
+
+### Models you run yourself
+
+A blank or zero rate means the price is unknown. To count a local model as $0, open **Settings → Pricing** and choose **I run {provider} myself: count it as $0** beside it. RepoSpend offers this only for known local servers such as Ollama, LM Studio, llama.cpp and vLLM, because other providers may bill you. This saves a row such as `ollama/qwen3-coder:30b` with `localZero: true`. For a local server with a custom name, add that row to `~/.repospend/pricing.json` yourself. It applies only to requests recorded with that provider and model. A Codex session that changes provider is priced turn by turn. The same model from another provider keeps its own rate, and OpenAI, Anthropic, Google, OpenRouter and GitHub Copilot can't be set this way. Coverage shows these requests as **Free**. Typing a rate or removing the row undoes the choice.
+
+### Models offered in Cost lab
+
+`latestModels` in `packages/core/src/pricing.ts` lists the newest model of each current family. Update it whenever a model card is added. Cost lab offers this list plus any card you added or changed. Older cards still price recorded and historical usage, and the API still accepts them as `whatIf` targets.
 
 ### OpenCode free models
 

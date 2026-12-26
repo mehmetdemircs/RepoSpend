@@ -33,14 +33,17 @@ interface ExtractedTokenUsage {
   responseId?: string;
   threadSnapshot?: TokenBuckets;
   model?: string | undefined;
+  provider?: string | undefined;
   timestamp?: string | undefined;
-  cumulativeSnapshot?: Omit<ExtractedTokenUsage, "cumulative" | "cumulativeSnapshot" | "model"> | undefined;
+  cumulativeSnapshot?: Omit<ExtractedTokenUsage, "cumulative" | "cumulativeSnapshot" | "model" | "provider"> | undefined;
 }
 
 export interface CodexRequestUsage {
   signals?: import("@repospend/types").ToolSignals;
   /** Model active for this request when the log records one; falls back to the session model at pricing time. */
   model: string | undefined;
+  /** Provider active for this request when the log records one; falls back to the session provider at pricing time. */
+  provider?: string | undefined;
   /** Exact request input size when this entry is a single API request; undefined when it is an aggregate snapshot. */
   requestInputTokens: number | undefined;
   inputTokens: number;
@@ -77,11 +80,24 @@ export type CodexTokenAggregation = Pick<
 };
 
 export function aggregateTokens(records: CodexTokenRecord[], modelForRecord?: (record: CodexTokenRecord) => string | undefined): CodexTokenAggregation {
+  const collector = tokenCollector();
+  for (const record of records) collector.add(record, modelForRecord?.(record));
+  return collector.finish();
+}
+
+/** Incremental form: keeps only compact usage snapshots, so a transcript never has to fit in memory. */
+export function tokenCollector(): { add: (record: CodexTokenRecord, model: string | undefined, provider?: string | undefined) => boolean; finish: () => CodexTokenAggregation } {
   const accumulator = emptyTokenAccumulator();
-  for (const record of records) {
-    collectRecordTokens(accumulator, record, modelForRecord?.(record));
-  }
-  finalizeTokenAccumulator(accumulator);
+  return {
+    add: (record, model, provider) => collectRecordTokens(accumulator, record, model, provider),
+    finish: () => {
+      finalizeTokenAccumulator(accumulator);
+      return tokenAggregation(accumulator);
+    },
+  };
+}
+
+function tokenAggregation(accumulator: CodexTokenAccumulator): CodexTokenAggregation {
   return {
     inputTokens: accumulator.inputTokens,
     cachedInputTokens: accumulator.cachedInputTokens,
@@ -119,10 +135,11 @@ function emptyTokenAccumulator(): CodexTokenAccumulator {
   };
 }
 
-function collectRecordTokens(accumulator: CodexTokenAccumulator, record: unknown, model: string | undefined): void {
+function collectRecordTokens(accumulator: CodexTokenAccumulator, record: unknown, model: string | undefined, provider: string | undefined): boolean {
   const usage = extractRecordTokens(record);
-  if (!usage) return;
+  if (!usage) return false;
   usage.model = model;
+  usage.provider = provider;
   const timestamp = record && typeof record === "object" ? (record as { timestamp?: unknown }).timestamp : undefined;
   if (typeof timestamp === "string" && Number.isFinite(Date.parse(timestamp))) usage.timestamp = new Date(timestamp).toISOString();
   accumulator.tokenSnapshotCount += 1;
@@ -131,6 +148,7 @@ function collectRecordTokens(accumulator: CodexTokenAccumulator, record: unknown
   } else {
     accumulator.directTokenUsages.push(usage);
   }
+  return true;
 }
 
 function finalizeTokenAccumulator(accumulator: CodexTokenAccumulator): void {
@@ -146,9 +164,9 @@ function finalizeTokenAccumulator(accumulator: CodexTokenAccumulator): void {
     accumulator.tokenConfidence = "high";
     // A cumulative snapshot is a whole-session aggregate: price it as one request with
     // unknown request size so long-context tiers flag an assumption instead of guessing.
-    // Leave model unset so the adapter falls back to the session model rather than
+    // An undivided one leaves its model unset so the adapter falls back to the session model rather than
     // crediting the whole session to whichever request happened to log the last snapshot.
-    accumulator.requestUsages = [{ ...requestUsageFrom(finalSnapshot, undefined), model: undefined }];
+    accumulator.requestUsages = snapshotShares(cumulative, finalSnapshot).map((share) => requestUsageFrom(share, undefined));
     if (accumulator.directTokenUsages.length > 0) accumulator.warnings.push("token_direct_usage_ignored_after_cumulative_snapshot");
     return;
   }
@@ -189,9 +207,34 @@ function finalizeTokenAccumulator(accumulator: CodexTokenAccumulator): void {
   accumulator.tokenConfidence = "low";
 }
 
+const bucketKeys = ["inputTokens", "cachedInputTokens", "cacheCreationInputTokens", "cacheCreationInputTokens30m", "cacheCreationInputTokens12h", "outputTokens", "reasoningTokens", "totalTokens"] as const;
+
+/**
+ * The final snapshot, divided only where the provider or model changed, so one rate never covers another's tokens.
+ * Each share is the recorded growth of the running total while that pair was active, and they add up to the total.
+ */
+function snapshotShares(snapshots: ExtractedTokenUsage[], final: ExtractedTokenUsage): ExtractedTokenUsage[] {
+  const steps: ExtractedTokenUsage[] = [];
+  for (const snapshot of snapshots.slice(0, snapshots.indexOf(final) + 1)) {
+    // A total above a later one was restated, so growth is measured from the last one that still holds.
+    while (steps.length && bucketKeys.some((key) => steps.at(-1)![key] > snapshot[key])) steps.pop();
+    const last = steps.at(-1);
+    // Totals logged before anything was declared belong to what is declared first.
+    if (last && (last.provider ?? snapshot.provider) === snapshot.provider && (last.model ?? snapshot.model) === snapshot.model) steps.pop();
+    steps.push(snapshot);
+  }
+  if (steps.length === 1) return [{ ...steps[0]!, model: undefined }];
+  return steps.map((step, index) => {
+    const share = { ...step };
+    if (index) for (const key of bucketKeys) share[key] -= steps[index - 1]![key];
+    return share;
+  }).filter((share) => bucketKeys.some((key) => share[key] > 0));
+}
+
 function requestUsageFrom(usage: ExtractedTokenUsage | Omit<ExtractedTokenUsage, "cumulative" | "cumulativeSnapshot">, requestInputTokens: number | undefined): CodexRequestUsage {
   return {
     model: "model" in usage ? usage.model : undefined,
+    ...("provider" in usage && usage.provider ? { provider: usage.provider } : {}),
     ...("timestamp" in usage && usage.timestamp ? { timestamp: usage.timestamp } : {}),
     requestInputTokens,
     inputTokens: usage.inputTokens,

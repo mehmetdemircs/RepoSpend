@@ -73,6 +73,12 @@ export interface SessionModelUsage {
   estimatedCostUsd: number | undefined;
   /** Tokens in this slice that estimatedCostUsd leaves out; set only when greater than 0. */
   unpricedTokens?: number | undefined;
+  /** Separate providers with requests in unpricedTokens, also when hosted APIs ran the same model. */
+  unpricedProviders?: string[] | undefined;
+  /** Separate providers with requests that cost more than $0, also when hosted APIs ran the same model. */
+  pricedProviders?: string[] | undefined;
+  /** Provider behind the whole slice, only when it is separate from the hosted APIs (see separateProvider). */
+  provider?: string | undefined;
 }
 
 /** One priced request (or the smallest unit a source can attribute to a single model and time). */
@@ -90,6 +96,8 @@ export interface PricingRequest {
   ordinal?: number | undefined;
   signals?: ToolSignals | undefined;
   retry?: boolean;
+  /** Several requests in one total: priced like a request, never counted as one. */
+  aggregate?: boolean | undefined;
   model: string | undefined;
   /** Total input tokens, including cached reads and cache writes (cached tokens are a subset, never additive). */
   inputTokens: number;
@@ -107,7 +115,7 @@ export interface PricingRequest {
   requestInputTokens?: number | undefined;
   timestamp?: string | undefined;
   sourceClient?: SourceClient | undefined;
-  /** Provider ID the source recorded for this request (OpenCode `providerID`), only when the model ID was not routed. */
+  /** Provider ID the source recorded for this request (OpenCode `providerID`, Codex `model_provider`), only when the model ID was not routed. */
   provider?: string | undefined;
 }
 
@@ -260,6 +268,11 @@ export interface UsageFilters {
   model?: UsageFilterValue;
   from?: string;
   to?: string;
+}
+
+/** Claude Code sessions that only ran local commands such as /usage. They made no model request, so nothing is missing. */
+export function isLocalCommandSession(session: { warnings: string[] }): boolean {
+  return session.warnings.includes("claude_local_commands_only");
 }
 
 /** What a known subtotal leaves out. Both are set only when greater than 0. */
@@ -532,6 +545,29 @@ export interface ModelPricing {
   outputPerMillion: number;
   reasoningOutputPerMillion?: number;
   note?: string;
+  /** Set by the user on a `provider/model` row: requests that provider served cost $0. Blank or zero rates never imply it. */
+  localZero?: true;
+}
+
+const HOSTED_PROVIDERS = new Set(["openai", "anthropic", "google", "models", "opencode", "openrouter", "copilot", "github-copilot", "github_copilot"]);
+
+/** The recorded provider when it is not a known hosted API, so a local server's usage is never mixed with a paid provider's. */
+export function separateProvider(provider: string | undefined): string | undefined {
+  const id = provider?.trim().toLowerCase();
+  return id && !id.includes("/") && !HOSTED_PROVIDERS.has(id) ? id : undefined;
+}
+
+/** Pricing key for one model on one separate provider, for example `ollama/qwen3-coder:30b`. */
+export function providerPricingKey(provider: string | undefined, model: string | undefined): string | undefined {
+  const id = separateProvider(provider);
+  return id && model ? `${id}/${model.toLowerCase()}` : undefined;
+}
+
+/** An explicit $0 choice for `key`. The provider prefix is required, so it can never reach the same model elsewhere. */
+export function isLocalZeroPricing(key: string, pricing: ModelPricing | undefined): boolean {
+  const slash = key.indexOf("/");
+  return pricing?.localZero === true && slash > 0 && slash < key.length - 1 && separateProvider(key.slice(0, slash)) !== undefined
+    && !positiveRate(pricing.inputPerMillion) && !positiveRate(pricing.outputPerMillion);
 }
 
 export function normalizePricingModelId(model: string): string {
@@ -592,6 +628,8 @@ export function copilotPricingFamilyModel(model: string, isUsable: (model: strin
   const normalized = normalizePricingModelId(model);
   const claudeFamily = claudePricingFamilyModel(normalized, isUsable);
   if (claudeFamily) return claudeFamily;
+  // A smaller size has its own, lower price; without a published one it stays unpriced.
+  if (/^(?:gpt|gemini|grok|mai-code|kimi)-.*-(?:mini|nano|lite)(?:-|$)/.test(normalized)) return undefined;
   if ((normalized === "gpt-4.1" || normalized.startsWith("gpt-4.1-") || normalized.startsWith("gpt-41")) && isUsable("gpt-4.1")) return "gpt-4.1";
   if ((normalized === "gemini-2.5-pro" || normalized.startsWith("gemini-2.5-pro-")) && isUsable("gemini-2.5-pro")) return "gemini-2.5-pro";
   if ((normalized === "gemini-3-flash" || normalized.startsWith("gemini-3-flash-")) && isUsable("gemini-3-flash")) return "gemini-3-flash";
@@ -846,6 +884,8 @@ export interface DashboardResponse extends Omit<DashboardSnapshot, "summary" | "
 // Cost analysis (local recalculation over in-memory pricing requests).
 // All costs are API-equivalent estimates. "Known" totals exclude unpriced requests,
 // which are always counted separately instead of being guessed.
+// "Requests" counts recorded requests only. An "aggregate" is a model slice or whole session
+// recorded without its separate requests: priced once, counted on its own.
 
 /** How a cost was repriced: bundled/custom current rates, or the rates in effect on each request's recorded date. */
 export type AnalysisPricingMode = "current" | "historical";
@@ -856,18 +896,25 @@ export type AnalysisGranularity = "request" | "model_slice" | "session";
 export type PricingCoverageStatus = "exact" | "inherited" | "override" | "partial" | "unknown" | "free";
 
 /** Requests per pricing status; statuses with no requests are omitted. */
-export type CoverageCounts = Partial<Record<PricingCoverageStatus, number>>;
+export type CoverageCounts = Partial<Record<PricingCoverageStatus, number>> & {
+  /** Aggregates per pricing status, kept apart because they are not requests. */
+  aggregates?: Partial<Record<PricingCoverageStatus, number>> | undefined;
+};
 
 export interface AnalysisCost {
-  /** Sum of priced requests only. */
+  /** Sum of priced requests and aggregates only. */
   knownCostUsd: number;
   pricedRequests: number;
+  pricedAggregates: number;
   unpricedRequests: number;
+  unpricedAggregates: number;
   totalTokens: number;
 }
 
 export interface PricingCoverageRow {
   model: string;
+  /** Set when a separate provider, such as a local server, ran these requests. */
+  provider?: string | undefined;
   /** Copilot requests use GitHub Copilot cards, so the same model id can appear twice. */
   billing: "direct" | "copilot";
   /** `mixed`: some requests are priced and some are not, so knownCostUsd is a subtotal. */
@@ -875,8 +922,10 @@ export interface PricingCoverageRow {
   /** Rate card actually used; differs from model when inherited. */
   pricedAs: string | undefined;
   requestCount: number;
-  /** Requests in this row left unpriced; knownCostUsd excludes them. */
+  aggregateCount: number;
+  /** Usage in this row left unpriced; knownCostUsd excludes it. */
   unpricedRequests: number;
+  unpricedAggregates: number;
   totalTokens: number;
   knownCostUsd: number;
 }
@@ -884,7 +933,7 @@ export interface PricingCoverageRow {
 export interface PricingCoverageReport {
   rows: PricingCoverageRow[];
   /** Counts requests by their own status; `models` counts rows with that status and leaves out mixed rows. */
-  byStatus: Record<PricingCoverageStatus, { models: number; requests: number; totalTokens: number }>;
+  byStatus: Record<PricingCoverageStatus, { models: number; requests: number; aggregates: number; totalTokens: number }>;
   /** Share of tokens in priced requests (any status except unknown). */
   pricedTokenShare: number;
 }
@@ -894,19 +943,23 @@ export interface HistoricalPricingComparison {
   historicalCostUsd: number;
   /** Requests priced under both modes; the two totals above cover only these. */
   comparableRequests: number;
+  comparableAggregates: number;
   /** Requests without a recorded date; historical mode prices them at current rates. */
   undatedRequests: number;
-  rows: Array<{ model: string; requests: number; currentCostUsd: number; historicalCostUsd: number }>;
+  undatedAggregates: number;
+  rows: Array<{ model: string; requests: number; aggregates: number; currentCostUsd: number; historicalCostUsd: number }>;
 }
 
 export interface WhatIfRow {
   model: string;
   requests: number;
+  aggregates: number;
   totalTokens: number;
   actualCostUsd: number;
   simulatedCostUsd: number;
   /** Requests left out because either the actual or simulated rate card is missing. */
   excludedRequests: number;
+  excludedAggregates: number;
 }
 
 export interface WhatIfResult {
@@ -917,7 +970,9 @@ export interface WhatIfResult {
   actualCostUsd: number;
   simulatedCostUsd: number;
   comparableRequests: number;
+  comparableAggregates: number;
   excludedRequests: number;
+  excludedAggregates: number;
   /** How the replayed requests are priced as recorded and on the target; unknown requests are in excludedRequests. */
   baselineCoverage: CoverageCounts;
   targetCoverage: CoverageCounts;
@@ -943,8 +998,10 @@ export interface CacheInsightRow {
   netSavingsUsd: number;
   /** Requests with cache activity left out of the savings because they have no usable rate. */
   unpricedRequests: number;
-  /** Priced requests behind the savings; with 0 the amounts are unknown, not $0. */
+  unpricedAggregates: number;
+  /** Priced usage behind the savings; with none the amounts are unknown, not $0. */
   pricedRequests: number;
+  pricedAggregates: number;
 }
 
 export interface CacheInsights {
@@ -988,6 +1045,7 @@ export interface WeeklyChange {
   deltaUsd: number | undefined;
   /** Requests with no recorded time; left out of both weeks. */
   undatedRequests: number;
+  undatedAggregates: number;
   byModel: WeeklyDriverRow[];
   byRepo: WeeklyDriverRow[];
   bySource: WeeklyDriverRow[];
@@ -1002,8 +1060,9 @@ export interface TaskCostRow {
   startedAt: string | undefined;
   /** Known subtotal; undefined when no request in the task is priced. */
   costUsd: number | undefined;
-  /** Requests costUsd leaves out. */
+  /** Usage costUsd leaves out. */
   unpricedRequests: number;
+  unpricedAggregates: number;
   totalTokens: number;
   userPromptCount: number;
   fileEditCount: number;
@@ -1033,8 +1092,10 @@ export interface CommitSpendRow {
   committedAt: string;
   knownCostUsd: number;
   requests: number;
-  /** Requests knownCostUsd leaves out. */
+  aggregates: number;
+  /** Usage knownCostUsd leaves out. */
   unpricedRequests: number;
+  unpricedAggregates: number;
   totalTokens: number;
   sessionCount: number;
 }
@@ -1050,11 +1111,15 @@ export interface CommitAttribution {
   commitsWithSpend: number;
   matchedCostUsd: number;
   matchedRequests: number;
-  /** Matched requests without a rate; matchedCostUsd leaves them out. */
+  matchedAggregates: number;
+  /** Matched usage without a rate; matchedCostUsd leaves it out. */
   matchedUnpricedRequests: number;
+  matchedUnpricedAggregates: number;
   unmatchedCostUsd: number;
   unmatchedRequests: number;
+  unmatchedAggregates: number;
   unmatchedUnpricedRequests: number;
+  unmatchedUnpricedAggregates: number;
   medianCostPerCommitUsd: number | undefined;
   rows: CommitSpendRow[];
   notes: string[];
@@ -1074,7 +1139,10 @@ export interface CostAnalysisResponse {
   whatIf: WhatIfResult | undefined;
   comparisons?: WhatIfResult[];
   /** Rate cards available as what-if targets. */
+  /** Every usable rate card. */
   whatIfModels: string[];
+  /** The latest model of each family, then cards the user added or changed. */
+  recommendedModels: string[];
   cache: CacheInsights;
   weekly: WeeklyChange;
   tasks: TaskCostSummary;
@@ -1092,7 +1160,8 @@ export interface CapacityWindow {
 export interface CapacityReport {
   copilotDetected: boolean;
   cursorEnabled: boolean;
-  refreshAvailableAt: number;
+  /** When the last full check finished. Each window keeps its own `observed` time. */
+  checkedAt?: number;
   failed: string[];
   claudeFailure?: "environment" | "timeout" | "auth" | "format" | "missing" | "command";
   codexFailure?: "timeout" | "auth" | "format" | "missing" | "command";

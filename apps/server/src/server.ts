@@ -2,16 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
-import Fastify, { type FastifyRequest } from "fastify";
+import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import { demoCapacity, demoNow } from "./demo/capacity.js";
+import { isLocalZeroPricing } from "@repospend/types";
 import { defaultPricing as demoPricing, pricingInfo, pricingContextRules, toCsv, toJson } from "@repospend/core";
-import type { CostAnalysisResponse, DashboardFilterOptions, DashboardResponse, ModelPricing, RepoSpendConfig, UsageFilters } from "@repospend/types";
-import { clearRepoSpendLocalData, clearRepoSpendParseCache, exportCsv, exportJson, parseAnalysisOptions, parseDashboardOptions, parseFilters, readConfigData, readCostAnalysis, readDashboardData, readPricingData, warmDashboardCache, writeConfigData, writePricingData } from "./data.js";
+import type { CostAnalysisResponse, DashboardFilterOptions, DashboardResponse, ModelPricing, RepoSpendConfig } from "@repospend/types";
+import { clearRepoSpendLocalData, clearRepoSpendParseCache, exportCsv, exportJson, parseAnalysisOptions, parseDashboardOptions, parseFilters, readConfigData, readCostAnalysis, readDashboardData, readPricingData, writeConfigData, writePricingData } from "./data.js";
 import { dashboardFilterOptions, responseRepos } from "./dashboard-query.js";
 import { readDemoEfficiency, readDemoReductions, demoModeEnabled, readDemoCostAnalysis, readDemoDashboardData, readDemoRtkGain } from "./demo/index.js";
 import { readRtkGain } from "./rtk.js";
-import { withLocalData, clearScanCache, readEfficiency } from "./data.js";
+import { changeLocalData, promoteRead, withLocalData, clearScanCache, readEfficiency } from "./data.js";
+import { dashboardPort } from "./cli-options.js";
 import { capacity } from "./capacity.js";
+import type { ScanPriority } from "./scan-queue.js";
 import { readReductions } from "./reductions.js";
 
 export interface ServerOptions {
@@ -46,10 +49,10 @@ export function createServer(options: ServerOptions = {}) {
 
   app.get("/api/health", async () => ({ ok: true, app: "RepoSpend", version: readPackageVersion() }));
 
-  app.get("/api/efficiency", async request => {
+  app.get("/api/efficiency", async (request, reply) => {
     const query = request.query as Record<string, unknown>;
     const filters = parseFilters(query);
-    return demoModeEnabled() ? readDemoEfficiency(filters, parseDashboardOptions(query)) : withLocalData(() => readEfficiency(filters, parseDashboardOptions(query)), filters);
+    return demoModeEnabled() ? readDemoEfficiency(filters, parseDashboardOptions(query)) : withLocalData((raw) => readEfficiency(filters, parseDashboardOptions(query), raw), filters, scanPriority(request, reply));
   });
   app.get("/api/rtk/global", async () => demoModeEnabled() ? readDemoRtkGain() : readRtkGain());
   app.get("/api/rtk", async request => (demoModeEnabled() ? readDemoReductions : readReductions)(parseFilters(request.query as Record<string, unknown>)));
@@ -59,15 +62,15 @@ export function createServer(options: ServerOptions = {}) {
         (request.headers.origin && new URL(request.headers.origin).host !== request.headers.host)) {
       return reply.code(403).send({ error: "Use the local capacity refresh button." });
     }
-    return demoModeEnabled() ? demoCapacity() : capacity(true);
+    return demoModeEnabled() ? demoCapacity() : capacity(true, request.headers["x-repospend-priority"] === "background");
   });
 
-  app.get("/api/dashboard", async (request): Promise<DashboardResponse | DashboardResponse["summary"] | DashboardFilterOptions> => {
+  app.get("/api/dashboard", async (request, reply): Promise<DashboardResponse | DashboardResponse["summary"] | DashboardFilterOptions> => {
     const query = request.query as Record<string, unknown>;
     const filters = parseFilters(query);
     const dashboardOptions = parseDashboardOptions(query);
     const demoMode = demoModeEnabled();
-    const data = demoMode ? readDemoDashboardData(filters, dashboardOptions) : await withLocalData(() => readDashboardData(filters, dashboardOptions), filters);
+    const data = demoMode ? readDemoDashboardData(filters, dashboardOptions) : await withLocalData((raw) => readDashboardData(filters, dashboardOptions, raw), filters, scanPriority(request, reply));
 
     const summary = { ...data.summary, skippedZeroTokenSessions: data.skippedZeroTokenSessions };
     if (query.summaryOnly === "1") return summary;
@@ -88,12 +91,12 @@ export function createServer(options: ServerOptions = {}) {
     };
   });
 
-  app.get("/api/analysis", async (request): Promise<CostAnalysisResponse> => {
+  app.get("/api/analysis", async (request, reply): Promise<CostAnalysisResponse> => {
     const query = request.query as Record<string, unknown>;
     const filters = parseFilters(query);
     const options = parseAnalysisOptions(query);
     const now = new Date();
-    return demoModeEnabled() ? readDemoCostAnalysis(filters, options) : readCostAnalysis(filters, options, now);
+    return demoModeEnabled() ? readDemoCostAnalysis(filters, options) : readCostAnalysis(filters, options, now, scanPriority(request, reply));
   });
 
   app.addHook("preHandler", async (request, reply) => {
@@ -102,24 +105,28 @@ export function createServer(options: ServerOptions = {}) {
     }
   });
 
-  app.put("/api/settings/pricing", async (request) => withLocalData(() => ({
+  app.put("/api/settings/pricing", async (request) => changeLocalData(() => ({
     info: pricingInfo,
     ...writePricingData(validatePricingBody(request.body)),
   })));
 
-  app.put("/api/settings/config", async (request) => withLocalData(() => writeConfigData(validateConfigBody(request.body))));
+  app.put("/api/settings/config", async (request) => changeLocalData(() => writeConfigData(validateConfigBody(request.body))));
 
-  app.delete("/api/settings/local-data", async () => withLocalData(clearRepoSpendLocalData));
+  app.delete("/api/settings/local-data", async () => changeLocalData(clearRepoSpendLocalData));
 
   app.delete("/api/settings/cache", async () => {
-    return withLocalData(clearRepoSpendParseCache);
+    return changeLocalData(clearRepoSpendParseCache);
   });
 
-  app.post("/api/cache/refresh", async () => demoModeEnabled() ? { refreshed: true } : withLocalData(() => { clearScanCache(); return { refreshed: true }; }));
-  app.post("/api/cache/warm", async (request) => {
-    if (demoModeEnabled()) return { started: false, reason: "demo_mode" };
-    const query = request.query as Record<string, unknown>;
-    return warmDashboardCache(warmCacheFilters(), parseDashboardOptions(query));
+  app.post("/api/cache/refresh", async () => demoModeEnabled() ? { refreshed: true } : changeLocalData(() => { clearScanCache(); return { refreshed: true }; }));
+
+  // Opening a page can join the report request already preparing it. That request then counts as an open view.
+  app.post("/api/reports/opened", async (request, reply) => {
+    const report = String(request.headers["x-repospend-report"]);
+    const prepared = preparing.get(report);
+    if (prepared) promoteRead(prepared);
+    else openedEarly(report);
+    return reply.code(204).send();
   });
 
   app.get("/api/export.json", async (request, reply) => {
@@ -127,7 +134,7 @@ export function createServer(options: ServerOptions = {}) {
     reply.header("content-type", "application/json; charset=utf-8");
     const filters = parseFilters(query);
     if (demoModeEnabled()) return toJson(readDemoDashboardData(filters, parseDashboardOptions(query)).sessions);
-    return withLocalData(() => exportJson(filters, parseDashboardOptions(query)), filters);
+    return withLocalData((raw) => exportJson(filters, parseDashboardOptions(query), raw), filters, scanPriority(request, reply));
   });
 
   app.get("/api/export.csv", async (request, reply) => {
@@ -136,7 +143,7 @@ export function createServer(options: ServerOptions = {}) {
     reply.header("content-disposition", "attachment; filename=\"repospend-export.csv\"");
     const filters = parseFilters(query);
     if (demoModeEnabled()) return toCsv(readDemoDashboardData(filters, parseDashboardOptions(query)).sessions);
-    return withLocalData(() => exportCsv(filters, parseDashboardOptions(query)), filters);
+    return withLocalData((raw) => exportCsv(filters, parseDashboardOptions(query), raw), filters, scanPriority(request, reply));
   });
 
   if (options.serveWeb !== false) {
@@ -172,11 +179,45 @@ export function createServer(options: ServerOptions = {}) {
   return app;
 }
 
+/** Reports being prepared right now, by the ID their browser tab gave them. */
+const preparing = new Map<string, ScanPriority>();
+
+/**
+ * Reports opened before their request arrived, which can take another connection. Kept in order, briefly and up to a
+ * limit, because an ID can also belong to a request that already finished and never comes back.
+ */
+const early = new Map<string, number>();
+const earlyMs = 60_000;
+const earlyLimit = 32;
+function openedEarly(report: string): void {
+  if (!/^[\w-]{1,64}$/.test(report)) return;
+  early.delete(report);
+  early.set(report, Date.now() + earlyMs);
+  if (early.size > earlyLimit) early.delete(early.keys().next().value!);
+}
+
+/** Reports the dashboard prepares ahead give way to open views. Every read stops when the browser drops its request. */
+function scanPriority(request: FastifyRequest, reply: FastifyReply): ScanPriority {
+  const dropped = new AbortController();
+  const priority = { background: request.headers["x-repospend-priority"] === "background", signal: dropped.signal };
+  const report = priority.background ? request.headers["x-repospend-report"] : undefined;
+  if (typeof report === "string") {
+    if ((early.get(report) ?? 0) > Date.now()) priority.background = false;
+    early.delete(report);
+    preparing.set(report, priority);
+  }
+  reply.raw.once("close", () => {
+    if (typeof report === "string" && preparing.get(report) === priority) preparing.delete(report);
+    if (!reply.raw.writableEnded) dropped.abort();
+  });
+  return priority;
+}
+
 function fsExists(inputPath: string): boolean {
   return Boolean(inputPath) && path.isAbsolute(inputPath) && fs.existsSync(inputPath);
 }
 
-function readPackageVersion(): string {
+export function readPackageVersion(): string {
   const serverDist = path.dirname(fileURLToPath(import.meta.url));
   const packagePath = path.resolve(serverDist, "../package.json");
   try {
@@ -188,7 +229,7 @@ function readPackageVersion(): string {
 }
 
 export async function startServer(options: ServerOptions = {}) {
-  const port = options.port ?? Number(process.env.REPOSPEND_PORT ?? 2005);
+  const port = options.port ?? dashboardPort();
   const host = options.host ?? "127.0.0.1";
   const candidatePorts = portCandidates(port, options.portFallbackCount ?? 20);
   let lastError: unknown;
@@ -221,7 +262,7 @@ function isAddressInUse(error: unknown): boolean {
 function isProtectedLocalMutation(method: string, url: string): boolean {
   if (method !== "PUT" && method !== "POST" && method !== "DELETE") return false;
   const pathname = routerNormalizedPath(url);
-  return pathname === "/api/capacity" || pathname.startsWith("/api/settings/") || pathname.startsWith("/api/cache/");
+  return pathname === "/api/capacity" || pathname === "/api/reports/opened" || pathname.startsWith("/api/settings/") || pathname.startsWith("/api/cache/");
 }
 
 // DNS-rebinding guard: local data reads are still reachable only to callers presenting a
@@ -316,6 +357,10 @@ function validatePricingBody(body: unknown) {
     if (cacheCreationInputPerMillion !== undefined) modelPricing.cacheCreationInputPerMillion = cacheCreationInputPerMillion;
     if (reasoningOutputPerMillion !== undefined) modelPricing.reasoningOutputPerMillion = reasoningOutputPerMillion;
     if (typeof row.note === "string") modelPricing.note = row.note;
+    if (row.localZero === true) modelPricing.localZero = true;
+    if (modelPricing.localZero && !isLocalZeroPricing(model, modelPricing)) {
+      throw new Error(`A local $0 rate needs a provider/model name for a server you run, and no other rates: ${model}`);
+    }
     validated[model] = modelPricing;
   }
   return validated;
@@ -334,19 +379,6 @@ function validateConfigBody(body: unknown): RepoSpendConfig {
     };
   }
   return config;
-}
-
-function warmCacheFilters(): UsageFilters {
-  const days = 30;
-  const now = new Date();
-  return {
-    from: dateOnly(new Date(now.getTime() - days * 24 * 60 * 60 * 1000)),
-    to: dateOnly(now),
-  };
-}
-
-function dateOnly(value: Date): string {
-  return value.toISOString().slice(0, 10);
 }
 
 function finiteNumber(value: unknown): number | undefined {

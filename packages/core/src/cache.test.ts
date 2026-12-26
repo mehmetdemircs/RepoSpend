@@ -35,6 +35,20 @@ describe("parse cache", () => {
     expect(fs.existsSync(parseCacheRoot())).toBe(true);
   });
 
+  it("keeps one entry per source file and drops what a stopped worker left", () => {
+    const key = (filePath: string, version: string, mtimeMs: number) => ({ version, filePath, size: 1, mtimeMs });
+    const files = () => fs.readdirSync(path.join(parseCacheRoot(), "codex-session"), { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
+    writeJsonCache("codex-session", key("/f/one.jsonl", "v1", 1), "old");
+    writeJsonCache("codex-session", key("/f/two.jsonl", "v1", 1), "other");
+    const one = files().find((entry) => fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8").includes("old"))!;
+    fs.writeFileSync(path.join(one.parentPath, "x.json.1-2.tmp"), "half");
+    writeJsonCache("codex-session", key("/f/one.jsonl", "v1", 2), "grown");
+    writeJsonCache("codex-session", key("/f/one.jsonl", "v2", 2), "new parser");
+    expect(files()).toHaveLength(2);
+    expect(readJsonCache("codex-session", key("/f/one.jsonl", "v2", 2))).toBe("new parser");
+    expect(readJsonCache("codex-session", key("/f/two.jsonl", "v1", 1))).toBe("other");
+  });
+
   it("removes the full RepoSpend cache directory on demand", () => {
     writeJsonCache("codex-session", { file: "three.jsonl", mtimeMs: 1 }, { totalTokens: 7 });
 

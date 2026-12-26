@@ -5,8 +5,8 @@ import { costLabel, currencyCompact } from "./format";
 import { agentRows } from "./agents";
 import { agentFrictionRepos, sessionBadges, sessionConcernSignals, sessionCostOutlierThreshold, sessionCostTotal } from "./selectors";
 import { sessionSearchItem } from "./view-tools";
-import { changedPricingModels, fillDayGaps, nextPricingDraft, freeModelsFromWarnings, pricingFree, pricingMissing } from "./selectors";
-import { compactModelLabel, modelUsageRows, objectsToCsv, pricingEditModel, pricingGapReason, pricingRows, pricingRowNote, readableWarning, repoDailyBreakdown, repoModelBreakdown, sessionDisplayTitle, sessionMatchesSearch, unpricedModelsFromWarnings, usedPricingModels } from "./selectors";
+import { longContextCardLabel, isLocalProvider, pricingRowUsage, localZeroKeysFromWarnings, zeroRateProviders, changedPricingModels, fillDayGaps, nextPricingDraft, freeModelsFromWarnings, pricingFree, pricingMissing } from "./selectors";
+import { compactModelLabel, modelProviderLabel, modelUsageRows, objectsToCsv, pricingEditModel, pricingGapReason, pricingRows, pricingRowNote, readableWarning, repoDailyBreakdown, repoModelBreakdown, sessionDisplayTitle, sessionMatchesSearch, unpricedModelsFromWarnings, usedPricingModels } from "./selectors";
 
 describe("web selectors", () => {
   it("plots repo days from the server's request-time split, not the session start", () => {
@@ -575,4 +575,45 @@ it("edits Gemini Helium aliases and effort variants on the canonical card", () =
   const [row] = pricingRows(draft, [{ id: "gemini-4-helium-medium" }] as never);
   expect(row).toMatchObject({ sourceModel: "gemini-helium", pricing: { inputPerMillion: 1.5 } });
   expect(pricingMissing(row!)).toBe(false);
+});
+
+it("offers local $0 only for the provider that ran the unpriced requests", () => {
+  const slice = { model: "Qwen3-Coder:30b", totalTokens: 10, inputTokens: 10 };
+  const sessions = [{ modelUsage: [{ ...slice, unpricedProviders: ["ollama"] }, slice, { ...slice, provider: "lmstudio", estimatedCostUsd: 0 }] }, { modelUsage: [{ ...slice, unpricedProviders: ["ollama"] }] }] as never;
+  expect([...zeroRateProviders(sessions)]).toEqual([["qwen3-coder:30b", ["ollama"]]]);
+  // A paid rate inherited from the model name is offered too; a local row that already costs $0 is not.
+  expect([...zeroRateProviders([{ modelUsage: [{ ...slice, pricedProviders: ["ollama"], estimatedCostUsd: 0.5 }, { ...slice, model: "b", provider: "ollama", estimatedCostUsd: 0 }, { ...slice, model: "c", estimatedCostUsd: 1 }] }] as never)]).toEqual([["qwen3-coder:30b", ["ollama"]]]);
+  expect(localZeroKeysFromWarnings(["local_zero:ollama/qwen3-coder:30b", "local_zero:ollama/qwen3-coder:30b", "unknown_pricing"])).toEqual(["ollama/qwen3-coder:30b"]);
+});
+
+it("names each long-context card's own threshold", () => {
+  const rules = [["gpt-5.6-luna-long-context", 272_000], ["claude-sonnet-4-5-long-context", 200_000], ["claude-haiku-5-5-long-context", 100_000], ["gpt-5.6-luna-long-context", 200_000]].map(([longContextModel, thresholdInputTokens]) => ({ baseModel: "x", longContextModel, thresholdInputTokens })) as never;
+  expect(["gpt-5.6-luna", "claude-sonnet-4-5", "claude-haiku-5-5", "own"].map((model) => longContextCardLabel(`${model}-long-context`, rules).replace("Rate card for ", "")))
+    .toEqual(["requests above 272K input tokens", "requests above 200K input tokens", "requests above 100K input tokens", "long requests"]);
+});
+
+it("suggests $0 only for servers people run themselves", () => {
+  expect(["ollama", "lmstudio", "llama.cpp", "vllm"].every(isLocalProvider)).toBe(true);
+  expect(["deepseek", "groq", "xai", "azure", "amazon-bedrock", "google-vertex", "ollama-cloud", "acme", "openai"].filter(isLocalProvider)).toEqual([]);
+});
+
+it("counts sessions for a local $0 row and never shows a made-up zero", () => {
+  const key = "ollama/qwen3-coder:30b";
+  const usage = (model: string, used: string[]) => pricingRowUsage(model, new Set(used), [{ id: "gpt-6-luna", sessionCount: 3 }], [{ warnings: [`local_zero:${key}`] }, { warnings: [`local_zero:${key}`, "x"] }, { warnings: [] }]);
+  expect(usage(key, [key])).toBe("2 sessions in current scan");
+  expect(usage("gpt-6-luna", ["gpt-6-luna"])).toBe("3 sessions in current scan");
+  expect(usage("vllm/qwen", ["vllm/qwen"])).toBe("Used in current scan");
+  expect(usage("deepseek/deepseek-chat", [])).toBe("Applies to deepseek requests only");
+  expect(usage("gpt-5", [])).toBe("Unused in current scan");
+});
+
+it("labels sessions that only ran local commands without calling their tokens unknown", () => {
+  const session = { warnings: ["claude_local_commands_only"], totalTokens: 0, estimatedCostUsd: 0 } as never;
+  expect(sessionBadges(session)).toContain("Local commands only");
+  expect(sessionBadges(session).join()).not.toMatch(/unknown tokens/i);
+  expect(readableWarning("claude_local_commands_only")).toContain("no tokens and costs $0");
+});
+
+it("labels Copilot's own MAI Code models instead of calling them custom", () => {
+  expect(["mai-code-2-flash", "claude-opus-5-6", "qwen3-coder:30b"].map(modelProviderLabel)).toEqual(["GitHub Copilot", "Claude", "Custom"]);
 });

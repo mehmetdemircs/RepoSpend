@@ -1,4 +1,7 @@
-import { attachSignals } from "../efficiency.js";
+import { readJsonCache, writeJsonCache } from "../cache.js";
+import { countParseIssues, maxLineBytes } from "./parse-issues.js";
+import { errorMessage } from "./request-session.js";
+import { attachSignals, claudeSignalRecord, fingerprintClaudeSignals } from "../efficiency.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,6 +21,8 @@ interface ClaudeRecord {
   sessionId?: unknown;
   uuid?: unknown;
   parentUuid?: unknown;
+  subtype?: unknown;
+  content?: unknown;
   aiTitle?: unknown;
   message?: unknown;
   toolUseResult?: unknown;
@@ -43,6 +48,8 @@ interface ClaudeUsageEvent {
   timestamp: string | undefined;
   model: string | undefined;
   usage: Record<string, unknown>;
+  /** Its time, or that of its neighbour in the transcript. */
+  anchor?: string | undefined;
 }
 
 interface ClaudeSessionBreakdown extends ClaudeTokenTotals {
@@ -72,6 +79,9 @@ interface ClaudeSessionBreakdown extends ClaudeTokenTotals {
   serviceTiers: string[];
   serviceSpeeds: string[];
   syntheticZeroUsageCount: number;
+  localCommandsOnly: boolean;
+  /** The transcript spans several days or models, also when another transcript holds some of the same messages. */
+  spansActivity?: boolean;
 }
 
 export interface ClaudeAdapterOptions {
@@ -116,8 +126,25 @@ interface ClaudeSessionFile {
   projectsPath: string;
 }
 
+/**
+ * One parsed file before usage is deduplicated across files. This is what the parse cache stores, so it holds no text a
+ * person or tool wrote: tool arguments are fingerprints, and prompt previews and the title are positions in the source.
+ */
+interface ClaudeTranscript {
+  breakdown: ClaudeSessionBreakdown;
+  usages: Array<{ timestamp?: string | undefined; model?: string | undefined; dedupKey?: string | undefined; usage: Record<string, unknown> }>;
+  signalRecords: unknown[];
+  previews: LinePosition[];
+  title?: LinePosition | undefined;
+}
+
+interface LinePosition {
+  offset: number;
+  length: number;
+}
+
 interface ClaudeUsageSelection {
-  parsed: Map<string, ReturnType<typeof parseJsonLines>>;
+  transcripts: Map<string, ClaudeTranscript>;
   signalIds: Set<string>;
   usageByOccurrence: Map<string, Record<string, unknown>>;
 }
@@ -149,11 +176,9 @@ export function scanClaude(options: ClaudeAdapterOptions): ClaudeScanResult {
       session.id += `:${createHash("sha256").update(session.sourcePath).digest("hex").slice(0, 12)}`;
     }
   }
-  const serviceTierSummary = summarizeServiceTiers(sessions.map((session) => session.serviceTier), "Claude session usage");
+  const serviceTierSummary = claudeServiceTier(sessions);
   const historyEntryCount = countHistoryEntries(historyPath);
-  const parseFailureCount = sessions.filter((session) => session.parseStatus === "failed" || (session.parseErrors?.length ?? 0) > 0).length;
-  const unreadableFileCount = sessions.filter((session) => session.parseErrors?.some((error) => error.startsWith("unable_to_read_session_file:"))).length;
-  const malformedFileCount = sessions.filter((session) => session.parseErrors?.some((error) => error.startsWith("jsonl_line_"))).length;
+  const parseIssues = { malformedFileCount: 0, ...countParseIssues("claude", sessions)! };
   const projectsPath = path.join(claudeHome, "projects");
 
   if (!discovery.projectsPaths.some((candidate) => fs.existsSync(candidate))) {
@@ -182,9 +207,7 @@ export function scanClaude(options: ClaudeAdapterOptions): ClaudeScanResult {
       sessionFileCount: discovery.files.length,
       projectDirCount: discovery.projectDirs.size,
       sessionsImported: sessions.length,
-      parseFailureCount,
-      unreadableFileCount,
-      malformedFileCount,
+      ...parseIssues,
       historyEntryCount,
       ...serviceTierSummary,
       lastScannedAt: new Date().toISOString(),
@@ -231,7 +254,7 @@ function collectProjectFiles(projectsPath: string, files: ClaudeSessionFile[], p
       projectDirs.add(projectDir);
       walk(projectDir, 5, (filePath) => {
         if (filePath.endsWith(".jsonl")) files.push({ filePath, projectDir, projectsPath });
-      });
+      }, warnings);
     }
   } catch (error) {
     warnings.push(`Unable to read Claude Code projects at ${projectsPath}: ${errorMessage(error)}`);
@@ -240,29 +263,33 @@ function collectProjectFiles(projectsPath: string, files: ClaudeSessionFile[], p
 
 function collectDesktopSessionFiles(root: string, files: ClaudeSessionFile[], projectDirs: Set<string>, warnings: string[]): void {
   if (!fs.existsSync(root)) return;
-  try {
-    walk(root, 8, (filePath) => {
-      if (!filePath.endsWith(".jsonl")) return;
-      const parts = filePath.split(path.sep);
-      const projectsIndex = parts.lastIndexOf("projects");
-      const hasProjectSegment = projectsIndex >= 0 && projectsIndex < parts.length - 2;
-      const projectsPath = hasProjectSegment ? parts.slice(0, projectsIndex + 1).join(path.sep) || path.sep : root;
-      const projectDir = hasProjectSegment ? parts.slice(0, projectsIndex + 2).join(path.sep) || path.sep : path.dirname(filePath);
-      projectDirs.add(projectDir);
-      files.push({ filePath, projectDir, projectsPath });
-    });
-  } catch (error) {
-    warnings.push(`Unable to read Claude Code desktop sessions at ${root}: ${errorMessage(error)}`);
-  }
+  walk(root, 8, (filePath) => {
+    if (!filePath.endsWith(".jsonl")) return;
+    const parts = filePath.split(path.sep);
+    const projectsIndex = parts.lastIndexOf("projects");
+    const hasProjectSegment = projectsIndex >= 0 && projectsIndex < parts.length - 2;
+    const projectsPath = hasProjectSegment ? parts.slice(0, projectsIndex + 1).join(path.sep) || path.sep : root;
+    const projectDir = hasProjectSegment ? parts.slice(0, projectsIndex + 2).join(path.sep) || path.sep : path.dirname(filePath);
+    projectDirs.add(projectDir);
+    files.push({ filePath, projectDir, projectsPath });
+  }, warnings);
 }
 
-function walk(root: string, maxDepth: number, onFile: (path: string) => void, depth = 0): void {
+function walk(root: string, maxDepth: number, onFile: (path: string) => void, warnings: string[], depth = 0): void {
   if (depth > maxDepth) return;
-  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    // One unreadable folder must not hide the sessions next to it.
+    warnings.push(`Unable to read Claude Code folder ${root}: ${errorMessage(error)}`);
+    return;
+  }
+  for (const entry of entries) {
     if (entry.name === "node_modules" || entry.name === ".git") continue;
     const fullPath = path.join(root, entry.name);
     if (entry.isDirectory()) {
-      walk(fullPath, maxDepth, onFile, depth + 1);
+      walk(fullPath, maxDepth, onFile, warnings, depth + 1);
     } else if (entry.isFile()) {
       onFile(fullPath);
     }
@@ -323,7 +350,7 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
     estimatedCostUsd: undefined,
     messageCount: breakdown.messageCount,
     rawTokenTotal: hasTokenBreakdown ? breakdown.totalTokens : undefined,
-    warnings: hasTokenBreakdown ? warnings : [...warnings, "missing_token_breakdown"],
+    warnings: hasTokenBreakdown ? warnings : [...warnings, breakdown.localCommandsOnly ? "claude_local_commands_only" : "missing_token_breakdown"],
     durationMs: durationMs(breakdown.startedAt, breakdown.endedAt),
     rawEventCount: breakdown.rawEventCount,
     parseStatus: breakdown.parseStatus,
@@ -390,12 +417,13 @@ function claudeBreakdownToUsage(file: ClaudeSessionFile, index: number, options:
   const estimate = hasTokenBreakdown ? priceRequests(requests, options.pricing) : undefined;
   return {
     ...usage,
-    estimatedCostUsd: estimate?.costUsd,
+    // No model request ran, so $0 is known rather than assumed.
+    estimatedCostUsd: breakdown.localCommandsOnly ? 0 : estimate?.costUsd,
     unpricedTokens: estimate?.unpricedTokens,
     pricingRequests: hasTokenBreakdown ? requests : undefined,
     // Day/model segments are usually single-model; slices only add information when fast mode or models mix.
     modelUsage: estimate?.modelUsage && estimate.modelUsage.length > 1 ? estimate.modelUsage : undefined,
-    warnings: [...new Set([...usage.warnings, ...(estimate ? pricingNotes(estimate) : ["unknown_pricing"])])],
+    warnings: [...new Set([...usage.warnings, ...(estimate ? pricingNotes(estimate) : breakdown.localCommandsOnly ? [] : ["unknown_pricing"])])],
   };
 }
 
@@ -404,28 +432,185 @@ function inferClaudeEntrypointFromPath(filePath: string): string | undefined {
 }
 
 function readClaudeBreakdown(filePath: string, usageSelection: ClaudeUsageSelection): ClaudeSessionBreakdown {
-  const breakdown = emptyBreakdown();
   try {
-    const parse = usageSelection.parsed.get(filePath) ?? parseJsonLines(fs.readFileSync(filePath, "utf8"));
-    usageSelection.parsed.delete(filePath);
-    breakdown.rawEventCount = parse.records.length;
-    breakdown.parseErrors = parse.errors;
-    breakdown.parseStatus = parse.errors.length ? (parse.records.length ? "partial" : "failed") : "ok";
-    for (const [recordIndex, record] of parse.records.entries()) {
-      applyClaudeRecord(breakdown, record, usageSelection, occurrenceKey(filePath, recordIndex));
+    const transcript = usageSelection.transcripts.get(filePath) ?? readClaudeTranscript(filePath);
+    const { breakdown, usages, signalRecords } = transcript;
+    usageSelection.transcripts.delete(filePath);
+    readPreviews(filePath, transcript);
+    // Which copied messages count here depends on the other files in the scan. Session IDs must not, so days and models
+    // come from this transcript alone, taking each repeated message once.
+    const seen = new Set<string>();
+    const own = [...usages.entries()].filter(([, { dedupKey }]) => !dedupKey || (!seen.has(dedupKey) && seen.add(dedupKey)));
+    const anchors = inferredEventAnchors(own.map(([, usage]) => usage));
+    breakdown.spansActivity = new Set(own.map(([, { model }], position) => activityKey(anchors[position], model))).size > 1;
+    for (const [position, [index, { timestamp, model }]] of own.entries()) {
+      const usage = usageSelection.usageByOccurrence.get(occurrenceKey(filePath, index));
+      if (!usage) continue;
+      applyUsage(breakdown, usage);
+      breakdown.usageEvents.push({ ordinal: breakdown.usageEvents.length, timestamp, model, usage, anchor: anchors[position] });
     }
-    attachSignals(parse.records,breakdown.usageEvents,breakdown.cwd ?? "",true,usageSelection.signalIds);
+    attachSignals(signalRecords, breakdown.usageEvents, breakdown.cwd ?? "", true, usageSelection.signalIds);
     breakdown.totalTokens = breakdown.inputTokens + breakdown.outputTokens;
+    return breakdown;
   } catch (error) {
     const message = `unable_to_read_session_file:${errorMessage(error)}`;
-    breakdown.parseStatus = "failed";
-    breakdown.parseErrors.push(message);
-    breakdown.warnings.push(message);
+    return { ...emptyBreakdown(), parseStatus: "failed", parseErrors: [message], warnings: [message] };
   }
-  return breakdown;
 }
 
-function applyClaudeRecord(breakdown: ClaudeSessionBreakdown, record: ClaudeRecord, usageSelection: ClaudeUsageSelection, usageOccurrenceKey: string): void {
+const claudeTranscriptCacheVersion = "claude-transcript-v2";
+
+/** Parsed once per file change. The entry is replaced when the file grows, so the cache holds one per transcript. */
+function readClaudeTranscript(filePath: string): ClaudeTranscript {
+  const { size, mtimeMs } = fs.statSync(filePath);
+  const cacheKey = { version: claudeTranscriptCacheVersion, filePath: path.resolve(filePath) };
+  const cached = readJsonCache<{ size: number; mtimeMs: number; transcript: ClaudeTranscript }>("claude-session", cacheKey);
+  if (cached?.size === size && cached.mtimeMs === mtimeMs) return cached.transcript;
+  const transcript = parseClaudeTranscript(filePath);
+  writeJsonCache("claude-session", cacheKey, { size, mtimeMs, transcript });
+  return transcript;
+}
+
+/** Fill in the title and prompt previews from the transcript itself. */
+function readPreviews(filePath: string, { breakdown, previews, title }: ClaudeTranscript): void {
+  if (!previews.length && !title) return;
+  try {
+    const file = fs.openSync(filePath, "r");
+    try {
+      const recordAt = ({ offset, length }: LinePosition) => {
+        const line = Buffer.alloc(length);
+        fs.readSync(file, line, 0, length, offset);
+        return firstObject(JSON.parse(line.toString("utf8").trim())) as ClaudeRecord | undefined;
+      };
+      if (title) breakdown.title = stringValue(recordAt(title)?.aiTitle);
+      for (const position of previews) {
+        const item = promptPreview(recordAt(position));
+        if (item) breakdown.promptTimeline.push(item);
+      }
+    } finally {
+      fs.closeSync(file);
+    }
+  } catch {
+    // The file changed or went away during this scan. Its usage stands, and the next scan reads it again.
+  }
+}
+
+function parseClaudeTranscript(filePath: string): ClaudeTranscript {
+  const breakdown = emptyBreakdown();
+  const usages: ClaudeTranscript["usages"] = [];
+  const signalRecords: unknown[] = [];
+  const previews: LinePosition[] = [];
+  let title: LinePosition | undefined;
+  const commands = localCommandCheck();
+  for (const { line, lineNumber, offset, length } of readLines(filePath)) {
+    if (line === undefined) {
+      breakdown.parseErrors.push(`jsonl_line_${lineNumber}:line is larger than 256 MB`);
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      // The parser's own message quotes the line, which can hold anything.
+      breakdown.parseErrors.push(`jsonl_line_${lineNumber}:invalid_json`);
+      continue;
+    }
+    const record = firstObject(parsed) as ClaudeRecord | undefined;
+    if (!record) {
+      breakdown.parseErrors.push(`jsonl_line_${lineNumber}:not_a_record`);
+      continue;
+    }
+    breakdown.rawEventCount += 1;
+    commands.add(record);
+    applyClaudeRecord(breakdown, usages, record);
+    if (!title && stringValue(record.aiTitle)) title = { offset, length };
+    if (previews.length < 80 && promptPreview(record)) previews.push({ offset, length });
+    const signal = claudeSignalRecord(record);
+    if (signal) signalRecords.push(signal);
+  }
+  breakdown.parseStatus = breakdown.parseErrors.length ? (breakdown.rawEventCount ? "partial" : "failed") : "ok";
+  breakdown.localCommandsOnly = !breakdown.parseErrors.length && commands.only();
+  // Signals attach to usage events only.
+  return { breakdown, usages, signalRecords: usages.length ? fingerprintClaudeSignals(signalRecords, breakdown.cwd ?? "") : [], previews, title };
+}
+
+/** Non-empty lines, read in pieces so a long transcript is never held as one string. A line over the limit is skipped and has no text. */
+function* readLines(filePath: string): Generator<LinePosition & { line: string | undefined; lineNumber: number }> {
+  const file = fs.openSync(filePath, "r");
+  try {
+    let pending: Buffer[] = [];
+    let pendingBytes = 0;
+    let lineNumber = 0;
+    let offset = 0;
+    const finish = (part: Buffer) => {
+      lineNumber += 1;
+      const length = pendingBytes + part.length;
+      const line = length > maxLineBytes ? undefined : (pending.length ? Buffer.concat([...pending, part]) : part).toString("utf8").trim();
+      const next = { line, lineNumber, offset, length };
+      offset += length + 1;
+      pending = [];
+      pendingBytes = 0;
+      return next;
+    };
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(1024 * 1024);
+      const size = fs.readSync(file, chunk);
+      if (!size) break;
+      let start = 0;
+      for (let end = chunk.subarray(0, size).indexOf(10); end >= 0; end = chunk.subarray(0, size).indexOf(10, start)) {
+        const next = finish(chunk.subarray(start, end));
+        if (next.line !== "") yield next;
+        start = end + 1;
+      }
+      if (start < size) {
+        pendingBytes += size - start;
+        if (pendingBytes > maxLineBytes) pending = [];
+        else pending.push(chunk.subarray(start, size));
+      }
+    }
+    const last = finish(Buffer.alloc(0));
+    if (last.line !== "") yield last;
+  } finally {
+    fs.closeSync(file);
+  }
+}
+
+// Bookkeeping that says nothing about a model request. Anything unlisted leaves the session a usage gap.
+// `api-request-route` only names the configured provider: Claude Code writes it on opening a session, before any command runs.
+const neutralClaudeRecords = new Set(["attachment", "cost-state", "data-flow-records", "last-prompt", "queue-operation", "session-owner", "mode", "permission-mode", "file-history-snapshot", "api-request-route", "atis-latch", "derived-from", "summary", "custom-title", "ai-title"]);
+const localCommandTags = /<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?<\/\1>/g;
+
+/** True only when every local command in the transcript finished with its own output, and nothing that reached, or tried to reach, a model. */
+function localCommandCheck(): { add: (record: ClaudeRecord) => void; only: () => boolean } {
+  let finished = false;
+  let running = false;
+  let other = false;
+  return {
+    add: (record) => {
+      const type = stringValue(record.type) ?? "";
+      if (other || neutralClaudeRecords.has(type)) return;
+      const content = type === "user" ? firstObject(record.message)?.content : type === "system" && record.subtype === "local_command" ? record.content : undefined;
+      const texts = Array.isArray(content) ? content.map((part) => firstObject(part)?.type === "text" ? stringValue(firstObject(part)?.text) : undefined) : [stringValue(content)];
+      if (!texts.length || texts.some((text) => text === undefined || !text.trim() || text.replace(localCommandTags, "").trim())) {
+        other = true;
+        return;
+      }
+      for (const [, tag] of texts.join("\n").matchAll(localCommandTags)) {
+        if (tag === "command-name") {
+          if (running) other = true;
+          running = true;
+        } else if (tag!.startsWith("local-command-std")) {
+          if (!running && !finished) other = true;
+          running = false;
+          finished = true;
+        }
+      }
+    },
+    only: () => finished && !running && !other,
+  };
+}
+
+function applyClaudeRecord(breakdown: ClaudeSessionBreakdown, usages: ClaudeTranscript["usages"], record: ClaudeRecord): void {
   const timestamp = dateValue(record.timestamp);
   if (timestamp) {
     breakdown.startedAt = minDate(breakdown.startedAt, timestamp);
@@ -436,7 +621,6 @@ function applyClaudeRecord(breakdown: ClaudeSessionBreakdown, record: ClaudeReco
   breakdown.gitBranch ??= stringValue(record.gitBranch);
   breakdown.entrypoint ??= stringValue(record.entrypoint);
   breakdown.version ??= stringValue(record.version);
-  breakdown.title ??= stringValue(record.aiTitle);
 
   const message = firstObject(record.message);
   const role = stringValue(message?.role) ?? stringValue(record.type);
@@ -445,18 +629,13 @@ function applyClaudeRecord(breakdown: ClaudeSessionBreakdown, record: ClaudeReco
   if (role === "user" || role === "assistant") breakdown.messageCount += 1;
 
   if (message) {
-    applyPromptTimeline(breakdown, role, message.content, timestamp);
     const usage = firstObject(message.usage);
     const usageTokens = usage ? usageTotal(usage) : 0;
     const rawModel = stringValue(message.model);
     if (rawModel === "<synthetic>" && usage && usageTokens === 0) breakdown.syntheticZeroUsageCount += 1;
     const model = normalizeClaudeModel(message.model);
     if (model && (usageTokens > 0 || !breakdown.model)) breakdown.model = model;
-    const selectedUsage = usageTokens > 0 ? usageSelection.usageByOccurrence.get(usageOccurrenceKey) : undefined;
-    if (selectedUsage) {
-      applyUsage(breakdown, selectedUsage);
-      breakdown.usageEvents.push({ ordinal: breakdown.usageEvents.length, timestamp, model, usage: selectedUsage });
-    }
+    if (usage && usageTokens > 0) usages.push({ timestamp, model, dedupKey: usageDedupKey(record, message), usage: cloneUsage(usage) });
     applyContentSignals(breakdown, message.content);
   }
 
@@ -467,30 +646,23 @@ function selectClaudeUsageOccurrences(files: ClaudeSessionFile[]): ClaudeUsageSe
   const usageByOccurrence = new Map<string, Record<string, unknown>>();
   const selectedByDedupKey = new Map<string, { occurrence: string; usage: Record<string, unknown> }>();
 
-  // Reuse a bounded set within this scan only. Deduplication still runs across all files.
-  const parsed: ClaudeUsageSelection["parsed"] = new Map();
-  let remainingBytes = 48 * 1024 * 1024;
-  for (const file of files) {
-    let parse: ReturnType<typeof parseJsonLines>;
+  // Keep a bounded set for the second pass; the rest is read again from the parse cache.
+  const transcripts: ClaudeUsageSelection["transcripts"] = new Map();
+  let remainingRecords = 200_000;
+  for (const { filePath } of files) {
+    let transcript: ClaudeTranscript;
     try {
-      const text = fs.readFileSync(file.filePath, "utf8");
-      parse = parseJsonLines(text);
-      const size = Buffer.byteLength(text);
-      if (size <= remainingBytes) {
-        parsed.set(file.filePath, parse);
-        remainingBytes -= size;
-      }
+      transcript = readClaudeTranscript(filePath);
     } catch {
       continue;
     }
+    if (transcript.signalRecords.length <= remainingRecords) {
+      transcripts.set(filePath, transcript);
+      remainingRecords -= transcript.signalRecords.length;
+    }
 
-    for (const [recordIndex, record] of parse.records.entries()) {
-      const message = firstObject(record.message);
-      const usage = firstObject(message?.usage);
-      if (!message || !usage || usageTotal(usage) <= 0) continue;
-
-      const occurrence = occurrenceKey(file.filePath, recordIndex);
-      const dedupKey = usageDedupKey(record, message);
+    for (const [index, { dedupKey, usage }] of transcript.usages.entries()) {
+      const occurrence = occurrenceKey(filePath, index);
       if (!dedupKey) {
         usageByOccurrence.set(occurrence, usage);
         continue;
@@ -509,7 +681,7 @@ function selectClaudeUsageOccurrences(files: ClaudeSessionFile[]): ClaudeUsageSe
     usageByOccurrence.set(selected.occurrence, selected.usage);
   }
 
-  return { parsed, usageByOccurrence, signalIds:new Set() };
+  return { transcripts, usageByOccurrence, signalIds:new Set() };
 }
 
 function usageDedupKey(record: ClaudeRecord, message: Record<string, unknown>): string | undefined {
@@ -519,8 +691,8 @@ function usageDedupKey(record: ClaudeRecord, message: Record<string, unknown>): 
   return `${requestId}:${messageId}`;
 }
 
-function occurrenceKey(filePath: string, recordIndex: number): string {
-  return `${path.resolve(filePath)}:${recordIndex}`;
+function occurrenceKey(filePath: string, usageIndex: number): string {
+  return `${path.resolve(filePath)}:${usageIndex}`;
 }
 
 function hasInputTokenCount(usage: Record<string, unknown>): boolean {
@@ -528,6 +700,7 @@ function hasInputTokenCount(usage: Record<string, unknown>): boolean {
   return (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) && Number.isFinite(Number(value)) && Number(value) >= 0;
 }
 
+/** Only the usage fields that pricing reads. */
 function cloneUsage(usage: Record<string, unknown>): Record<string, unknown> {
   const cacheCreation = firstObject(usage.cache_creation);
   return {
@@ -583,15 +756,13 @@ function applyUsage(breakdown: ClaudeSessionBreakdown, usage: Record<string, unk
 
 function segmentClaudeBreakdownByDayAndModel(breakdown: ClaudeSessionBreakdown): Array<{ breakdown: ClaudeSessionBreakdown; suffix: string }> {
   const events = breakdown.usageEvents;
-  const anchors = inferredEventAnchors(events);
-  const keys = new Set(events.map((event, index) => `${dateKey(anchors[index])}\0${event.model ?? ""}`));
-  if (keys.size <= 1) return [{ breakdown, suffix: "" }];
+  if (!breakdown.spansActivity || !events.length) return [{ breakdown, suffix: "" }];
 
   const groups = new Map<string, { day: string; model: string | undefined; events: ClaudeUsageEvent[]; anchors: string[] }>();
-  for (const [index, event] of events.entries()) {
-    const anchor = anchors[index];
+  for (const event of events) {
+    const { anchor } = event;
     const day = dateKey(anchor);
-    const key = `${day}\0${event.model ?? ""}`;
+    const key = activityKey(anchor, event.model);
     const existing = groups.get(key) ?? { day, model: event.model, events: [], anchors: [] };
     existing.events.push(event);
     if (anchor) existing.anchors.push(anchor);
@@ -639,12 +810,16 @@ function cloneBreakdownMetadata(breakdown: ClaudeSessionBreakdown): ClaudeSessio
  * Untimed usage events keep their place in the transcript: they inherit the day of the nearest
  * preceding timed event (or the next one when none precede) so splitting never drops their tokens.
  */
-function inferredEventAnchors(events: ClaudeUsageEvent[]): Array<string | undefined> {
+function inferredEventAnchors(events: Array<{ timestamp?: string | undefined }>): Array<string | undefined> {
   let anchor = events.find((event) => event.timestamp)?.timestamp;
   return events.map((event) => {
     if (event.timestamp) anchor = event.timestamp;
     return anchor;
   });
+}
+
+function activityKey(anchor: string | undefined, model: string | undefined): string {
+  return `${dateKey(anchor)}\0${model ?? ""}`;
 }
 
 function dateKey(timestamp: string | undefined): string {
@@ -670,26 +845,6 @@ function applyContentSignals(breakdown: ClaudeSessionBreakdown, content: unknown
     if (name === "read") breakdown.fileReadCount += 1;
     if (["edit", "multiedit", "write", "notebookedit"].includes(name)) breakdown.fileEditCount += 1;
   }
-}
-
-function parseJsonLines(text: string): { records: ClaudeRecord[]; errors: string[] } {
-  const records: ClaudeRecord[] = [];
-  const errors: string[] = [];
-  text
-    .split(/\r?\n/)
-    .map((line, index) => ({ line: line.trim(), index }))
-    .filter(({ line }) => Boolean(line))
-    .forEach(({ line, index }) => {
-      try {
-        const parsed = JSON.parse(line) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          records.push(parsed as ClaudeRecord);
-        }
-      } catch (error) {
-        errors.push(`jsonl_line_${index + 1}:${errorMessage(error)}`);
-      }
-    });
-  return { records, errors };
 }
 
 function emptyBreakdown(): ClaudeSessionBreakdown {
@@ -728,7 +883,13 @@ function emptyBreakdown(): ClaudeSessionBreakdown {
     serviceTiers: [],
     serviceSpeeds: [],
     syntheticZeroUsageCount: 0,
+    localCommandsOnly: false,
   };
+}
+
+/** The tier these Claude sessions recorded, "mixed" when they differ. It follows from the sessions alone, so a narrower window can state its own. */
+export function claudeServiceTier(sessions: Pick<NormalizedUsage, "sourceClient" | "serviceTier">[]) {
+  return summarizeServiceTiers(sessions.filter((session) => session.sourceClient === "claude").map((session) => session.serviceTier), "Claude session usage");
 }
 
 function summarizeClaudeServiceTier(serviceTiers: string[], speeds: string[]): { serviceTier?: string; serviceTierSource?: "session_usage"; serviceTierConfidence?: "high"; serviceTierDetail?: string } {
@@ -770,15 +931,11 @@ function pushUnique(target: string[], value: string | undefined): void {
   if (value && !target.includes(value)) target.push(value);
 }
 
-function applyPromptTimeline(breakdown: ClaudeSessionBreakdown, role: string | undefined, content: unknown, timestamp: string | undefined): void {
-  if (breakdown.promptTimeline.length >= 80 || (role !== "user" && role !== "assistant")) return;
-  const text = extractClaudeMessageText(content);
-  if (!text) return;
-  breakdown.promptTimeline.push({
-    role,
-    text: normalizeTimelineText(text),
-    timestamp,
-  });
+function promptPreview(record: ClaudeRecord | undefined): PromptTimelineItem | undefined {
+  const message = firstObject(record?.message);
+  const role = stringValue(message?.role) ?? stringValue(record?.type);
+  const text = message && (role === "user" || role === "assistant") ? extractClaudeMessageText(message.content) : undefined;
+  return text && (role === "user" || role === "assistant") ? { role, text: normalizeTimelineText(text), timestamp: dateValue(record?.timestamp) } : undefined;
 }
 
 function extractClaudeMessageText(content: unknown): string | undefined {
@@ -927,10 +1084,6 @@ function looksFailedToolResult(value: unknown): boolean {
   if (exitCode !== 0) return true;
   const status = stringValue(object.status)?.toLowerCase();
   return status === "failed" || status === "error";
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function safeMtimeMs(filePath: string): number {

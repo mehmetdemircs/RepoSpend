@@ -21,6 +21,18 @@ describe("server local mutation guard", () => {
     fs.rmSync(repospendHome, { recursive: true, force: true });
   });
 
+  it("saves a local $0 rate only for one provider's model with no other rates", async () => {
+    const app = createServer({ serveWeb: false });
+    const save = (model: string, row: object) => app.inject({ method: "PUT", url: "/api/settings/pricing", headers: { host: "localhost:2005", origin: "http://localhost:2005", "content-type": "application/json" }, payload: JSON.stringify({ models: { [model]: row } }) });
+    const zero = { inputPerMillion: 0, outputPerMillion: 0, localZero: true };
+    const saved = await save("ollama/qwen3-coder:30b", zero);
+    const statuses = [(await save("qwen3-coder:30b", zero)).statusCode, (await save("openai/gpt-x", zero)).statusCode, (await save("ollama/qwen3-coder:30b", { ...zero, inputPerMillion: 1 })).statusCode];
+    await app.close();
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect(saved.json().models["ollama/qwen3-coder:30b"]).toMatchObject({ localZero: true });
+    for (const status of statuses) expect(status).toBeGreaterThanOrEqual(400);
+  });
+
   it("blocks mutating settings routes from non-local hosts", async () => {
     const app = createServer({ serveWeb: false });
     const response = await app.inject({
@@ -121,6 +133,16 @@ describe("server local read guard", () => {
     await app.close();
 
     expect(response.statusCode).toBe(403);
+  });
+
+  it("accepts an opened prepared report from this dashboard only", async () => {
+    const app = createServer({ serveWeb: false });
+    const opened = (headers: Record<string, string>) => app.inject({ method: "POST", url: "/api/reports/opened", headers: { "x-repospend-report": "gone", ...headers } });
+    // One that finished meanwhile is not an error.
+    expect((await opened({ host: "localhost:2005", origin: "http://localhost:2005" })).statusCode).toBe(204);
+    expect((await opened({ host: "localhost:2005", origin: "https://example.com" })).statusCode).toBe(403);
+    expect((await opened({ host: "example.com" })).statusCode).toBe(403);
+    await app.close();
   });
 
   it.each(["localhost:2005", "127.0.0.1:2005", "[::1]:2005"])("allows /api/dashboard from local Host %s", async (host) => {

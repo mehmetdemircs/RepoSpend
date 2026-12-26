@@ -57,6 +57,7 @@ export function efficiency(
     const evidence = {id:session.id,repo:session.repoName,client:session.sourceClient,large:0,errors:0,repeats:0,drops:0};
     let prev: PricingRequest | undefined;
     for (const request of session.pricingRequests ?? []) {
+      if (request.aggregate) continue;
       const s = request.signals;
       const model = request.model ?? "Unknown";
       const effort = request.effort ?? s?.effort ?? "Unknown";

@@ -1,4 +1,4 @@
-import { requestTokens, type PricingRequest, type SessionModelUsage } from "@repospend/types";
+import { requestTokens, separateProvider, type PricingRequest, type SessionModelUsage } from "@repospend/types";
 import { calculateRequestCosts, type PricingTable } from "../pricing.js";
 
 export interface PricedRequests {
@@ -54,6 +54,11 @@ export function buildSessionModelUsage(requests: PricingRequest[], requestCosts:
     const requestCost = requestCosts[index];
     if (requestCost !== undefined) entry.estimatedCostUsd = Number(((entry.estimatedCostUsd ?? 0) + requestCost).toFixed(6));
     else if (tokens > 0) entry.unpricedTokens = (entry.unpricedTokens ?? 0) + tokens;
+    const provider = separateProvider(request.provider);
+    if (provider && requestCost === undefined && tokens > 0) entry.unpricedProviders = [...new Set([...(entry.unpricedProviders ?? []), provider])];
+    if (provider && requestCost) entry.pricedProviders = [...new Set([...(entry.pricedProviders ?? []), provider])];
+    if (entry.requestCount === 1) entry.provider = provider;
+    else if (entry.provider !== provider) entry.provider = undefined;
     groups.set(request.model, entry);
   });
   return [...groups.values()];

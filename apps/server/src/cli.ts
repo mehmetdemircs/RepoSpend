@@ -3,43 +3,45 @@ import { spawn } from "node:child_process";
 import { groupByModel, groupByRepo, groupBySourceApp, toCsv, toJson } from "@repospend/core";
 import { pricingInfo } from "@repospend/core";
 import { overduePricingNotices } from "@repospend/types";
-import { readDashboardData } from "./data.js";
-import { parseCliDashboardOptions, parseCliDateFilters, parseCliFilters, valueAfter } from "./cli-options.js";
-import { startServer } from "./server.js";
+import { readDashboardData, withLocalData } from "./data.js";
+import { dashboardPort, parseCliOptions } from "./cli-options.js";
+import { readPackageVersion, startServer } from "./server.js";
 
 const [command = "serve", ...args] = process.argv.slice(2);
+// Exit normally on a signal, so a scan that is still running removes its temporary database copies.
+for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]] as const) process.once(signal, () => process.exit(code));
 
 try {
-  if (command === "--help" || command === "-h" || command === "help") {
+  if (command === "help" || [command, ...args].some((arg) => arg === "--help" || arg === "-h")) {
     printHelp();
+  } else if (command === "--version" || command === "-v" || command === "version") {
+    console.log(readPackageVersion());
   } else if (command === "serve" || command === "demo") {
+    if (args.length) throw new Error(`repospend ${command} takes no options, but got "${args.join(" ")}". Set REPOSPEND_PORT to change the port.`);
     if (command === "demo") process.env.REPOSPEND_DEMO_DATA = "lotr";
-    const requestedPort = Number(process.env.REPOSPEND_PORT ?? 2005);
+    const requestedPort = dashboardPort();
     const { url, port } = await startServer({ port: requestedPort, serveWeb: true });
     if (port !== requestedPort) console.log(`Port ${requestedPort} is already in use; using ${port} instead.`);
     console.log(`RepoSpend dashboard: ${url}`);
     openBrowser(url);
-  } else if (command === "__warm-cache") {
-    readDashboardData(parseCliDateFilters(args), parseCliDashboardOptions(args));
   } else if (command === "scan") {
-    const data = readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args));
+    const data = await readUsage();
     console.log(JSON.stringify({ sources: data.sources, sessionCount: data.sessions.length, summary: data.summary }, null, 2));
   } else if (command === "by-repo") {
-    printGroups(groupByRepo(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).sessions));
+    printGroups(groupByRepo((await readUsage()).sessions));
   } else if (command === "by-day") {
-    printGroups(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).days);
+    printGroups(byTime((await readUsage()).days));
   } else if (command === "by-hour") {
-    printGroups(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).hours);
+    printGroups(byTime((await readUsage()).hours));
   } else if (command === "by-model") {
-    printGroups(groupByModel(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).sessions));
+    printGroups(groupByModel((await readUsage()).sessions));
   } else if (command === "by-app") {
-    printGroups(groupBySourceApp(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)).sessions));
+    printGroups(groupBySourceApp((await readUsage()).sessions));
   } else if (command === "doctor") {
-    printDoctor(readDashboardData(parseCliFilters(args), parseCliDashboardOptions(args)));
+    printDoctor(await readUsage());
   } else if (command === "export") {
-    const format = valueAfter(args, "--format") ?? "json";
-    const filters = parseCliFilters(args);
-    const sessions = readDashboardData(filters, parseCliDashboardOptions(args)).sessions;
+    const { format } = parseCliOptions(args, command);
+    const sessions = (await readUsage()).sessions;
     console.log(format === "csv" ? toCsv(sessions) : toJson(sessions));
   } else {
     console.error(`Unknown command: ${command}`);
@@ -49,6 +51,15 @@ try {
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
+}
+
+function readUsage(): Promise<ReturnType<typeof readDashboardData>> {
+  const { filters, dashboard } = parseCliOptions(args, command);
+  return withLocalData((raw) => readDashboardData(filters, dashboard, raw), filters);
+}
+
+function byTime<T extends { id: string }>(groups: T[]): T[] {
+  return [...groups].sort((a, b) => a.id.localeCompare(b.id));
 }
 
 function openBrowser(url: string): void {
@@ -103,6 +114,8 @@ function printDoctor(data: ReturnType<typeof readDashboardData>): void {
   } else {
     console.log("No data-confidence issues detected.");
   }
+  const warnings = new Set(data.sources.flatMap((source) => source.warnings));
+  if (warnings.size) console.log(`Source warnings:\n${[...warnings].map((warning) => `  ${warning}`).join("\n")}`);
   console.table(data.sourceStats.map((source) => ({
     source: source.sourceLabel ?? source.sourceId ?? "unknown",
     imported: source.sessionsImported ?? 0,
@@ -140,6 +153,8 @@ Options:
   --from YYYY-MM-DD
   --to YYYY-MM-DD
   --split-source-apps
+  --help, --version
 
+Set REPOSPEND_PORT to change the dashboard port (default 2005).
 Cursor is experimental and only scans when enabled in ~/.repospend/config.json.`);
 }

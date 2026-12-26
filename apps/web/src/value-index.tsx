@@ -17,7 +17,7 @@ export function score(row: typeof benchmarks[number], profile: Profile) {
 }
 
 export function ValueIndex({ activity, cards, replay }: {
-  activity: AgentActivity[]; cards: string[]; replay: (card: string) => void;
+  activity: AgentActivity[] | null; cards: string[]; replay: (card: string) => void;
 }) {
   const [profile, setProfile] = React.useState<Profile>("Balanced");
   const [model, setModel] = React.useState("");
@@ -25,7 +25,7 @@ export function ValueIndex({ activity, cards, replay }: {
   const used = new Map<string, number>();
   let unknown = 0;
   const observed = new Map<string, number>();
-  for (const group of activity) for (const r of group.efforts) {
+  for (const group of activity ?? []) for (const r of group.efforts) {
     const id = normalizePricingModelId(r.model);
     if (r.effort.toLowerCase() === "unknown") unknown += r.requests;
     used.set(id, (used.get(id) ?? 0) + r.tokens);
@@ -60,7 +60,7 @@ export function ValueIndex({ activity, cards, replay }: {
       return match ? <button className="text-button" key={id} onClick={()=>{setModel(match.name);setEffort("")}}>{match.name} · {tokens(total)}</button>
         : <span key={id}>{id} · {tokens(total)} · no exact benchmark</span>;
     })}</div>
-    <p className="text-slate-400">Your requests are counted when model and effort both match. {unknown > 0 && <>{count(unknown,"request")} {unknown === 1 ? "has" : "have"} no recorded effort. </>}
+    <p className="text-slate-400">{!activity && "Your request counts have not loaded yet. "}Your requests are counted when model and effort both match. {unknown > 0 && <>{count(unknown,"request")} {unknown === 1 ? "has" : "have"} no recorded effort. </>}
       {cards.length ? "Try rate card opens the Simulator and reprices the same tokens. It cannot predict changes in effort, quality or subscription charges." : "Replay needs priced models and recorded usage in this view."}</p>
     <div className="review-table" tabIndex={0} role="region" aria-label="Benchmark configurations">
       <table><thead><tr>{["Model · effort","Score","Code","Terminal","Tool use","USD / task","Your requests","Simulator"].map(h=><th key={h}>{h}</th>)}</tr></thead>

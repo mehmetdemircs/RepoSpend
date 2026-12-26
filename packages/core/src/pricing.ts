@@ -1,4 +1,4 @@
-import { hasTokenSplit, isOpenCodeFreeRequest, isUsableModelPricing, normalizePricingModelId, requestTokens, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type SourceClient } from "@repospend/types";
+import { hasTokenSplit, isLocalZeroPricing, isOpenCodeFreeRequest, isUsableModelPricing, normalizePricingModelId, providerPricingKey, requestTokens, resolvePricingForModel, type ModelPricing, type NormalizedUsage, type PricingContextRule, type PricingCoverageStatus, type PricingResolution, type SourceClient } from "@repospend/types";
 
 export type { ModelPricing } from "@repospend/types";
 
@@ -51,6 +51,7 @@ export const pricingInfo = {
     { label: "OpenAI GPT-5.6 preview pricing", url: "https://openai.com/index/previewing-gpt-5-6-sol/" },
     { label: "OpenAI GPT-5.6 price update", url: "https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/" },
     { label: "Claude pricing reference", url: "https://platform.claude.com/docs/en/about-claude/pricing" },
+    { label: "Claude Sonnet 4.5 and 4 requests above 200K (archived January 2026)", url: "https://web.archive.org/web/20260113151612/https://platform.claude.com/docs/en/about-claude/pricing" },
     { label: "Claude Haiku 5.5 and Sonnet cache update", url: "https://www.anthropic.com/claude-haiku-5-5" },
     { label: "Gemini API pricing", url: "https://aistudio.google.com/docs/pricing" },
     { label: "Gemini 4 caching pricing changes", url: "https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes" },
@@ -71,6 +72,14 @@ export const pricingInfo = {
     .filter((period) => period.from && period.from > PRICING_REVIEWED_AT)
     .map((period) => ({ model: period.model, from: period.from!, apiOnly: period.apiOnly === true, note: period.pricing.note ?? "" })),
 };
+
+/** The latest model of each current family, most capable first per provider. Review this list whenever a model card is added. */
+export const latestModels = [
+  "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna",
+  "claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5",
+  "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium",
+  "grok-4.7", "mai-code-2", "mai-code-2-flash",
+];
 
 export const defaultPricing: PricingTable = {
   "gpt-6.3-astra": { inputPerMillion: 8, cachedInputPerMillion: 0.4, cacheCreationInputPerMillion: 10, cacheCreationInput30mPerMillion: 10, cacheCreationInput12hPerMillion: 20, outputPerMillion: 40, reasoningOutputPerMillion: 40, note: "Released December 11, 2026 at the same Standard rates as GPT-6.2 Astra. Limits: 922K input and 128K output tokens within a 1.05M window." },
@@ -183,6 +192,7 @@ export const defaultPricing: PricingTable = {
   "claude-sonnet-5": { inputPerMillion: 2, cacheCreationInput5mPerMillion: 2.5, cacheCreationInput1hPerMillion: 4, cacheCreationInputPerMillion: 4, cachedInputPerMillion: 0.2, outputPerMillion: 10, note: "Anthropic made the $2 input / $10 output introductory pricing permanent on August 10, 2026." },
   "claude-sonnet-4-6": { inputPerMillion: 3, cacheCreationInput5mPerMillion: 3.75, cacheCreationInput1hPerMillion: 6, cacheCreationInputPerMillion: 6, cachedInputPerMillion: 0.3, outputPerMillion: 15 },
   "claude-sonnet-4-5": { inputPerMillion: 3, cacheCreationInput5mPerMillion: 3.75, cacheCreationInput1hPerMillion: 6, cacheCreationInputPerMillion: 6, cachedInputPerMillion: 0.3, outputPerMillion: 15 },
+  "claude-sonnet-4-5-long-context": { inputPerMillion: 6, cacheCreationInput5mPerMillion: 7.5, cacheCreationInput1hPerMillion: 12, cacheCreationInputPerMillion: 12, cachedInputPerMillion: 0.6, outputPerMillion: 22.5, note: "RepoSpend pricing card, not a provider model ID. Legacy global rates for the whole Sonnet 4.5 or Sonnet 4 request when total input, including cache reads and writes, is above 200,000 tokens. Not used for GitHub Copilot, which published no such tier." },
   "claude-sonnet-4": { inputPerMillion: 3, cacheCreationInput5mPerMillion: 3.75, cacheCreationInput1hPerMillion: 6, cacheCreationInputPerMillion: 6, cachedInputPerMillion: 0.3, outputPerMillion: 15 },
   "claude-haiku-4-5": { inputPerMillion: 1, cacheCreationInput5mPerMillion: 1.25, cacheCreationInput1hPerMillion: 2, cacheCreationInputPerMillion: 2, cachedInputPerMillion: 0.1, outputPerMillion: 5 },
   "claude-haiku-5-5": { inputPerMillion: 0.1, cacheCreationInput5mPerMillion: 0.125, cacheCreationInput1hPerMillion: 0.2, cacheCreationInputPerMillion: 0.2, cachedInputPerMillion: 0.01, outputPerMillion: 0.5, note: "Prompts up to 100,000 input tokens per request, including cache reads and writes. Larger prompts use the separately editable claude-haiku-5-5-long-context card. Aggregate-only usage stays unpriced when request lengths are unknown." },
@@ -193,7 +203,7 @@ export const defaultPricing: PricingTable = {
 /** Published rate changes that take effect after the reviewed snapshot. */
 export const scheduledPricingChanges = pricingInfo.scheduledChanges;
 
-function isBundledRow(model: string, row: ModelPricing | undefined): boolean {
+export function isBundledRow(model: string, row: ModelPricing | undefined): boolean {
   return pricingEntriesEqual(row, defaultPricing[model]) || PRICING_HISTORY.some((period) => period.model === model && pricingEntriesEqual(row, period.pricing));
 }
 
@@ -353,6 +363,14 @@ export function calculateRequestCosts(requests: PricingRequestInput[], pricing: 
       requestCoverage.push("free");
       return 0;
     }
+    // A row for this exact provider and model wins over the bare model. $0 needs the user's explicit choice.
+    const providerKey = providerPricingKey(request.provider, request.model);
+    if (providerKey && isLocalZeroPricing(providerKey, pricing[providerKey])) {
+      assumptions.add(`local_zero:${providerKey}`);
+      requestCoverage.push("free");
+      return 0;
+    }
+    const providerRow = providerKey ? pricing[providerKey] : undefined;
     const copilot = request.sourceClient === "copilot";
     const day = options.historical ? request.timestamp?.slice(0, 10) : undefined;
     if (options.historical && !day) assumptions.add("historical_pricing_untimed");
@@ -362,10 +380,11 @@ export function calculateRequestCosts(requests: PricingRequestInput[], pricing: 
       table = day ? pricingAtDate(pricing, day, request.sourceClient) : currentPricing(pricing, options.now, request.sourceClient);
       tables.set(tableKey, table);
     }
-    const resolutionKey = `${tableKey}|${request.model}`;
+    const ownRow = providerKey && isUsableModelPricing(providerRow) ? { pricing: providerRow, sourceModel: providerKey, inherited: false } : undefined;
+    const resolutionKey = `${tableKey}|${ownRow ? providerKey : request.model}`;
     let resolution = request.model ? resolutions.get(resolutionKey) : undefined;
     if (request.model && !resolution) {
-      resolution = resolveForSource(request.model, table, request.sourceClient);
+      resolution = ownRow ?? resolveForSource(request.model, table, request.sourceClient);
       resolutions.set(resolutionKey, resolution);
     }
     const inherited = request.model !== undefined && resolution !== undefined && inheritedAcrossModels(request.model, resolution);
@@ -407,6 +426,10 @@ interface RequestContextRule {
   canonicalFlatOverride?: boolean;
   /** Source-specific rule, checked before rules without a source. */
   sourceClient?: SourceClient;
+  /** Source whose own published card has no such tier. */
+  exceptSourceClient?: SourceClient;
+  /** Normalized IDs the tier was published for. Another version that only borrows the base card stays flat. */
+  modelPattern?: RegExp;
 }
 
 const REQUEST_CONTEXT_RULES: RequestContextRule[] = [
@@ -417,6 +440,9 @@ const REQUEST_CONTEXT_RULES: RequestContextRule[] = [
   { baseModel: "gpt-6.2-astra", thresholdInputTokens: 272_000, longContextModel: "gpt-6.2-astra-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "gpt-6.2-sol", thresholdInputTokens: 272_000, longContextModel: "gpt-6.2-sol-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "claude-haiku-5-5", thresholdInputTokens: 100_000, longContextModel: "claude-haiku-5-5-long-context", unknownRequestSize: "unpriced", missingLongContextCard: "unpriced", inheritedModelPattern: /^claude-haiku-5-5(?:$|[-.@[])/ },
+  // Legacy tier of Sonnet 4.5 and Sonnet 4 only, at the same rates. Sonnet 4.6 and later cost the same at every size.
+  { baseModel: "claude-sonnet-4", modelPattern: /^claude-sonnet-4(?!-[1-9]\d?(?!\d))/, exceptSourceClient: "copilot", thresholdInputTokens: 200_000, longContextModel: "claude-sonnet-4-5-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
+  { baseModel: "claude-sonnet-4-5", modelPattern: /^claude-sonnet-4-5(?!\d)/, exceptSourceClient: "copilot", thresholdInputTokens: 200_000, longContextModel: "claude-sonnet-4-5-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "gpt-6-astra", thresholdInputTokens: 272_000, longContextModel: "gpt-6-astra-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "gpt-6-sol", thresholdInputTokens: 272_000, longContextModel: "gpt-6-sol-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
   { baseModel: "gpt-6-luna", thresholdInputTokens: 272_000, longContextModel: "gpt-6-luna-long-context", unknownRequestSize: "short-context", missingLongContextCard: "base", canonicalFlatOverride: true },
@@ -456,6 +482,8 @@ function requestContextPricing(request: PricingRequestInput, pricing: PricingTab
   if (!request.model || !resolution) return { pricing: undefined, unknownContext: false };
   const normalizedModel = normalizePricingModelId(request.model);
   const rule = REQUEST_CONTEXT_RULES.find((candidate) => (!candidate.sourceClient || candidate.sourceClient === request.sourceClient)
+    && (!candidate.exceptSourceClient || candidate.exceptSourceClient !== request.sourceClient)
+    && (!candidate.modelPattern || candidate.modelPattern.test(normalizedModel))
     && (candidate.baseModel === resolution.sourceModel || (resolution.inherited && candidate.inheritedModelPattern?.test(normalizedModel))));
   if (!rule) return { pricing: resolution.pricing, unknownContext: false, card: resolution.sourceModel };
   // When the rule matched through the inherited-model pattern the model resolved to an
@@ -474,7 +502,7 @@ function requestContextPricing(request: PricingRequestInput, pricing: PricingTab
   if (requestInputTokens <= rule.thresholdInputTokens) return { pricing: basePricing, unknownContext: false, card: rule.baseModel };
   // A canonical card the user intentionally re-priced is a flat override: keep it at
   // long-context sizes instead of silently swapping in the bundled tier card. This is a
-  // GPT-only policy — Haiku's base/long cards stay separately editable at every size.
+  // policy of the rules that ask for it. Haiku's base/long cards stay separately editable at every size.
   // Alias forms (dated snapshots, compact dates, provider prefixes) resolve to the same
   // canonical row, so the policy follows resolution.sourceModel rather than the literal
   // request id. A custom `-long-context` row of their own still opts back into tiered pricing.

@@ -13,6 +13,17 @@ export function downloadText(filename: string, value: string): void {
   URL.revokeObjectURL(url);
 }
 
+/** "claude-opus-5-6" → "Claude Opus 5.6". Ids outside the known families stay as recorded. */
+export function modelName(id: string): string {
+  if (!/^(gpt|claude|gemini|grok|mai-code|kimi)-[a-z0-9.-]+$/.test(id)) return id;
+  // Only a pair straight after the family is a version; later pairs are release dates and keep their dashes.
+  const words = id.replace(/^([a-z-]+-\d{1,2})-(\d{1,2})(?=-|$)/, "$1.$2")
+    .replace(/-(?:\d{4}-)?\d{2}-\d{2}(?=-|$)/, (date) => "-" + date.slice(1).replaceAll("-", "_"))
+    .replace(/-fast-mode$/, "-(fast)").split("-");
+  const name = words.map((word) => ({ gpt: "GPT", mai: "MAI" })[word] ?? word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+  return name.replace(/^GPT /, "GPT-").replaceAll("_", "-");
+}
+
 export function toggleFilterValue(values: string[], value: string): string[] {
   if (!value) return [];
   return values.includes(value) ? values.filter((item) => item !== value) : [...values, value];
@@ -122,7 +133,7 @@ export function presetRange(preset: RangePreset): Pick<Filters, "from" | "to"> {
   const days = rollingDays[preset];
   if (days) {
     return {
-      from: dateOnly(new Date(now.getTime() - (demoNow ? days - 1 : days) * 24 * 60 * 60 * 1000)),
+      from: dateOnly(new Date(now.getTime() - (days - 1) * 24 * 60 * 60 * 1000)),
       to: dateOnly(now),
     };
   }

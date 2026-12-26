@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aggregateTokens } from "./codex-token.js";
+import { aggregateTokens, tokenCollector } from "./codex-token.js";
 
 describe("Codex token normalization", () => {
   it("uses final cumulative snapshots instead of summing them", () => {
@@ -441,4 +441,32 @@ describe("Codex cross-format pairing respects established offsets", () => {
 
     expect(aggregation.totalTokens).toBe(9300 + 7200);
   });
+});
+
+it("divides a cumulative total only where the provider or model changed, by its recorded growth", () => {
+  const aggregate = (steps: Array<[number, string | undefined]>) => {
+    const collector = tokenCollector();
+    for (const [total, provider] of steps) collector.add(tokenCount(total, total / 2, total / 10, 0, total + total / 10), "gpt-6.2-sol", provider);
+    return collector.finish();
+  };
+  const shares = (steps: Array<[number, string | undefined]>) => aggregate(steps).requestUsages.map((usage) => [usage.provider, usage.inputTokens, usage.cachedInputTokens, usage.outputTokens]);
+  expect(shares([[100, "ollama"], [200, "ollama"]])).toEqual([["ollama", 200, 100, 20]]);
+  expect(shares([[100, "ollama"], [200, "ollama"], [500, "openai"]])).toEqual([["ollama", 200, 100, 20], ["openai", 300, 150, 30]]);
+  // A repeated total adds nothing for the new provider.
+  expect(shares([[100, "ollama"], [100, "openai"]])).toEqual([["ollama", 100, 50, 10]]);
+  // A counter that restarts can only show growth up to the highest total. Nothing is counted twice or below zero.
+  expect(shares([[400, "ollama"], [100, "openai"], [600, "openai"]])).toEqual([["openai", 600, 300, 60]]);
+  const mixed = aggregate([[100, "ollama"], [500, "openai"]]);
+  expect(mixed).toMatchObject({ inputTokens: 500, totalTokens: 550, tokenAggregationMethod: "final_snapshot" });
+  expect(mixed.requestUsages.reduce((sum, usage) => sum + usage.totalTokens, 0)).toBe(550);
+  expect(mixed.requestUsages.every((usage) => usage.model === "gpt-6.2-sol" && usage.requestInputTokens === undefined)).toBe(true);
+  const models = (steps: Array<[number, string | undefined, string | undefined]>) => {
+    const collector = tokenCollector();
+    for (const [total, model, provider] of steps) collector.add(tokenCount(total, 0, 0, 0, total), model, provider);
+    return collector.finish().requestUsages.map((usage) => [usage.model, usage.provider, usage.inputTokens]);
+  };
+  expect(models([[100, "a", "ollama"], [300, "b", "openai"], [600, "c", "openai"]])).toEqual([["a", "ollama", 100], ["b", "openai", 200], ["c", "openai", 300]]);
+  expect(models([[100, "a", "openai"], [300, "b", "openai"]])).toEqual([["a", "openai", 100], ["b", "openai", 200]]);
+  // One undivided total leaves the model to the session, also when the first totals came before any declaration.
+  expect(models([[100, undefined, undefined], [300, "a", "openai"]])).toEqual([[undefined, "openai", 300]]);
 });

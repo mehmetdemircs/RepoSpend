@@ -118,7 +118,7 @@ describe("Cursor adapter", () => {
     expect(result.sessions[0]?.warnings).toContain("missing_token_breakdown");
   });
 
-  it("uses timestamped Cursor transcript paths for scan window upper bounds", () => {
+  it("dates sessions from timestamped Cursor transcript paths and reads the same files for every window", () => {
     const cursorHome = makeTempDir();
     const projectId = "-tmp-repospend-cursor-window";
     const insideDir = path.join(cursorHome, "projects", projectId, "agent-transcripts", "1773480777812");
@@ -130,8 +130,8 @@ describe("Cursor adapter", () => {
 
     const result = scanCursor({ cursorHome, pricing: {}, scanWindow: { toMs: Date.parse("2026-03-15T23:59:59.999Z") } });
 
-    expect(result.sessions).toHaveLength(1);
-    expect(result.sessions[0]?.startedAt).toBe("2026-03-14T09:32:57.812Z");
+    expect(result.sessions.map((session) => session.startedAt).sort()).toEqual(["2026-03-14T09:32:57.812Z", "2026-03-21T08:00:00.000Z"]);
+    expect(result.stats.sessionFileCount).toBe(2);
   });
 
   it("extracts best-effort sessions from Cursor SQLite/vscdb key-value content", () => {

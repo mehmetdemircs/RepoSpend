@@ -1,15 +1,20 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 
-const { default: sharp } = await import("sharp");
-const { chromium } = await import("playwright");
+import { launchBrowser } from "./demo-preview.mjs";
+import sharp from "sharp";
 const gifencModule = await import("gifenc");
 const { GIFEncoder, quantize, applyPalette } = gifencModule.default ?? gifencModule;
 
-const root = process.cwd();
-const sourceDir = path.join(root, "docs", "screenshots");
-const outputDir = path.join(root, "marketing", "producthunt");
+const { version } = JSON.parse(await fs.readFile("package.json", "utf8"));
+const sourceDir = path.resolve(process.env.REPOSPEND_MEDIA_DIR ?? `marketing/v${version}`);
+const outputDir = path.join(sourceDir, "producthunt");
 const imageDir = path.join(outputDir, "images");
 const videoDir = path.join(outputDir, "video");
 
@@ -35,15 +40,13 @@ const colors = {
 
 const screenshots = {
   overview: path.join(sourceDir, "dashboard-overview.png"),
-  repos: path.join(sourceDir, "repos-view.png"),
   repoDetail: path.join(sourceDir, "repo-detail.png"),
-  sessions: path.join(sourceDir, "sessions-view.png"),
   sessionDetail: path.join(sourceDir, "session-detail.png"),
-  models: path.join(sourceDir, "models-view.png"),
-  friction: path.join(sourceDir, "agent-friction.png"),
+  lab: path.join(sourceDir, "cost-lab.png"),
 };
 
-await fs.mkdir(imageDir, { recursive: true });
+await fs.mkdir(outputDir);
+await fs.mkdir(imageDir);
 await fs.mkdir(videoDir, { recursive: true });
 
 await renderThumbnail();
@@ -52,10 +55,10 @@ const gallery = [
   await renderOverview(),
   await renderInvestigation(),
   await renderLocalFirst(),
-  await renderModels(),
+  await renderCostLab(),
 ];
 await renderGalleryGif(gallery);
-await renderVideoHtml(gallery);
+await renderVideoHtml();
 if (process.env.REPOSPEND_PRODUCTHUNT_SKIP_VIDEO !== "1") {
   await recordVideo();
 }
@@ -101,14 +104,14 @@ async function renderCover() {
     ${meshBg()}
     ${logoMark(70, 66, 42)}
     ${text("RepoSpend", 124, 89, 34, 800)}
-    ${text("See which repos burn AI coding tokens", 70, 178, 55, 850, { width: 455, lineHeight: 1.03 })}
-    ${text("Local first dashboard for AI coding usage by repo, session, model, and tool.", 72, 360, 22, 600, { color: colors.muted, width: 455, lineHeight: 1.28 })}
+    ${text("Where did the tokens go?", 70, 178, 55, 850, { width: 455, lineHeight: 1.03 })}
+    ${text("Track tokens and estimated API-equivalent cost by Git repository.", 72, 360, 22, 600, { color: colors.muted, width: 455, lineHeight: 1.28 })}
     ${pill(72, 482, "Open source")}
     ${pill(230, 482, "Local first")}
     ${pill(374, 482, "No prompt uploads")}
     ${featureCard(72, 612, "Repo usage", colors.teal)}
-    ${featureCard(260, 612, "Session drilldown", colors.cyan)}
-    ${featureCard(500, 612, "Model breakdown", colors.purple)}
+    ${featureCard(260, 612, "Sessions", colors.cyan)}
+    ${featureCard(500, 612, "Model mix", colors.purple)}
     ${glow(900, 345, 560, colors.teal, 0.13)}
     `,
   );
@@ -125,11 +128,11 @@ async function renderOverview() {
     `
     ${darkBg()}
     ${eyebrow("Dashboard overview", 70, 90)}
-    ${text("Understand AI coding usage at a glance", 70, 150, 42, 850, { width: 380, lineHeight: 1.08 })}
-    ${text("RepoSpend groups local sessions by repository, model, provider, and session so expensive sessions are visible fast.", 72, 318, 20, 560, { color: colors.muted, width: 390, lineHeight: 1.3 })}
+    ${text("Which repo led the week?", 70, 150, 42, 850, { width: 380, lineHeight: 1.08 })}
+    ${text("In this fictional week, 31 sessions used 26.9 million tokens. Open the busiest repo to see which session drove the spike.", 72, 318, 20, 560, { color: colors.muted, width: 390, lineHeight: 1.3 })}
     ${callout(78, 450, "Repo usage", "Top repos and token concentration", colors.teal)}
     ${callout(78, 558, "Session cost", "Estimated API-equivalent cost", colors.cyan)}
-    ${callout(78, 666, "Provider insights", "Codex, Claude Code, Copilot, Cursor", colors.purple)}
+    ${callout(78, 666, "Six coding agents", "Codex, Claude Code, Copilot and more", colors.purple)}
     `,
   );
   await composite(base, [{ input: shot, left: 542, top: 150 }], file);
@@ -149,10 +152,10 @@ async function renderInvestigation() {
     ${darkBg()}
     ${eyebrow("Repo and session drilldown", 70, 88)}
     ${text("Find expensive AI coding sessions quickly", 70, 148, 48, 850, { width: 530, lineHeight: 1.1 })}
-    ${text("Follow repo-level cost into the exact session, model, command signals, and token breakdown.", 72, 318, 21, 560, { color: colors.muted, width: 470, lineHeight: 1.32 })}
+    ${text("One Astra session accounts for $47.17 of the $75.15 API-equivalent estimate for one-ring-infra.", 72, 318, 21, 560, { color: colors.muted, width: 470, lineHeight: 1.32 })}
     ${callout(72, 434, "Top repo", "one-ring-infra leads the demo window", colors.teal)}
-    ${callout(72, 542, "Cost driver", "One session accounts for most estimated cost", colors.yellow)}
-    ${callout(72, 650, "Evidence", "Warnings stay tied to local command samples", colors.red)}
+    ${callout(72, 542, "Cost driver", "One session leads the estimate", colors.yellow)}
+    ${callout(72, 650, "Evidence", "Inspect failed commands", colors.red)}
     ${glow(880, 180, 520, colors.purple, 0.12)}
     `,
   );
@@ -176,9 +179,9 @@ async function renderLocalFirst() {
     `
     ${darkBg()}
     ${eyebrow("Privacy and trust", 70, 90)}
-    ${text("Runs locally, keeps prompts out of the cloud.", 70, 150, 46, 850, { width: 540, lineHeight: 1.07 })}
-    ${text("RepoSpend reads local usage files so developers can see usage without login, telemetry, cloud sync, or code uploads.", 72, 304, 21, 560, { color: colors.muted, width: 560, lineHeight: 1.3 })}
-    ${flowCard(86, 470, "1", "~/.codex / Claude / Copilot", "Read-only local sources", colors.cyan)}
+    ${text("Your session history stays local.", 70, 150, 46, 850, { width: 540, lineHeight: 1.07 })}
+    ${text("RepoSpend never uploads prompts or code. While the dashboard is open, signed-in tools may contact providers every minute to check limits.", 72, 304, 21, 560, { color: colors.muted, width: 560, lineHeight: 1.3 })}
+    ${flowCard(86, 470, "1", "Session logs", "Read-only local sources", colors.cyan)}
     ${flowArrow(382, 524)}
     ${flowCard(460, 470, "2", "localhost dashboard", "Server binds locally", colors.teal)}
     ${flowArrow(756, 524)}
@@ -191,20 +194,20 @@ async function renderLocalFirst() {
   return path.join(imageDir, file);
 }
 
-async function renderModels() {
-  const file = "05-models-and-providers.png";
-  const shot = await browserFrame(screenshots.models, 682, frameHeight(682), {
-    label: "Models",
+async function renderCostLab() {
+  const file = "05-cost-lab.png";
+  const shot = await browserFrame(screenshots.lab, 682, frameHeight(682), {
+    label: "Cost lab",
   });
   const base = await canvas(
     `
     ${darkBg()}
-    ${eyebrow("Models and providers", 70, 90)}
-    ${text("See which models shape the spend", 70, 150, 45, 850, { width: 380, lineHeight: 1.06 })}
-    ${text("Separate Codex, Claude Code, GitHub Copilot, and experimental Cursor usage without mixing tool-specific usage quirks.", 72, 292, 20, 560, { color: colors.muted, width: 395, lineHeight: 1.3 })}
+    ${eyebrow("Cost lab", 70, 90)}
+    ${text("Compare three rate cards", 70, 150, 45, 850, { width: 380, lineHeight: 1.06 })}
+    ${text("Replay 140 fictional requests at Astra, Opus and Neon rates. Actual output and retries can change.", 72, 292, 20, 560, { color: colors.muted, width: 395, lineHeight: 1.3 })}
     ${callout(82, 452, "Model mix", "Compare token and cost patterns", colors.purple)}
     ${callout(82, 560, "Cache reuse", "Track cached input as part of input", colors.teal)}
-    ${callout(82, 668, "Careful cost language", "Estimated API-equivalent, not your bill", colors.cyan)}
+    ${callout(82, 668, "API-equivalent cost", "Subscription fees are separate", colors.cyan)}
     `,
   );
   await composite(base, [{ input: shot, left: 542, top: 150 }], file);
@@ -213,7 +216,7 @@ async function renderModels() {
 
 async function renderGalleryGif(galleryPaths) {
   const encoder = GIFEncoder();
-  for (const galleryPath of galleryPaths.slice(0, 4)) {
+  for (const galleryPath of galleryPaths) {
     const { data, info } = await sharp(galleryPath)
       .resize({ width: ph.width, height: ph.height, fit: "cover" })
       .ensureAlpha()
@@ -221,7 +224,7 @@ async function renderGalleryGif(galleryPaths) {
       .toBuffer({ resolveWithObject: true });
     const palette = quantize(data, 128, { format: "rgba4444" });
     const indexed = applyPalette(data, palette, "rgba4444");
-    encoder.writeFrame(indexed, info.width, info.height, { palette, delay: 1200 });
+    encoder.writeFrame(indexed, info.width, info.height, { palette, delay: 3000 });
   }
   encoder.finish();
   await fs.writeFile(path.join(imageDir, "06-gallery-hover-tour.gif"), Buffer.from(encoder.bytesView()));
@@ -229,129 +232,67 @@ async function renderGalleryGif(galleryPaths) {
 
 async function renderVideoHtml() {
   const slides = [
-    {
-      image: "../images/01-cover.png",
-      kicker: "0:05",
-      title: "After your face intro",
-      body: "Open with the problem: AI coding work is getting expensive, but it is hard to see where the tokens went.",
-    },
-    {
-      image: "../images/02-dashboard-overview.png",
-      kicker: "0:12",
-      title: "Show the overview",
-      body: "Point at total tokens, estimated API-equivalent cost, top repo, and provider/model breakdowns.",
-    },
-    {
-      image: "../images/03-find-expensive-sessions.png",
-      kicker: "0:24",
-      title: "Drill into the answer",
-      body: "Move from a repo rollup into the session that drove the spend.",
-    },
-    {
-      image: "../images/04-local-first.png",
-      kicker: "0:38",
-      title: "Land the trust point",
-      body: "RepoSpend runs locally and does not upload prompts or code.",
-    },
-    {
-      image: "../images/05-models-and-providers.png",
-      kicker: "0:50",
-      title: "Close with the audience",
-      body: "For developers using AI coding tools who want repo-level visibility.",
-    },
+    ["dashboard-overview", "Find the busiest repository"],
+    ["repo-detail", "Follow one-ring-infra to its three sessions"],
+    ["session-detail", "Inspect the $47.17 session and its commands"],
+    ["cost-lab", "Compare API-equivalent estimates for 140 requests"],
+    ["capacity", "Check the simulated account limits and resets"],
+    ["weekly-report", "Preview the weekly Markdown report"],
   ];
-
-  const html = `<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>RepoSpend Product Hunt screen demo</title>
-  <style>
-    * { box-sizing: border-box; }
-    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: ${colors.bg}; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: white; }
-    .stage { position: relative; width: 100vw; height: 100vh; background: radial-gradient(circle at 70% 12%, rgba(45,212,191,.16), transparent 34%), radial-gradient(circle at 8% 90%, rgba(139,92,246,.13), transparent 35%), #050B13; }
-    .brand { position: absolute; left: 86px; top: 64px; display: flex; align-items: center; gap: 18px; z-index: 20; }
-    .brand-mark { width: 56px; height: 56px; border-radius: 16px; background: linear-gradient(135deg,#6D6CFF,#22D3EE 55%,#34D399); display: grid; place-items: center; box-shadow: 0 18px 60px rgba(45,212,191,.22); }
-    .brand-mark svg { width: 36px; height: 36px; }
-    .brand-name { font-size: 34px; font-weight: 850; letter-spacing: 0; }
-    .slide { position: absolute; inset: 0; opacity: 0; animation: reveal 50s linear forwards; }
-    .slide:nth-child(1) { animation-delay: 0s; }
-    .slide:nth-child(2) { animation-delay: 10s; }
-    .slide:nth-child(3) { animation-delay: 20s; }
-    .slide:nth-child(4) { animation-delay: 30s; }
-    .slide:nth-child(5) { animation-delay: 40s; }
-    .visual { position: absolute; left: 190px; top: 180px; width: 1540px; height: 922px; border-radius: 24px; box-shadow: 0 34px 110px rgba(0,0,0,.48); animation: drift 10s ease-in-out forwards; }
-    .copy { position: absolute; left: 108px; bottom: 82px; width: 720px; padding: 28px 32px; border: 1px solid rgba(148,163,184,.2); border-radius: 22px; background: rgba(7,13,24,.82); backdrop-filter: blur(18px); box-shadow: 0 24px 80px rgba(0,0,0,.34); z-index: 10; }
-    .kicker { color: ${colors.teal}; font-size: 22px; font-weight: 800; margin-bottom: 10px; }
-    h1 { margin: 0 0 12px; font-size: 44px; line-height: 1.02; letter-spacing: 0; }
-    p { margin: 0; color: ${colors.muted}; font-size: 24px; line-height: 1.3; font-weight: 560; }
-    @keyframes reveal {
-      0% { opacity: 0; }
-      3% { opacity: 1; }
-      18% { opacity: 1; }
-      20% { opacity: 0; }
-      100% { opacity: 0; }
-    }
-    @keyframes drift {
-      0% { transform: translate3d(0,22px,0) scale(1.02); }
-      100% { transform: translate3d(0,-18px,0) scale(1.075); }
-    }
-  </style>
-</head>
-<body>
-  <main class="stage">
-    <div class="brand">
-      <div class="brand-mark">${chartIcon()}</div>
-      <div class="brand-name">RepoSpend</div>
-    </div>
-    ${slides
-      .map(
-        (slide) => `<section class="slide">
-      <img class="visual" src="${slide.image}" alt="" />
-      <div class="copy">
-        <div class="kicker">${slide.kicker}</div>
-        <h1>${escapeHtml(slide.title)}</h1>
-        <p>${escapeHtml(slide.body)}</p>
-      </div>
-    </section>`,
-      )
-      .join("\n")}
-  </main>
-</body>
-</html>`;
+  const frames = await Promise.all(slides.map(async ([file, caption]) => {
+    const image = await fs.readFile(path.join(sourceDir, file + ".png"));
+    return `<figure hidden><figcaption>RepoSpend · Fictional demo &nbsp; / &nbsp; ${escapeHtml(caption)}</figcaption>
+      <img src="data:image/png;base64,${image.toString("base64")}" alt=""></figure>`;
+  }));
+  const html = `<!doctype html><meta charset="utf-8"><title>RepoSpend demo</title>
+    <style>
+      body { margin: 0; background: #080e19; color: #78f3dd; text-align: center; font: 600 3.4vh/8vh system-ui; }
+      figure { margin: 0; }
+      img { height: 92vh; max-width: 100%; object-fit: contain; display: block; margin: auto; }
+    </style>
+    ${frames.join("")}
+    <script>
+      const frames = document.querySelectorAll("figure");
+      let index = 0;
+      frames[index].hidden = false;
+      setInterval(() => {
+        frames[index].hidden = true;
+        index = (index + 1) % frames.length;
+        frames[index].hidden = false;
+      }, 4000);
+    </script>`;
   await fs.writeFile(path.join(videoDir, "screen-demo.html"), html);
 }
 
+/** Encodes one still per slide. Live WebKit recording scales the page down and leaves grey edges. */
 async function recordVideo() {
-  await removeTemporaryRecordings();
-  const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({
-    viewport: video,
-    deviceScaleFactor: 1,
-    recordVideo: { dir: videoDir, size: video },
-  });
-  const page = await context.newPage();
-  await page.goto(pathToFileURL(path.join(videoDir, "screen-demo.html")).toString());
-  await page.waitForTimeout(51000);
-  const captured = page.video();
-  await page.close();
-  if (captured) {
-    await captured.saveAs(path.join(videoDir, "repospend-producthunt-screen-demo.webm"));
-    await captured.delete();
+  const require = createRequire(createRequire(import.meta.url).resolve("playwright"));
+  const ffmpeg = require("playwright-core/lib/coreBundle").registry.registry.findExecutable("ffmpeg").executablePathOrDie("javascript");
+  const browser = await launchBrowser();
+  const slides = [];
+  try {
+    const page = await browser.newPage({ viewport: video });
+    await page.goto(pathToFileURL(path.join(videoDir, "screen-demo.html")).href);
+    for (let index = 0; index < await page.locator("figure").count(); index += 1) {
+      // Inline display wins over the page's own slide timer, which only toggles `hidden`.
+      await page.evaluate((shown) => document.querySelectorAll("figure").forEach((figure, i) => { figure.style.display = i === shown ? "block" : "none"; }), index);
+      await page.locator("img").nth(index).evaluate((image) => image.decode());
+      slides.push(await page.screenshot({ type: "jpeg", quality: 100 }));
+    }
+  } finally {
+    await browser.close();
   }
-  await context.close();
-  await browser.close();
-  await removeTemporaryRecordings();
-}
-
-async function removeTemporaryRecordings() {
-  const entries = await fs.readdir(videoDir).catch(() => []);
-  await Promise.all(
-    entries
-      .filter((entry) => entry.startsWith("page@") && entry.endsWith(".webm"))
-      .map((entry) => fs.rm(path.join(videoDir, entry), { force: true })),
-  );
+  const fps = 25;
+  const seconds = 4;
+  const encoder = spawn(ffmpeg, [
+    "-loglevel", "error", "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", String(fps), "-i", "pipe:0",
+    "-an", "-c:v", "libvpx", "-pix_fmt", "yuv420p", "-crf", "4", "-b:v", "4M", "-deadline", "good", "-threads", "1",
+    "-fflags", "+bitexact", "-flags:v", "+bitexact", "-y", path.join(videoDir, "repospend-producthunt-screen-demo.webm"),
+  ], { stdio: ["pipe", "inherit", "inherit"] });
+  const done = once(encoder, "close");
+  await pipeline(Readable.from(slides.flatMap((slide) => Array(fps * seconds).fill(slide))), encoder.stdin);
+  const [code] = await done;
+  if (code !== 0) throw new Error(`ffmpeg exited with ${code}`);
 }
 
 async function canvas(inner, width = ph.width, height = ph.height) {

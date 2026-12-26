@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-22.1",
+  "version": "2026-12-22.3",
   "reviewedAt": "2026-12-22",
   "maxAgeDays": 45,
   "unit": "USD per 1M tokens",
@@ -15,6 +15,7 @@
     "output": "output including reasoning"
   },
   "periodRule": "from/to are inclusive UTC dates; null from means earliest known, null to means until further notice. longContext applies to the whole request strictly above contextThreshold input tokens (all input buckets).",
+  "historicalOnlyRule": "historicalOnly marks a model retired from the provider's own API. Its rates price recorded usage only; do not offer it for new workloads.",
   "rechecks": [
     {
       "id": "copilot-gemini-flash-promotion",
@@ -504,6 +505,70 @@
       "sources": [
         "https://platform.claude.com/docs/en/about-claude/pricing",
         "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"
+      ]
+    },
+    {
+      "id": "claude-sonnet-4-5",
+      "provider": "Anthropic",
+      "surface": "api",
+      "historicalOnly": true,
+      "contextThreshold": 200000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 3,
+            "cacheRead": 0.3,
+            "cacheWrite5m": 3.75,
+            "cacheWrite1h": 6,
+            "output": 15
+          },
+          "longContext": {
+            "input": 6,
+            "cacheRead": 0.6,
+            "cacheWrite5m": 7.5,
+            "cacheWrite1h": 12,
+            "output": 22.5
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://web.archive.org/web/20260113151612/https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://cloud.google.com/model-garden/partner-models/pricing"
+      ]
+    },
+    {
+      "id": "claude-sonnet-4",
+      "provider": "Anthropic",
+      "surface": "api",
+      "historicalOnly": true,
+      "contextThreshold": 200000,
+      "periods": [
+        {
+          "from": null,
+          "to": null,
+          "rates": {
+            "input": 3,
+            "cacheRead": 0.3,
+            "cacheWrite5m": 3.75,
+            "cacheWrite1h": 6,
+            "output": 15
+          },
+          "longContext": {
+            "input": 6,
+            "cacheRead": 0.6,
+            "cacheWrite5m": 7.5,
+            "cacheWrite1h": 12,
+            "output": 22.5
+          }
+        }
+      ],
+      "sources": [
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://web.archive.org/web/20260113151612/https://platform.claude.com/docs/en/about-claude/pricing",
+        "https://cloud.google.com/model-garden/partner-models/pricing"
       ]
     },
     {
@@ -1063,6 +1128,78 @@
         }
       ],
       "expectedUsd": 2.55
+    },
+    {
+      "id": "sonnet-4-5-long",
+      "model": "claude-sonnet-4-5",
+      "date": "2026-01-13",
+      "requests": [
+        {
+          "count": 1,
+          "input": 220000,
+          "cacheRead": 20000,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 1.437
+    },
+    {
+      "id": "sonnet-4-5-long-both-ttls",
+      "model": "claude-sonnet-4-5",
+      "date": "2026-01-13",
+      "requests": [
+        {
+          "count": 1,
+          "input": 200001,
+          "cacheRead": 100001,
+          "cacheWrite5m": 20000,
+          "cacheWrite1h": 10000,
+          "output": 1000
+        }
+      ],
+      "expectedUsd": 0.7725006
+    },
+    {
+      "id": "sonnet-4-5-threshold",
+      "model": "claude-sonnet-4-5",
+      "date": "2026-01-13",
+      "requests": [
+        {
+          "count": 1,
+          "input": 200000,
+          "cacheRead": 20000,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 0.696
+    },
+    {
+      "id": "sonnet-4-long",
+      "model": "claude-sonnet-4",
+      "date": "2026-01-13",
+      "requests": [
+        {
+          "count": 1,
+          "input": 220000,
+          "cacheRead": 20000,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 1.437
+    },
+    {
+      "id": "sonnet-4-threshold",
+      "model": "claude-sonnet-4",
+      "date": "2026-01-13",
+      "requests": [
+        {
+          "count": 1,
+          "input": 200000,
+          "cacheRead": 20000,
+          "output": 10000
+        }
+      ],
+      "expectedUsd": 0.696
     },
     {
       "id": "haiku-5-5-threshold",

@@ -11,7 +11,7 @@ const FIELD = "\u001f";
  * Reads local commits read-only. Repo paths come from scanned sessions, never from request input.
  * Optional locks, fsmonitor hooks, signature checks, pagers and prompts are disabled so git cannot write or block.
  */
-export async function readGitCommits(repoRoot: string, sinceMs: number, untilMs: number, maxCommits = 500): Promise<GitCommit[] | undefined> {
+export async function readGitCommits(repoRoot: string, sinceMs: number, untilMs: number, signal?: AbortSignal, maxCommits = 500): Promise<GitCommit[] | undefined> {
   if (!path.isAbsolute(repoRoot) || repoRoot.includes("\0")) return undefined;
   try {
     if (!fs.statSync(repoRoot).isDirectory()) return undefined;
@@ -27,6 +27,7 @@ export async function readGitCommits(repoRoot: string, sinceMs: number, untilMs:
     ], {
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_PAGER: "cat" },
       timeout: 4000,
+      ...(signal ? { signal } : {}),
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
     });
@@ -48,12 +49,13 @@ export function parseGitLog(stdout: string): GitCommit[] {
 export async function readCommitInput(
   targets: { repos: Array<{ repoRoot: string }>; sinceMs: number | undefined; untilMs: number | undefined; reposConsidered: number },
   windowHours: number,
-  reader: (repoRoot: string, sinceMs: number, untilMs: number) => Promise<GitCommit[] | undefined> = readGitCommits,
+  signal?: AbortSignal,
+  reader: (repoRoot: string, sinceMs: number, untilMs: number, signal?: AbortSignal) => Promise<GitCommit[] | undefined> = readGitCommits,
 ): Promise<CommitInput> {
   const byRepo = new Map<string, GitCommit[]>();
   if (targets.sinceMs === undefined || targets.untilMs === undefined) return { byRepo, reposConsidered: targets.reposConsidered, reposSkipped: targets.repos.length, windowHours };
   const until = targets.untilMs + windowHours * 60 * 60 * 1000;
-  const results = await Promise.all(targets.repos.map(async ({ repoRoot }) => [repoRoot, await reader(repoRoot, targets.sinceMs as number, until)] as const));
+  const results = await Promise.all(targets.repos.map(async ({ repoRoot }) => [repoRoot, await reader(repoRoot, targets.sinceMs as number, until, signal)] as const));
   let reposSkipped = 0;
   for (const [repoRoot, commits] of results) {
     if (commits) byRepo.set(repoRoot, commits);

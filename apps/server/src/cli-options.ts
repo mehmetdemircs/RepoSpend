@@ -1,55 +1,83 @@
+import { parseArgs } from "node:util";
+import { lowerBound, upperBound } from "@repospend/core";
 import type { UsageFilters } from "@repospend/types";
 import type { DashboardReadOptions } from "./data.js";
 
-export function parseCliFilters(args: string[]): UsageFilters {
+const sources = ["codex", "claude", "copilot", "antigravity", "gemini-cli", "opencode", "cursor"];
+const list = { type: "string", multiple: true } as const;
+const text = { type: "string" } as const;
+const flag = { type: "boolean" } as const;
+
+export interface CliOptions {
+  filters: UsageFilters;
+  dashboard: DashboardReadOptions;
+  format: "json" | "csv";
+}
+
+/** Rejects anything it does not recognize, so a typo never reports unfiltered numbers as if they were filtered. */
+export function parseCliOptions(args: string[], command?: string): CliOptions {
+  const { values } = parseArgs({
+    args,
+    strict: true,
+    options: {
+      source: list,
+      sourceApp: list,
+      "source-app": list,
+      app: list,
+      repo: list,
+      model: list,
+      from: text,
+      to: text,
+      splitSourceApps: flag,
+      "split-source-apps": flag,
+      ...(command === "export" ? { format: text } : {}),
+    },
+  });
+  const format = (values as { format?: string }).format ?? "json";
+  if (format !== "json" && format !== "csv") throw new Error(`Unknown --format "${format}". Use json or csv.`);
+
+  const source = items("--source", values.source);
+  const unknown = source.find((value) => value !== "all" && !sources.includes(value));
+  if (unknown) throw new Error(`Unknown --source "${unknown}". Use all, ${sources.join(", ")}.`);
+  const from = dateOption("--from", values.from);
+  const to = dateOption("--to", values.to);
+  if (from && to && lowerBound(from)! > upperBound(to)!) throw new Error(`--from ${from} is after --to ${to}.`);
+
   const filters: UsageFilters = {};
-  const source = listOption(args, ["--source"]).filter((value) => value !== "all");
-  const sourceApp = listOption(args, ["--sourceApp", "--source-app", "--app"]);
-  const repo = listOption(args, ["--repo"]);
-  const model = listOption(args, ["--model"]);
-  const from = valueAfter(args, "--from");
-  const to = valueAfter(args, "--to");
-  if (source.length) filters.source = source;
+  const sourceApp = items("--source-app", [...(values.sourceApp ?? []), ...(values["source-app"] ?? []), ...(values.app ?? [])]);
+  const repo = items("--repo", values.repo);
+  const model = items("--model", values.model);
+  if (source.length && !source.includes("all")) filters.source = source;
   if (sourceApp.length) filters.sourceApp = sourceApp;
   if (repo.length) filters.repo = repo;
   if (model.length) filters.model = model;
   if (from) filters.from = from;
   if (to) filters.to = to;
-  return filters;
+  return { filters, dashboard: { splitSourceApps: Boolean(values.splitSourceApps || values["split-source-apps"]) }, format };
 }
 
-export function parseCliDateFilters(args: string[]): UsageFilters {
-  const filters: UsageFilters = {};
-  const from = valueAfter(args, "--from");
-  const to = valueAfter(args, "--to");
-  if (from) filters.from = from;
-  if (to) filters.to = to;
-  return filters;
+/** The dashboard port from REPOSPEND_PORT, or 2005. */
+export function dashboardPort(value = process.env.REPOSPEND_PORT): number {
+  if (!value?.trim()) return 2005;
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`REPOSPEND_PORT must be a whole number from 1 to 65535, not "${value}".`);
+  return port;
 }
 
-export function parseCliDashboardOptions(args: string[]): DashboardReadOptions {
-  return {
-    splitSourceApps: args.includes("--splitSourceApps") || args.includes("--split-source-apps"),
-  };
-}
-
-export function valueAfter(args: string[], flag: string): string | undefined {
-  const index = args.indexOf(flag);
-  const value = index >= 0 ? args[index + 1] : undefined;
-  return value && !value.startsWith("--") ? value : undefined;
-}
-
-function listOption(args: string[], flags: string[]): string[] {
-  const values: string[] = [];
-  for (const flag of flags) {
-    args.forEach((arg, index) => {
-      if (arg === flag) {
-        const value = args[index + 1];
-        if (value && !value.startsWith("--")) values.push(value);
-      } else if (arg.startsWith(`${flag}=`)) {
-        values.push(arg.slice(flag.length + 1));
-      }
-    });
+function dateOption(name: string, value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const day = value.slice(0, 10);
+  const parsed = /^\d{4}-\d{2}-\d{2}(T.+)?$/.test(value) ? new Date(`${day}T00:00:00.000Z`) : undefined;
+  // Date rolls 2026-02-30 over to March, so compare the day back.
+  if (!parsed || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day || Number.isNaN(Date.parse(value))) {
+    throw new Error(`${name} needs a real date as YYYY-MM-DD, not "${value}".`);
   }
-  return [...new Set(values.flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean))];
+  return value;
+}
+
+function items(name: string, values: string[] = []): string[] {
+  const lists = values.map((value) => value.split(",").map((item) => item.trim()).filter(Boolean));
+  // An empty shell variable must not turn into a report on everything.
+  if (lists.some((list) => !list.length)) throw new Error(`${name} needs a value.`);
+  return [...new Set(lists.flat())];
 }

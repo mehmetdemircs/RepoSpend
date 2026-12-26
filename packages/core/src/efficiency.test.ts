@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import type { NormalizedUsage, PricingRequest } from "@repospend/types";
-import { attachSignals, efficiency } from "./efficiency.js";
+import type { NormalizedUsage, PricingRequest, ToolSignals } from "@repospend/types";
+import { attachSignals, claudeSignalRecord, efficiency, fingerprintClaudeSignals } from "./efficiency.js";
 
 it("counts repeated reads across clients, drops and distinct retries without exposing paths", () => {
   const timestamp = "2026-12-12T11:00:00Z";
@@ -132,4 +132,26 @@ it("does not carry recorded Claude effort into an unlabeled request", () => {
     { timestamp: requests[1]!.timestamp },
   ], requests, "/repo", true);
   expect(requests.map(request => request.signals?.effort)).toEqual(["high", undefined]);
+});
+
+it("counts the same signals from fingerprinted Claude records as from raw ones", () => {
+  const time = "2026-12-15T10:00:00Z";
+  const call = (type: string, id: string, name: string, input: unknown) => ({ type, id, name, input });
+  const raw = [
+    { type: "assistant", uuid: "a", timestamp: time, effort: "low", message: { content: [
+      call("tool_use", "1", "Read", { file_path: "src/a.ts", offset: 5 }), call("tool_use", "2", "Bash", { command: "pnpm test", workdir: "/other" }),
+      call("tool_use", "2", "Bash", { command: "duplicate id" }), call("tool_use", "3", "Bash", { command: "sed -n 1,5p a.ts" }), call("tool_use", "4", "Edit", { file_path: "a.ts" }),
+      call("custom_tool_call", "5", "exec", 'tools.exec_command({"cmd":"git status"})'), call("custom_tool_call", "6", "exec", "opaque()"),
+    ] } },
+    { type: "user", uuid: "b", timestamp: time, message: { content: [{ type: "tool_result", tool_use_id: "1", is_error: true, content: "x".repeat(30_001) }] } },
+    { type: "system", uuid: "c", timestamp: time, subtype: "compact_boundary" },
+  ];
+  const signals = (records: unknown[]) => {
+    const request: { timestamp: string; signals?: ToolSignals } = { timestamp: time };
+    attachSignals(records, [request], "/repo", true);
+    return request.signals;
+  };
+  expect(signals(raw)).toMatchObject({ opaqueCalls: 1, large: 1, errors: 1, compactions: 1 });
+  expect(signals(raw)!.commands).toHaveLength(2);
+  expect(signals(fingerprintClaudeSignals(raw.map(claudeSignalRecord), "/repo"))).toEqual(signals(raw));
 });

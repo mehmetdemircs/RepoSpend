@@ -50,6 +50,7 @@ export function buildDashboardSnapshot(input: DashboardSnapshotInput): Dashboard
     const groups = new Map<string, {model:string; effort:string; requests:number; tokens:number}>();
     for (const session of subset) {
       for (const unit of session.pricingRequests ?? []) {
+        if (unit.aggregate) continue;
         const effort = unit.effort ?? unit.signals?.effort ?? "Unknown";
         const model = unit.model ?? "Unknown";
         const key = JSON.stringify([model, effort]);

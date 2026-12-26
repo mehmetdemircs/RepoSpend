@@ -1,158 +1,100 @@
+// Use only the static fictional build. No local dashboard or provider access.
+import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
+import sharp from "sharp";
+import gifenc from "gifenc";
+import { startDemo, launchBrowser } from "./demo-preview.mjs";
 
-const viewport = { width: 2048, height: 1152 };
-const outputDir = path.resolve("docs/screenshots");
-const baseUrl = process.env.REPOSPEND_CAPTURE_URL ?? "http://localhost:2005";
-const dependencyCommand = "REPOSPEND_DEMO_DATA=lotr pnpm dev";
-const captureCommand = "REPOSPEND_DEMO_DATA=lotr pnpm media:capture";
-
-const stills = [
-  { file: "dashboard-overview.png", path: "/?range=custom&from=2026-12-09&to=2026-12-15" },
-  { file: "capacity.png", path: "/capacity" },
-  { file: "efficiency.png", path: "/efficiency" },
-  { file: "agents.png", path: "/agents?range=custom&from=2026-12-09&to=2026-12-15" },
-  { file: "cost-lab.png", path: "/cost-lab?range=custom&from=2026-12-09&to=2026-12-15" },
-  { file: "repos-view.png", path: "/repos?range=custom&from=2026-12-09&to=2026-12-15" },
-  { file: "repo-detail.png", path: "/repos/%2Fdemo%2Fmiddle-earth%2Fone-ring-infra?range=custom&from=2026-12-09&to=2026-12-15" },
-  { file: "models-view.png", path: "/models?range=custom&from=2026-12-09&to=2026-12-15" },
-  { file: "sessions-view.png", path: "/sessions?range=custom&from=2026-12-09&to=2026-12-15" },
-  { file: "session-detail.png", path: "/sessions/lotr-session-001?range=custom&from=2026-12-09&to=2026-12-15" },
-  { file: "agent-friction.png", path: "/agent-friction?range=custom&from=2026-12-09&to=2026-12-15" },
-];
-
-const gifs = [
-  {
-    file: "overview-sessions-tour.gif",
-    steps: [
-      { path: "/?range=custom&from=2026-12-09&to=2026-12-15", hold: 5 },
-      { scrollTo: 560, frames: 6 },
-      { path: "/repos?range=custom&from=2026-12-09&to=2026-12-15", hold: 5 },
-      { path: "/sessions?range=custom&from=2026-12-09&to=2026-12-15", hold: 7 },
-    ],
-  },
-];
-
-async function importDependency(name) {
-  try {
-    return await import(name);
-  } catch (error) {
-    throw new Error(`Missing ${name}. Run:\n\n  pnpm install\n  ${captureCommand}\n`, { cause: error });
-  }
-}
-
-const { chromium } = await importDependency("playwright");
-const { default: sharp } = await importDependency("sharp");
-const gifenc = await importDependency("gifenc");
-const { GIFEncoder, quantize, applyPalette } = gifenc.default ?? gifenc;
-
-await fs.mkdir(outputDir, { recursive: true });
-
-const browser = await chromium.launch({ headless: true });
-const context = await browser.newContext({
-  viewport,
-  deviceScaleFactor: 1.25,
-  locale: "en-US",
-  timezoneId: "UTC",
-  colorScheme: "dark",
-});
-await context.addInitScript(() => {
-  window.localStorage.clear();
-});
-
-const page = await context.newPage();
-// Compare two complete UTC weeks regardless of when the release media is regenerated.
-await page.clock.setFixedTime(new Date("2026-12-16T00:00:00Z"));
-
+const { version } = JSON.parse(await fs.readFile("package.json", "utf8"));
+const output = path.resolve(process.env.REPOSPEND_MEDIA_DIR ?? `marketing/v${version}`);
+await fs.mkdir(path.dirname(output), { recursive: true });
+await fs.mkdir(output);
+const { server, origin } = await startDemo();
+let browser;
+const errors = [];
 try {
-  for (const still of stills) {
-    await goto(page, still.path);
-    if (still.file === "cost-lab.png") {
-      for (const [index, model] of ["gpt-6.3-astra", "claude-opus-5-5", "gemini-4-neon"].entries()) {
-        const name = index ? "Compare model " + (index + 1) : "As if it ran on";
-        await page.getByRole("combobox", { name }).fill(model);
-        await page.getByRole("option", { name: new RegExp("^" + model + " ") }).click();
-        await page.locator(".sim-row").nth(index).waitFor();
-      }
-      await page.evaluate(() => window.scrollTo(0, 0));
-    }
-    await page.screenshot({
-      path: path.join(outputDir, still.file),
-      fullPage: false,
-      animations: "disabled",
-    });
-    if (still.file === "dashboard-overview.png") {
-      await page.getByText("7 active days", { exact: true }).first().waitFor();
-      await page.getByRole("button", { name: "Split by agent" }).click();
-      await page.locator(".timeline-chart-panel .recharts-bar-rectangle path").first().waitFor();
-      await page.screenshot({ path: path.join(outputDir, "usage-by-agent.png"), animations: "disabled" });
-    }
-    console.log(`wrote ${path.join(outputDir, still.file)}`);
+  browser = await launchBrowser();
+  const page = await open(2048, 1152, 1.25);
+  await visit(page, "/");
+  await page.getByText(`v${version} · demo`).waitFor();
+  await shot(page, "dashboard-overview", "$182.86");
+  await page.getByRole("button", { name: "Split by agent" }).click();
+  await page.locator(".timeline-chart-panel .recharts-bar-rectangle path").first().waitFor();
+  await shot(page, "usage-by-agent", "Show total");
+  await page.getByRole("button", { name: /Weekly report/ }).click();
+  await page.getByText("Preview weekly report").click();
+  await shot(page, "weekly-report", "weekly report · fictional demo");
+  await visit(page, "/cost-lab");
+  for (const model of ["GPT-6.3 Astra", "Claude Opus 5.6", "Gemini 4 Neon"]) {
+    await page.locator(".sim-row").filter({ hasText: model }).getByText("140 of 140 requests").waitFor();
   }
-
-  for (const gif of gifs) {
-    const encoder = GIFEncoder();
-    for (const step of gif.steps) {
-      if (step.path) {
-        await goto(page, step.path);
-      }
-      if (step.scrollTo !== undefined) {
-        await scrollFrames(page, encoder, step.scrollTo, step.frames ?? 6);
-      }
-      for (let index = 0; index < (step.hold ?? 0); index += 1) {
-        await writeGifFrame(page, encoder, index === 0 ? 600 : 170);
-      }
-    }
-    encoder.finish();
-    const outputPath = path.join(outputDir, gif.file);
-    await fs.writeFile(outputPath, Buffer.from(encoder.bytesView()));
-    console.log(`wrote ${outputPath}`);
+  await shot(page, "cost-lab", "$101.66");
+  await page.getByText("Value Index", { exact: true }).first().click();
+  await shot(page, "value-index", "59.6");
+  for (const [name, route, result] of [
+    ["capacity", "/capacity", "14% left"],
+    ["agents", "/agents", "38% left"],
+    ["efficiency", "/efficiency", "Large tool results"],
+    ["repos-view", "/repos", "one-ring-infra"],
+    ["repo-detail", "/repos/demo/middle-earth/one-ring-infra", "$75.15"],
+    ["models-view", "/models", "gpt-6.3-astra"],
+    ["sessions-view", "/sessions", "one-ring-infra"],
+    ["session-detail", "/sessions/lotr-session-001", "$47.17"],
+    ["agent-friction", "/agent-friction", "one-ring-infra"],
+  ]) {
+    await visit(page, route);
+    await shot(page, name, result);
   }
+  const mobile = await open(390, 844, 2);
+  await visit(mobile, "/");
+  await shot(mobile, "mobile", "26.9M");
+  assert.deepEqual(errors, []);
 } finally {
-  await browser.close();
+  await browser?.close();
+  await server.close();
 }
 
-async function goto(targetPage, urlPath) {
-  await targetPage.goto(new URL(urlPath, baseUrl).toString(), { waitUntil: "networkidle" });
-  await targetPage.waitForSelector(".app-shell");
-  await targetPage.waitForFunction(() => !document.body.innerText.includes("Loading local AI coding usage"));
-  await assertDemoContent(targetPage);
-  await targetPage.waitForTimeout(350);
+async function open(width, height, deviceScaleFactor) {
+  const page = await browser.newPage({
+    viewport: { width, height }, deviceScaleFactor, locale: "en-US", timezoneId: "UTC",
+    colorScheme: "dark", reducedMotion: "reduce", serviceWorkers: "block",
+  });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin && !url.pathname.startsWith("/api/")) return route.continue();
+    errors.push(url.href);
+    return route.abort();
+  });
+  return page;
 }
 
-function urlIsSummary(page) {
-  return ["/capacity", "/efficiency", "/cost-lab", "/models", "/agent-friction", "/agents"].includes(new URL(page.url()).pathname);
+async function visit(page, route) {
+  await page.goto(origin + route, { waitUntil: "networkidle" });
+  await page.locator(".demo-note").getByText(/Fictional usage and quotas/).waitFor();
 }
 
-async function assertDemoContent(targetPage) {
-  const bodyText = await targetPage.locator("body").innerText();
-  const demoSignals = ["/demo/middle-earth", "Middle-earth", "one-ring-infra", "shire-mobile", "palantir event stream", "lotr-session"];
-  const { repos } = await (await targetPage.request.get(new URL("/api/dashboard",baseUrl).href)).json();
-  if (!repos?.length || !repos.every(repo => repo.id.startsWith("/demo/middle-earth/")) ||
-      (!urlIsSummary(targetPage) && !demoSignals.some(signal => bodyText.includes(signal)))) {
-    throw new Error(`Release media capture requires the LOTR demo dataset. Start the app with:\n\n  ${dependencyCommand}\n\nThen run:\n\n  ${captureCommand}\n`);
-  }
+async function shot(page, name, result) {
+  await page.getByText(result).filter({ visible: true }).first().waitFor();
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(400);
+  const body = await page.innerText("body");
+  assert.doesNotMatch(body, /\/Users\/|\/home\/|Something went wrong/);
+  const png = await page.screenshot({ animations: "disabled" });
+  const { width, height, size } = await sharp(png).png({ compressionLevel: 9, adaptiveFiltering: true })
+    .toFile(path.join(output, name + ".png"));
+  assert.deepEqual([width, height], name === "mobile" ? [780, 1688] : [2560, 1440]);
+  console.log(name, width, height, size, result);
 }
 
-async function scrollFrames(targetPage, encoder, targetY, frameCount) {
-  const startY = await targetPage.evaluate(() => window.scrollY);
-  for (let index = 1; index <= frameCount; index += 1) {
-    const progress = index / frameCount;
-    const eased = 1 - Math.pow(1 - progress, 3);
-    const nextY = Math.round(startY + (targetY - startY) * eased);
-    await targetPage.evaluate((y) => window.scrollTo({ top: y, behavior: "instant" }), nextY);
-    await targetPage.waitForTimeout(80);
-    await writeGifFrame(targetPage, encoder, 170);
-  }
+const encoder = gifenc.GIFEncoder();
+for (const name of ["dashboard-overview", "repo-detail", "session-detail", "cost-lab", "capacity", "weekly-report"]) {
+  const data = await sharp(path.join(output, name + ".png")).resize(1600).ensureAlpha().raw().toBuffer();
+  const palette = gifenc.quantize(data, 256, { format: "rgba4444" });
+  encoder.writeFrame(gifenc.applyPalette(data, palette, "rgba4444"), 1600, 900, { palette, delay: 3200 });
 }
-
-async function writeGifFrame(targetPage, encoder, delay) {
-  const png = await targetPage.screenshot({ fullPage: false, animations: "disabled" });
-  const { data, info } = await sharp(png)
-    .ensureAlpha()
-    .raw()
-    .toBuffer({ resolveWithObject: true });
-  const palette = quantize(data, 256, { format: "rgba4444" });
-  const indexed = applyPalette(data, palette, "rgba4444");
-  encoder.writeFrame(indexed, info.width, info.height, { palette, delay });
-}
+encoder.finish();
+await fs.writeFile(path.join(output, "overview-sessions-tour.gif"), encoder.bytesView());
+console.log("Saved tour and stills to", output);

@@ -212,6 +212,12 @@
 .capacity-strip strong {
   color: #f1f5f9;
 }
+.capacity-strip > span:not(:first-child) > small {
+  flex-basis: 100%;
+  order: 1;
+  font-size: 12px;
+  line-height: 1.3;
+}
 .capacity-strip progress,
 .balance progress,
 .reduction-bars progress {

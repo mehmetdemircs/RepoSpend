@@ -186,12 +186,19 @@ describe("git commit reader", () => {
     const plain = fs.mkdtempSync(path.join(os.tmpdir(), "repospend-plain-"));
     try {
       // Outside any repository, git fails and the repo counts as skipped.
-      const input = await readCommitInput({ repos: [{ repoRoot: plain }], sinceMs: 0, untilMs: Date.now(), reposConsidered: 1 }, 24, async () => undefined);
+      const input = await readCommitInput({ repos: [{ repoRoot: plain }], sinceMs: 0, untilMs: Date.now(), reposConsidered: 1 }, 24, undefined, async () => undefined);
       expect(input).toMatchObject({ reposSkipped: 1, reposConsidered: 1 });
       expect(input.byRepo.size).toBe(0);
     } finally {
       fs.rmSync(plain, { recursive: true, force: true });
     }
+  });
+
+  it("stops git when the request is dropped", async () => {
+    const dropped = new AbortController();
+    dropped.abort();
+    // The same call without the signal finds the commit.
+    expect(await readGitCommits(repo, Date.parse("2026-12-10T00:00:00Z"), Date.parse("2026-12-11T00:00:00Z"), dropped.signal)).toBeUndefined();
   });
 
   it("parses only well-formed log lines", () => {

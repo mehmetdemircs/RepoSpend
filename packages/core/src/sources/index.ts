@@ -2,7 +2,7 @@ import type { NormalizedUsage, RepoSpendConfig, SourceStatus } from "@repospend/
 import type { PricingTable } from "../pricing.js";
 import { scanAntigravity, type AntigravityScanStats } from "./antigravity.js";
 import { scanClaude, type ClaudeScanStats } from "./claude.js";
-import { scanCodex, type CodexScanStats } from "./codex.js";
+import { prepareCodexScan, scanCodex, type CodexPreparation, type CodexScanStats } from "./codex.js";
 import { scanCopilot, type CopilotScanStats } from "./copilot.js";
 import { scanCursor, type CursorScanStats } from "./cursor.js";
 import { scanGeminiCli, type GeminiCliScanStats } from "./gemini-cli.js";
@@ -23,6 +23,7 @@ export interface UsageSourceScanOptions {
   geminiHome?: string;
   opencodeHome?: string;
   scanWindow?: SourceScanWindow;
+  codexPrepared?: CodexPreparation;
 }
 
 export interface UsageSourceScanResult {
@@ -74,6 +75,7 @@ export function scanUsageSources(options: UsageSourceScanOptions): UsageSourceSc
       ...(home ? { [entry.homeOption]: home } : {}),
       ...(options.config ? { config: options.config } : {}),
       ...(options.scanWindow ? { scanWindow: options.scanWindow } : {}),
+      ...(options.codexPrepared && entry.adapter.id === "codex" ? { prepared: options.codexPrepared } : {}),
       pricing: options.pricing,
     });
     sources.push(result.source);
@@ -82,4 +84,11 @@ export function scanUsageSources(options: UsageSourceScanOptions): UsageSourceSc
   }
 
   return { sources, sourceStats, sessions };
+}
+
+/** Full scan, including compressed Codex transcripts that the synchronous adapters cannot decompress themselves. */
+export async function scanAllUsageSources(options: UsageSourceScanOptions, parseElsewhere?: (files: string[]) => Promise<void>): Promise<UsageSourceScanResult> {
+  if (options.partition === "other") return scanUsageSources(options);
+  const codexPrepared = await prepareCodexScan(options, parseElsewhere);
+  return scanUsageSources({ ...options, codexPrepared });
 }
