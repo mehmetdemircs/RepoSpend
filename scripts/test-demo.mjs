@@ -15,12 +15,55 @@ async function crawl(path, type) {
   return response.text();
 }
 
+const agentExamples = ["/agents?source=claude", "/agents?source=codex"];
+const staticCopy = new Map();
+
+async function checkMetadata(page, path, html) {
+  const { titles, descriptions, social } = await page.evaluate(source => {
+    const { head } = source ? new DOMParser().parseFromString(source, "text/html") : document;
+    return {
+      titles: Array.from(head.querySelectorAll("title"), tag => tag.textContent),
+      descriptions: Array.from(head.querySelectorAll('meta[name="description"]'), tag => tag.content),
+      social: Array.from(head.querySelectorAll('meta[property^="og:"], meta[name^="twitter:"]'),
+        tag => [tag.getAttribute("property") || tag.name, tag.content]),
+    };
+  }, html);
+  assert.equal(titles.length, 1, path);
+  assert.equal(descriptions.length, 1, path);
+  const [title] = titles;
+  const [description] = descriptions;
+  const image = "https://repospend.com/og-image.png";
+  const tags = Object.fromEntries(social);
+  assert.equal(social.length, Object.keys(tags).length, path);
+  assert.equal(tags["og:url"], host + path, path);
+  assert.equal(tags["og:type"], "website", path);
+  assert.equal(tags["og:image:width"], "1200", path);
+  assert.equal(tags["og:image:height"], "588", path);
+  assert.equal(tags["twitter:card"], "summary_large_image", path);
+  for (const prefix of ["og", "twitter"]) {
+    assert.equal(tags[prefix + ":title"], title, path);
+    assert.equal(tags[prefix + ":description"], description, path);
+    assert.equal(tags[prefix + ":image"], image, path);
+    assert.ok(tags[prefix + ":image:alt"], path);
+  }
+  return { title, description };
+}
+
 async function checkHead(page, found = true) {
   const { pathname, search } = new URL(page.url());
+  const agent = agentExamples.includes(pathname + search);
+  const path = agent ? pathname : pathname + search;
   const robots = await page.locator('meta[name="robots"]').getAttribute("content");
   assert.equal(robots, found ? "index,follow" : "noindex,follow", page.url());
   const canonical = await page.locator('link[rel="canonical"]').evaluateAll(links => links.map(link => link.href));
-  assert.deepEqual(canonical, found ? [host + pathname + search] : [], page.url());
+  assert.deepEqual(canonical, found ? [host + path] : [], page.url());
+  if (!found) {
+    assert.equal(await page.locator('meta[property^="og:"], meta[name^="twitter:"]').count(), 0);
+    return;
+  }
+  const copy = await checkMetadata(page, path);
+  if (agent) assert.equal(copy.title, (search === "?source=claude" ? "Claude Code" : "Codex") + " usage: RepoSpend demo");
+  else assert.deepEqual(copy, staticCopy.get(pathname), path);
 }
 
 let browser;
@@ -34,27 +77,39 @@ try {
     assert.equal(url.origin, host);
     return url.pathname + url.search;
   });
-  for (const path of [...reports, "/agents?source=claude", "/sessions/lotr-session-001",
+  for (const path of [...reports, "/sessions/lotr-session-001",
     "/sessions/lotr-review-0?range=last14", "/repos/demo/middle-earth/one-ring-infra"]) assert.ok(paths.includes(path), path);
   const titles = new Set();
   const descriptions = new Set();
   const links = new Set();
-  const documents = paths.filter(path => !path.startsWith("/agents?"));
-  for (const path of documents) {
+  assert.ok(!paths.some(path => path.startsWith("/agents?")));
+  browser = await launchBrowser();
+  const parser = await browser.newPage();
+  for (const path of paths) {
     const html = await crawl(path, "text/html");
     assert.match(html, /name="robots" content="index,follow"/);
     assert.ok(html.includes(`rel="canonical" href="${host}${path}"`), path);
     assert.match(html, /<h1[^>]*>[^<]+<\/h1>/);
     assert.match(html, /connect-src 'none'/);
     for (const link of html.matchAll(/<a [^>]*href="([^"]+)"/g)) links.add(link[1]);
-    titles.add(html.match(/<title>(.+?)<\/title>/)[1]);
-    descriptions.add(html.match(/name="description" content="([^"]+)"/)[1]);
+    const copy = await checkMetadata(parser, path, html);
+    staticCopy.set(new URL(host + path).pathname, copy);
+    assert.ok(copy.title.length > 0 && Array.from(copy.title).length <= 70, path);
+    if (["/capacity", "/sessions/lotr-review-13", "/sessions/lotr-review-16"].includes(path))
+      assert.ok(copy.description.length >= 100 && copy.description.length <= 160, path);
+    titles.add(copy.title);
+    descriptions.add(copy.description);
   }
-  assert.deepEqual(links, new Set(paths));
-  assert.equal(titles.size, documents.length);
-  assert.equal(descriptions.size, documents.length);
-  console.log(`Crawled ${documents.length} static documents and ${paths.length} sitemap entries`);
-  browser = await launchBrowser();
+  for (const path of agentExamples) {
+    const html = await crawl(path, "text/html");
+    assert.ok(html.includes(`rel="canonical" href="${host}/agents"`), path);
+    assert.deepEqual(await checkMetadata(parser, "/agents", html), staticCopy.get("/agents"));
+  }
+  await parser.close();
+  assert.deepEqual(links, new Set([...paths, ...agentExamples]));
+  assert.equal(titles.size, paths.length);
+  assert.equal(descriptions.size, paths.length);
+  console.log(`Crawled ${paths.length} sitemap entries and both agent examples`);
   for (const width of [1440, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 940 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(6500);
@@ -80,7 +135,7 @@ try {
     }
     for (const [path, expected] of Object.entries({
       "": "26.9M", "#by-agent": "Show total", capacity: "14% left", agents: "38% left",
-      "agents?source=claude": "Claude Code", "commands": "one-ring-infra", repos: "one-ring-infra",
+      "agents?source=claude": "Claude Code", "agents?source=codex": "Codex", "commands": "one-ring-infra", repos: "one-ring-infra",
       "repos/demo/middle-earth/one-ring-infra": "$75.15", models: "gpt-6.3-astra",
       sessions: "one-ring-infra", "sessions/lotr-session-001": "$47.17",
       efficiency: "Large tool results", "cost-lab": "Simulator", rtk: "Eligible commands",
@@ -100,6 +155,7 @@ try {
         assert.ok(await evidence.count() <= 10);
         await evidence.first().click();
         await page.waitForURL("**/sessions/**");
+        await checkHead(page);
         await page.goto(origin + "/");
         const journeys = page.getByRole("navigation", { name: "Demo journeys" });
         for (const [name, result] of [[/Trace a repo/, "$75.15"], [/Compare rates/, "Simulator"], [/Check resets/, "14% left"]]) {
@@ -163,6 +219,7 @@ try {
       await page.locator(".demo-note").waitFor();
       assert.equal(await page.locator('meta[name="robots"]').getAttribute("content"), "noindex,follow");
       assert.equal(await page.locator('link[rel="canonical"]').getAttribute("href"), host + "/agents");
+      assert.deepEqual(await checkMetadata(page, "/agents"), staticCopy.get("/agents"));
     }
     const oldSession = origin + "/sessions/lotr-review-0?range=last7";
     await page.goto(oldSession);

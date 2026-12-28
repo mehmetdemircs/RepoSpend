@@ -36,13 +36,19 @@ host. Serve the generated HTML files at their extensionless paths before the
 SPA fallback. Preserve repository paths and disable injected analytics.
 
 The static export includes robots.txt and a sitemap for every report, settings,
-fictional repository and session, plus example agent filters. Older comparison
-sessions link to the 14-day view. Other valid filter combinations are indexable
-without enumerating arbitrary dates or filter combinations. Static assets share
-one HTML response per path. Filtered URLs rely on the rendered canonical after
-JavaScript runs, including the two agent examples in the sitemap. Crawlers may
-select the unfiltered page instead. The dashboard also updates the canonical
-on history navigation. Invalid date ranges and unknown agent, app,
+fictional repository and session. Older comparison sessions keep
+`?range=last14` in links, canonicals and the sitemap. The Claude Code and Codex
+examples remain linked and filterable at `/agents?source=claude` and
+`/agents?source=codex`. Both canonicalize to `/agents` before and after JavaScript
+runs and stay out of the sitemap. Other valid filter combinations remain
+indexable and keep their rendered query URLs.
+
+Each path serves one HTML file with Open Graph and X large card metadata.
+The dashboard updates sharing details and canonicals on navigation, including
+Back and Forward. The 1200 × 588 image at `https://repospend.com/og-image.png`
+is for social crawlers. The demo makes no request for it.
+
+Invalid date ranges and unknown agent, app,
 repository or model filter values get noindex and the base canonical. The legacy /commands link resolves to /agent-friction.
 Unknown navigation paths can receive the overview HTML with HTTP 200 under the
 SPA fallback. After JavaScript runs they show a missing-page message with

@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { demoInputs } from "../server/src/demo/fixtures";
-import { agentFilters, DemoGuide, demoMeta, demoOrigin, demoPages } from "./src/demo-pages";
+import { DemoGuide, demoMeta, demoOrigin, demoPages } from "./src/demo-pages";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { version } from "../../package.json";
@@ -40,10 +40,10 @@ export default defineConfig({
       const template = String(index.source);
       const pages = demoPages(demoInputs);
       for (const page of pages) {
-        const { title, description, canonical } = demoMeta(page);
+        const { title, tags, canonical } = demoMeta(page);
         const head = [
           createElement("title", { key: "title" }, title),
-          createElement("meta", { key: "description", name: "description", content: description }),
+          ...tags.map(({ attribute, key, content }) => createElement("meta", { key, [attribute]: key, content })),
           createElement("meta", { key: "robots", name: "robots", content: "index,follow" }),
           createElement("link", { key: "canonical", rel: "canonical", href: canonical }),
         ];
@@ -58,7 +58,7 @@ export default defineConfig({
         else this.emitFile({ type: "asset", fileName: page.path.slice(1) + ".html", source });
         if (page.path === "/agent-friction") this.emitFile({ type: "asset", fileName: "commands.html", source });
       }
-      const urls = [...pages.map(page => demoMeta(page).canonical), ...agentFilters.map(item => demoOrigin + item.path)];
+      const urls = pages.map(page => demoMeta(page).canonical);
       this.emitFile({ type: "asset", fileName: "robots.txt",
         source: `User-agent: *\nAllow: /\nSitemap: ${demoOrigin}/sitemap.xml\n` });
       this.emitFile({ type: "asset", fileName: "sitemap.xml",

@@ -62,7 +62,7 @@ type Sample = {
   inputTokens: number; outputTokens: number; reasoningTokens: number;
 };
 type Page = { path: string; label: string; heading: string; description: string; example?: string; search?: string };
-export const agentFilters = [
+const agentFilters = [
   { path: "/agents?source=claude", label: "Claude Code" },
   { path: "/agents?source=codex", label: "Codex" },
 ];
@@ -106,13 +106,35 @@ export function DemoGuide({ page, pages, initial = false }: { page: Page; pages:
   </section>;
 }
 
+const searchTitles: Record<string, string> = {
+  "/sessions/lotr-session-003": "Opus 5.5 token spike after second breakfast",
+  "/sessions/lotr-session-009": "Tighten city-gate roles with Mythos 5.2",
+  "/sessions/lotr-session-014": "Offline pantry sync in Bag End with Sonnet 5.5",
+  "/sessions/lotr-session-016": "Trace Copilot summaries of seeing-stone alerts",
+};
+const searchDescriptions: Record<string, string> = {
+  "/capacity": "Compare simulated Codex, Claude Code and Antigravity limits. See how much quota remains and when each usage window resets.",
+  "/sessions/lotr-review-13": "See how many input and output tokens Codex used to test the retry budget in a fictional gondor-api session with GPT-6.2 Sol.",
+  "/sessions/lotr-review-16": "Inspect token usage and commands from a fictional Codex session checking endpoint examples in gondor-api with GPT-6.1 Terra.",
+};
+
 export function demoMeta(page: Page, search = page.search ?? "") {
   const agent = agentFilters.find(item => item.path === page.path + search);
-  return {
-    title: (agent ? agent.label + " usage" : page.heading) + ": RepoSpend demo",
-    description: agent ? `Explore ${agent.label} sessions, tokens and estimated API-equivalent cost in a fictional week of coding.` : page.description,
-    canonical: demoOrigin + page.path + search,
-  };
+  const title = (agent ? agent.label + " usage" : searchTitles[page.path] ?? page.heading) + ": RepoSpend demo";
+  const description = agent ? `Explore ${agent.label} sessions, tokens and estimated API-equivalent cost in a fictional week of coding.`
+    : searchDescriptions[page.path] ?? page.description;
+  const canonical = demoOrigin + page.path + (agent ? "" : search);
+  const image = "https://repospend.com/og-image.png";
+  const alt = "RepoSpend dashboard showing AI coding usage by repository";
+  const tags = Object.entries({
+    description,
+    "og:type": "website", "og:site_name": "RepoSpend", "og:url": canonical,
+    "og:title": title, "og:description": description, "og:image": image,
+    "og:image:width": "1200", "og:image:height": "588", "og:image:alt": alt,
+    "twitter:card": "summary_large_image", "twitter:title": title,
+    "twitter:description": description, "twitter:image": image, "twitter:image:alt": alt,
+  }).map(([key, content]) => ({ attribute: key.startsWith("og:") ? "property" : "name", key, content }));
+  return { title, canonical, tags };
 }
 
 export function syncDemoHead(page: Page | undefined) {
@@ -122,11 +144,18 @@ export function syncDemoHead(page: Page | undefined) {
   if (!page) {
     document.title = "Page not found: RepoSpend demo";
     canonical.remove();
+    document.head.querySelectorAll('meta[property^="og:"], meta[name^="twitter:"]').forEach(tag => tag.remove());
+    document.querySelector<HTMLMetaElement>('meta[name="description"]')!.content = "This demo page could not be found.";
     return;
   }
   const meta = demoMeta(page, valid ? location.search : undefined);
   document.title = meta.title;
-  document.querySelector<HTMLMetaElement>('meta[name="description"]')!.content = meta.description;
+  for (const { attribute, key, content } of meta.tags) {
+    const tag = document.head.querySelector<HTMLMetaElement>(`meta[${attribute}="${key}"]`) ?? document.createElement("meta");
+    tag.setAttribute(attribute, key);
+    tag.content = content;
+    if (!tag.isConnected) document.head.append(tag);
+  }
   canonical.rel = "canonical";
   canonical.href = meta.canonical;
   if (!canonical.isConnected) document.head.append(canonical);
