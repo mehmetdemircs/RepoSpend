@@ -106,6 +106,7 @@ import {
 } from "./ui-utils";
 import {
   agentFrictionRepos,
+  repoReviewCost,
   aggregationMethodLabel,
   compactModelLabel,
   confidenceLabel,
@@ -253,6 +254,7 @@ const diagnosticViews = [
 const pages = publicDemo ? demoPages(demoInputs) : [];
 function App() {
   const [menuOpen,setMenuOpen] = React.useState(false);
+  const menuButton = React.useRef<HTMLButtonElement>(null);
   const initialUrlState = React.useMemo(() => parseUrlState(), []);
   const [data, setData] = React.useState<ApiData | null>(null);
   const [optionsSnapshot, setOptionsSnapshot] = React.useState<{query:string; data:ApiData; at:number} | null>(null);
@@ -580,7 +582,7 @@ function App() {
   };
   return (
     <main className={`app-shell ${dense?"dense":""} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
-      <aside className="sidebar" onKeyDown={event=>{if (event.key==="Escape") setMenuOpen(false);}}>
+      <aside className="sidebar" onKeyDown={event=>{if (event.key==="Escape" && menuOpen) {setMenuOpen(false); menuButton.current?.focus();}}}>
         <div className="brand-lockup">
           <div className="brand-mark">
             <ChartNoAxesCombined className="h-6 w-6" aria-hidden />
@@ -589,7 +591,7 @@ function App() {
             <h1>RepoSpend</h1>
             <p>{demoNow ? "Middle-earth demo" : "Local analytics"}</p>
           </div>
-          <button type="button" aria-controls="primary-nav" aria-expanded={menuOpen} className="button mobile-menu" onClick={()=>setMenuOpen(open=>!open)}>{menuOpen?"Close menu":"Menu"}</button>
+          <button ref={menuButton} type="button" aria-controls="primary-nav" aria-expanded={menuOpen} className="button mobile-menu" onClick={()=>setMenuOpen(open=>!open)}>{menuOpen?"Close menu":"Menu"}</button>
           <button
             className="sidebar-toggle"
             type="button"
@@ -5037,17 +5039,18 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
   const topReviewRepo = affectedRepos.find((repo) => repo.importantFailures > 0 || repo.repeatedFailureClusters > 0 || repo.sessionsNeedingReview > 0);
   const topReviewSession = topReviewRepo ? sortedReviewSessions.find((session) => session.repoRoot === topReviewRepo.repoRoot) ?? sortedReviewSessions[0] : sortedReviewSessions[0];
   const reviewCost = sessionCostTotal(reviewSessions);
+  const recommendationCost = topReviewRepo ? repoReviewCost(data.sessions, topReviewRepo.repoRoot) : sessionCostTotal(topReviewSession ? [topReviewSession] : []);
   const classifiedCount = data.sessions.filter((session) => session.sourceClient === "codex").length;
   return (
     <section className="mt-4 space-y-4">
       <p className="scope-note">Shell classification covers {count(classifiedCount,"Codex session")} of {data.sessions.length.toLocaleString()} matched sessions. Other clients are unclassified here.</p>
-      <AgentFrictionActionPanel topRepo={topReviewRepo} topSession={topReviewSession} reviewCost={reviewCost} classifiedCount={classifiedCount} totalCount={data.sessions.length} onOpenRepo={onOpenRepo} onOpenSession={onOpenSession} />
+      <AgentFrictionActionPanel topRepo={topReviewRepo} topSession={topReviewSession} reviewCost={recommendationCost} classifiedCount={classifiedCount} totalCount={data.sessions.length} onOpenRepo={onOpenRepo} onOpenSession={onOpenSession} />
       <div className="page-summary-panel">
         <MiniStat label="Possible failed commands" value={<CountValue value={data.summary.importantCommandFailures} noun="command" />} />
         <MiniStat label="Repeated failure clusters" value={<CountValue value={data.summary.repeatedFailureClusters} noun="cluster" />} />
         <MiniStat label="Harmless non-zero exits" value={<CountValue value={data.summary.harmlessNonZeroEvents + data.summary.exploratoryMisses} noun="event" />} />
         <MiniStat label="Sessions with command issues" value={<CountValue value={reviewSessions.length} noun="session" />} />
-        <MiniStat label="Cost under review" value={reviewSessions.length ? <CostValue value={reviewCost.estimatedCostUsd} breakdown={reviewCost} /> : "—"} />
+        <MiniStat label="Cost under review, current selection" value={reviewSessions.length ? <CostValue value={reviewCost.estimatedCostUsd} breakdown={reviewCost} /> : "—"} />
         <MiniStat label="Top affected repo / folder" value={topRepo ? topRepo.repoName : "None"} />
       </div>
       <p className="text-xs text-slate-500">Total non-zero command events: {count(data.summary.nonZeroCommandEvents, "event")}.</p>
@@ -5145,8 +5148,8 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
               </thead>
               <tbody>
                 {reviewPager.items.map((session) => (
-                  <tr className="clickable-row" key={session.id} role="button" tabIndex={0} onClick={() => onOpenSession(session.id, "files")} onKeyDown={(event) => activateClickableRow(event, () => onOpenSession(session.id, "files"))}>
-                    <td className="max-w-80 truncate font-medium" title={sessionDisplayTitle(session)}>{sessionDisplayTitle(session)}</td>
+                  <tr className="clickable-row" key={session.id} onClick={() => onOpenSession(session.id, "files")}>
+                    <td className="max-w-80 font-medium"><button type="button" className="row-link-button" title={sessionDisplayTitle(session)}>{sessionDisplayTitle(session)}</button></td>
                     <td><RepoLabel name={session.repoName} verified={sessionIsRepoVerified(session)} /></td>
                     <td><CommandSignalCell session={session} /></td>
                     <td><OutcomeBadge outcome={session.sessionOutcome} /></td>
@@ -5181,8 +5184,8 @@ function AgentFrictionPage({ data, onOpenRepo, onOpenSession, displaySettings, s
               </thead>
               <tbody>
                 {harmlessPager.items.map((session) => (
-                  <tr className="clickable-row" key={session.id} role="button" tabIndex={0} onClick={() => onOpenSession(session.id)} onKeyDown={(event) => activateClickableRow(event, () => onOpenSession(session.id))}>
-                    <td className="max-w-96 truncate font-medium" title={sessionDisplayTitle(session)}>{sessionDisplayTitle(session)}</td>
+                  <tr className="clickable-row" key={session.id} onClick={() => onOpenSession(session.id)}>
+                    <td className="max-w-96 font-medium"><button type="button" className="row-link-button" title={sessionDisplayTitle(session)}>{sessionDisplayTitle(session)}</button></td>
                     <td>{session.repoName}</td>
                     <td><CountValue value={session.harmlessNonZeroEvents ?? 0} noun="event" showUnit={false} /></td>
                     <td><CountValue value={session.exploratoryMisses ?? 0} noun="miss" showUnit={false} /></td>

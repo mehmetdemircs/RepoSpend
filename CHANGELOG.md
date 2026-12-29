@@ -2,6 +2,11 @@
 
 All notable changes to RepoSpend will be documented in this file.
 
+## Unreleased
+
+- The Agent friction recommendation shows the cost of sessions to review in the repo it names. It used to add every repo's sessions. The total is labeled as covering the current selection, so it stays accurate when filters are on.
+- Session rows on Agent friction keep their table structure for screen readers, with the title as the button. Closing the mobile menu with Escape returns focus to **Menu**.
+
 ## 0.4.2
 
 - The static demo links directly from Overview to a sample repository, Cost lab, Capacity and the weekly report. The README uses versioned website images so the npm package no longer needs screenshot PNGs.

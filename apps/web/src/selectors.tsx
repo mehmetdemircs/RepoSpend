@@ -529,6 +529,11 @@ export function agentFrictionRepos(sessions: Session[]): AgentFrictionRepo[] {
   return [...groups.values()].sort((a, b) => b.importantFailures - a.importantFailures || b.repeatedFailureClusters - a.repeatedFailureClusters || b.totalTokens - a.totalTokens);
 }
 
+/** Cost of one repo's sessions that need command review, so a recommendation never quotes other repos' spend. */
+export function repoReviewCost(sessions: Session[], repoRoot: string) {
+  return sessionCostTotal(sessions.filter((session) => session.repoRoot === repoRoot && sessionNeedsCommandReview(session)));
+}
+
 export function repoProductWarnings(repo: UsageGroup, sessions: Session[]): string[] {
   const warnings: string[] = [];
   if (sessions.some((session) => (session.fileEditCount ?? 0) === 0 && session.totalTokens >= 1_000_000)) warnings.push("high-token no-edit");

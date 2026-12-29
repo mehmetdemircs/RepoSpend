@@ -3,7 +3,7 @@ import type { Session } from "./app-types";
 import { savedSessionColumns, sessionFullTitle, sessionModelSummary, sessionShortId, sessionTitleSource, sortSessionRows } from "./selectors";
 import { costLabel, currencyCompact } from "./format";
 import { agentRows } from "./agents";
-import { agentFrictionRepos, sessionBadges, sessionConcernSignals, sessionCostOutlierThreshold, sessionCostTotal } from "./selectors";
+import { agentFrictionRepos, repoReviewCost, sessionBadges, sessionConcernSignals, sessionCostOutlierThreshold, sessionCostTotal } from "./selectors";
 import { sessionSearchItem } from "./view-tools";
 import { longContextCardLabel, isLocalProvider, pricingRowUsage, localZeroKeysFromWarnings, zeroRateProviders, changedPricingModels, fillDayGaps, nextPricingDraft, freeModelsFromWarnings, pricingFree, pricingMissing } from "./selectors";
 import { compactModelLabel, modelProviderLabel, modelUsageRows, objectsToCsv, pricingEditModel, pricingGapReason, pricingRows, pricingRowNote, readableWarning, repoDailyBreakdown, repoModelBreakdown, sessionDisplayTitle, sessionMatchesSearch, unpricedModelsFromWarnings, usedPricingModels } from "./selectors";
@@ -57,6 +57,14 @@ describe("web selectors", () => {
     expect(repoDailyBreakdown([partial])[0]).toMatchObject({ estimatedCostUsd: 2, unpricedTokens: 40 });
     // The subtotal counts toward the agent's cost but not toward its median.
     expect(agentRows([partial, full])[0]).toMatchObject({ cost: 8, gap: true, priced: 1, median: 6 });
+  });
+
+  it("prices a review recommendation from the named repo only", () => {
+    const review = (repoRoot: string, estimatedCostUsd: number, importantCommandFailures = 1) =>
+      ({ repoRoot, repoName: repoRoot, importantCommandFailures, harmlessNonZeroEvents: 1, totalTokens: 10, estimatedCostUsd }) as unknown as Session;
+    const sessions = [review("a", 1), review("a", 2), review("a", 50, 0), review("b", 10), review("c", 100)];
+    expect(repoReviewCost(sessions, "a").estimatedCostUsd).toBe(3);
+    expect(agentFrictionRepos(sessions)[0]).toMatchObject({ repoRoot: "a", sessionsNeedingReview: 2 });
   });
 
   it("sets the cost outlier threshold from fully priced sessions only", () => {

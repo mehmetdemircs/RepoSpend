@@ -214,6 +214,11 @@ try {
     await page.getByText(/26.9M/).first().waitFor();
     assert.deepEqual(errors, []);
     await checkHead(page);
+    await page.goto(origin + "/agent-friction?repo=mordor-ci");
+    const reviewCost = page.locator(".mini-stat").filter({ hasText: "Cost under review" });
+    await reviewCost.getByText("$32.12").waitFor();
+    assert.equal(await reviewCost.locator(".mini-stat-label").textContent(), "Cost under review, current selection");
+    assert.deepEqual(errors, []);
     for (const query of ["source=bogus", "range=custom&from=bogus", "range=custom&to=2026-02-30"]) {
       await page.goto(origin + "/agents?" + query);
       await page.locator(".demo-note").waitFor();
