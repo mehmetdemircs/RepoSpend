@@ -65,12 +65,26 @@ export function buildUrlSearch({
   setListParam(params, "sourceApp", filters.sourceApp);
   setListParam(params, "repo", filters.repo);
   setListParam(params, "model", filters.model);
+  appendRange(params, rangePreset, filters, includeDefaultRange);
+  if (metric !== "totalTokens") params.set("metric", metric);
+  return queryString(params);
+}
+
+export function buildRangeSearch(rangePreset: RangePreset, filters: Filters): string {
+  const params = new URLSearchParams();
+  appendRange(params, rangePreset, filters, false);
+  return queryString(params);
+}
+
+function appendRange(params: URLSearchParams, rangePreset: RangePreset, filters: Filters, includeDefaultRange: boolean) {
   if (includeDefaultRange || rangePreset !== "last7") params.set("range", rangePreset);
   if (rangePreset === "custom") {
     if (filters.from) params.set("from", dateInputValue(filters.from));
     if (filters.to) params.set("to", dateInputValue(filters.to));
   }
-  if (metric !== "totalTokens") params.set("metric", metric);
+}
+
+function queryString(params: URLSearchParams): string {
   const search = params.toString();
   return search ? `?${search}` : "";
 }

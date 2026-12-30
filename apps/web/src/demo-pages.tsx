@@ -61,23 +61,25 @@ type Sample = {
   id: string; repo: string; title: string; model: string; sourceApp: string; dayOffset?: number;
   inputTokens: number; outputTokens: number; reasoningTokens: number;
 };
-type Page = { path: string; label: string; heading: string; description: string; example?: string; search?: string };
+type Page = { path: string; label: string; heading: string; description: string; example?: string; search?: string; repo?: string };
 const agentFilters = [
   { path: "/agents?source=claude", label: "Claude Code" },
   { path: "/agents?source=codex", label: "Codex" },
 ];
 
+const repoPath = (repo: string) => "/repos/demo/middle-earth/" + repo;
+
 export function demoPages(inputs: readonly Sample[]): Page[] {
   const repos = [...new Set(inputs.map(row => row.repo))].map(repo => {
     const first = inputs.find(row => row.repo === repo)!;
     return {
-      path: "/repos/demo/middle-earth/" + repo, label: repo, heading: repo + " repository usage",
+      path: repoPath(repo), label: repo, heading: repo + " repository usage",
       description: `Inspect AI coding activity in the fictional ${repo} repository. Compare sessions, token counts and estimated API-equivalent cost.`,
       example: `Open “${first.title}” to see how ${first.sourceApp} used ${first.model}.`,
     };
   });
   const sessions = inputs.map(row => ({
-    path: "/sessions/" + row.id, label: row.title, heading: row.title,
+    path: "/sessions/" + row.id, repo: row.repo, label: row.title, heading: row.title,
     description: `Explore “${row.title}”, a fictional ${row.sourceApp} session in ${row.repo} using ${row.model}.`,
     example: `This session used ${row.inputTokens.toLocaleString("en-US")} input tokens, ${row.outputTokens.toLocaleString("en-US")} output tokens and ${row.reasoningTokens.toLocaleString("en-US")} reasoning tokens.`,
     search: (row.dayOffset ?? 0) < -6 ? "?range=last14" : "",
@@ -85,23 +87,38 @@ export function demoPages(inputs: readonly Sample[]): Page[] {
   return [...reports, ...repos, ...sessions];
 }
 
-export function DemoGuide({ page, pages, initial = false }: { page: Page; pages: Page[]; initial?: boolean }): React.ReactElement {
+export function DemoGuide({ page, pages, initial = false, rangeSearch = "", inRange }: {
+  page: Page; pages: Page[]; initial?: boolean; rangeSearch?: string; inRange?: (sessionId: string) => boolean;
+}): React.ReactElement {
   const Heading = initial ? "h1" : "h2";
-  const records = pages.filter(item => item.path.startsWith(page.path + "/"));
+  const repoDetail = page.path.startsWith("/repos/");
+  const activeRange = repoDetail || page.repo ? rangeSearch : "";
+  const records = pages.filter(item => repoDetail ? item.repo === page.label : item.path.startsWith(page.path + "/"));
   return <section className="mx-auto my-8 max-w-3xl space-y-3 px-4 text-sm leading-relaxed text-slate-300">
     <Heading className="text-xl font-semibold text-white">{page.heading}</Heading>
     <p>{page.description}</p>
     {page.example && <p>{page.example}</p>}
+    {page.repo && <p>
+      <a className="text-[#78f3dd] hover:underline focus-visible:underline" href={repoPath(page.repo) + activeRange}>View {page.repo} repository</a>
+    </p>}
     {initial && <noscript>Enable JavaScript to explore the fictional workspace. No sign-in or local files required.</noscript>}
     <nav aria-label="Explore the demo" className="flex flex-wrap gap-x-5 gap-y-3 text-[#78f3dd]">
       {reports.map(item => <a key={item.path} href={item.path} className="py-1 hover:underline focus-visible:underline">{item.label}</a>)}
       {page.path === "/agents" && agentFilters.map(item => <a key={item.path} href={item.path} className="py-1 hover:underline focus-visible:underline">{item.label}</a>)}
     </nav>
-    {records.length > 0 && <details>
-      <summary className="cursor-pointer">All sample {page.label.toLowerCase()}</summary>
-      <ul>{records.map(item => <li key={item.path} className="mt-2">
-        <a className="text-[#78f3dd] hover:underline focus-visible:underline" href={item.path + (item.search ?? "")}>{item.label}</a>
-      </li>)}</ul>
+    {records.length > 0 && <details open={repoDetail}>
+      <summary className="cursor-pointer">{repoDetail ? `All sample sessions in ${page.label}` : `All sample ${page.label.toLowerCase()}`}</summary>
+      <ul>{records.map(item => {
+        // The directory includes every sample. Fall back to its known working
+        // window when the current date filter would hide the session.
+        const keepRange = repoDetail && inRange?.(item.path.slice("/sessions/".length));
+        const search = keepRange ? activeRange : item.search || "";
+        return <li key={item.path} className="mt-2">
+          <a className="text-[#78f3dd] hover:underline focus-visible:underline" href={item.path + search}>{item.label}</a>
+          {repoDetail && !initial && !keepRange && search !== activeRange &&
+            <span> (opens last {item.search ? 14 : 7} days)</span>}
+        </li>;
+      })}</ul>
     </details>}
   </section>;
 }

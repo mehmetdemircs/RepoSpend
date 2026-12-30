@@ -91,7 +91,14 @@ try {
     assert.ok(html.includes(`rel="canonical" href="${host}${path}"`), path);
     assert.match(html, /<h1[^>]*>[^<]+<\/h1>/);
     assert.match(html, /connect-src 'none'/);
-    for (const link of html.matchAll(/<a [^>]*href="([^"]+)"/g)) links.add(link[1]);
+    const hrefs = Array.from(html.matchAll(/<a [^>]*href="([^"]+)"/g), link => link[1]);
+    for (const href of hrefs) links.add(href);
+    if (path === "/repos/demo/middle-earth/one-ring-infra") {
+      assert.deepEqual(hrefs.filter(href => href.startsWith("/sessions/")).sort(),
+        ["/sessions/lotr-session-001", "/sessions/lotr-session-011", "/sessions/lotr-session-104"]);
+    }
+    if (path === "/repos/demo/middle-earth/gondor-api") assert.ok(hrefs.includes("/sessions/lotr-review-0?range=last14"));
+    if (path === "/sessions/lotr-review-0?range=last14") assert.ok(hrefs.includes("/repos/demo/middle-earth/gondor-api"));
     const copy = await checkMetadata(parser, path, html);
     staticCopy.set(new URL(host + path).pathname, copy);
     assert.ok(copy.title.length > 0 && Array.from(copy.title).length <= 70, path);
@@ -226,6 +233,38 @@ try {
       assert.equal(await page.locator('link[rel="canonical"]').getAttribute("href"), host + "/agents");
       assert.deepEqual(await checkMetadata(page, "/agents"), staticCopy.get("/agents"));
     }
+    const repo = "/repos/demo/middle-earth/gondor-api";
+    const last14 = "?range=last14";
+    for (const range of ["", last14, "?range=last30", "?range=all", "?range=last24", "?range=custom&from=2026-12-01&to=2026-12-15"]) {
+      for (const id of ["lotr-session-005", "lotr-review-0"]) {
+        const session = "/sessions/" + id;
+        const expected = (range !== "?range=last24" && range) || (id === "lotr-review-0" ? last14 : "");
+        await page.goto(origin + repo + range);
+        await page.locator(".demo-note").waitFor();
+        await page.getByText("All sample sessions in gondor-api", { exact: true }).waitFor();
+        const link = page.locator(`a[href^="${session}"]`);
+        assert.equal(await link.getAttribute("href"), session + expected);
+        await link.click();
+        await page.locator(".demo-note").waitFor();
+        await page.locator("h2[title]").first().waitFor({ timeout: 3500 });
+        assert.equal(page.url(), origin + session + expected);
+        await checkHead(page);
+        await page.getByRole("link", { name: "View gondor-api repository" }).click();
+        await page.locator(".demo-note").waitFor();
+        assert.equal(page.url(), origin + repo + expected);
+        await checkHead(page);
+      }
+    }
+    await page.goto(origin + repo + "?range=last24");
+    await page.getByRole("combobox", { name: "Date range" }).selectOption("custom");
+    const custom = "?range=custom&from=2026-12-14&to=2026-12-15";
+    const yesterday = "/sessions/lotr-session-013";
+    await page.locator('a[href="' + yesterday + custom + '"]').click({ timeout: 4500 });
+    await page.locator("h2[title]").first().waitFor({ timeout: 3500 });
+    assert.equal(page.url(), origin + yesterday + custom);
+    await page.getByRole("link", { name: "View gondor-api repository" }).click();
+    await page.locator(".demo-note").waitFor();
+    assert.equal(page.url(), origin + repo + custom);
     const oldSession = origin + "/sessions/lotr-review-0?range=last7";
     await page.goto(oldSession);
     for (const refresh of [false, true]) {
@@ -234,6 +273,13 @@ try {
       assert.equal(page.url(), oldSession);
       await checkHead(page);
     }
+    await page.getByRole("link", { name: "View gondor-api repository" }).click();
+    await page.locator(".demo-note").waitFor();
+    assert.equal(page.url(), origin + repo);
+    assert.equal(await page.getByRole("combobox", { name: "Date range" }).inputValue(), "last7");
+    await page.goBack();
+    await page.locator(".demo-note").waitFor();
+    assert.equal(page.url(), oldSession);
     await page.goto(origin + "/repos/demo/middle-earth/one-ring-infra?repo=bogus");
     await page.getByRole("button", { name: /^Filters/ }).click();
     assert.equal(await page.locator(".focus-filters").getByText("bogus", { exact: true }).count(), 0);

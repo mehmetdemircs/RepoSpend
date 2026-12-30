@@ -4,6 +4,8 @@ All notable changes to RepoSpend will be documented in this file.
 
 ## Unreleased
 
+- Follow each sample repository to its sessions and back in the public demo, with or without JavaScript. The interactive demo keeps the selected dates when they include the session and flags links that open another date range.
+
 - The Agent friction recommendation shows the cost of sessions to review in the repo it names. It used to add every repo's sessions. The total is labeled as covering the current selection, so it stays accurate when filters are on.
 - Session rows on Agent friction keep their table structure for screen readers, with the title as the button. Closing the mobile menu with Escape returns focus to **Menu**.
 

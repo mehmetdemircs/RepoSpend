@@ -78,7 +78,7 @@ import type { TooltipProps } from "recharts";
 import type { NameType, ValueType } from "recharts/types/component/DefaultTooltipContent";
 import { compactNumber, count, countExact, currencyCompact, formatDateTime, formatDuration, formatShortDateTime, costGapNote, costGapText, costLabel, hasCostGap, money, moneyExact, percent, percentExact, shortPath, tokens, tokensExact, unsplitTokens, type CostCoverage } from "./format";
 import { newestSnapshot, REPORT_FRESH_MS } from "./report-cache";
-import { buildUrlPath, buildUrlSearch, parseUrlState } from "./url-state";
+import { buildRangeSearch, buildUrlPath, buildUrlSearch, parseUrlState } from "./url-state";
 import { CostLabPage } from "./cost-lab";
 import { costLabChoiceKey, usePreparedReports } from "./reports";
 import { useCapacityChecks } from "./capacity-store";
@@ -938,7 +938,7 @@ function App() {
             </details>
           </div>
         ) : null}
-        {demoPage && <DemoGuide page={demoPage} pages={pages} />}
+        {demoPage && <DemoGuide page={demoPage} pages={pages} rangeSearch={buildRangeSearch(rangePreset, filters)} inRange={id => Boolean(filterOptionsData && findSessionById(filterOptionsData, id))} />}
       </section>
     </main>
   );
@@ -994,6 +994,9 @@ function FiltersBar({
     setRangePreset(preset);
     if (preset !== "custom") {
       setFilters({ ...filters, ...presetRange(preset) });
+    } else if (publicDemo) {
+      // Match the calendar days shown in Custom and shared by demo links.
+      setFilters({ ...filters, from: dateInputValue(filters.from), to: dateInputValue(filters.to) });
     }
   };
   const displayedFilters = repoNavigationMode && selectedRepo ? { ...filters, repo: [selectedRepo] } : filters;
